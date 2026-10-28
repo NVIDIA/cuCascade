@@ -143,12 +143,13 @@ memory_reservation_manager::memory_reservation_manager(std::vector<memory_space_
 memory_reservation_manager::~memory_reservation_manager()
 {
   shutdown();
-  // A DISK space's io context may stage through one of this manager's HOST
-  // pools (a uring context from make_uring_ioctx_factory(*this) does): drop the
-  // DISK spaces, and with them their references to such contexts, before the
+  // The io context of a DISK or REMOTE space may stage through one of this
+  // manager's HOST pools (a uring context from make_uring_ioctx_factory(*this)
+  // does, and so does a REST context built over a HOST space's pool): drop
+  // those spaces, and with them their references to such contexts, before the
   // HOST spaces go.
   for (auto& space : _memory_spaces) {
-    if (space->get_tier() == Tier::DISK) { space.reset(); }
+    if (space->get_tier() == Tier::DISK || space->get_tier() == Tier::REMOTE) { space.reset(); }
   }
 }
 

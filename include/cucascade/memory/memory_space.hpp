@@ -44,8 +44,9 @@
 
 namespace cucascade {
 
-// Forward declaration: DISK-tier memory spaces hold the io context that serves their files. The
-// core library only stores the pointer; all I/O through it happens in the cucascade-cudf layer.
+// Forward declaration: DISK- and REMOTE-tier memory spaces hold the io context that serves their
+// files / objects. The core library only stores the pointer; all I/O through it happens in the
+// cucascade-cudf layer.
 namespace io {
 class ioctx;
 }  // namespace io
@@ -84,6 +85,13 @@ class memory_space {
    * the cuFile one only if allow_gds() and the mount supports GPUDirect Storage.
    */
   explicit memory_space(const disk_memory_space_config& config);
+  /**
+   * Construct a REMOTE-tier memory_space (objects under an object-store prefix).
+   *
+   * @throws std::invalid_argument if `config.uri_prefix` is malformed
+   *         (see validate_remote_uri_prefix()); the space keeps the normalized prefix.
+   */
+  explicit memory_space(const remote_memory_space_config& config);
 
   // Disable copy/move to ensure stable addresses for reservations
   memory_space(const memory_space&)            = delete;
@@ -199,24 +207,32 @@ class memory_space {
   [[nodiscard]] bool allow_gds() const;
 
   /**
-   * @brief Get the io context that serves this DISK space's files.
+   * @brief Get the (normalized) object URI prefix of a REMOTE memory space, e.g.
+   *        "s3://bucket/spill".
+   * @throws std::logic_error if this is not a REMOTE-tier memory space.
+   */
+  [[nodiscard]] std::string_view get_remote_uri_prefix() const;
+
+  /**
+   * @brief Get the io context that serves this DISK or REMOTE space's files / objects.
    *
    * @return The configured or adopted context; null if none has been set yet.
-   * @throws std::logic_error if this is not a DISK-tier memory space.
+   * @throws std::logic_error if this is neither a DISK- nor a REMOTE-tier memory space.
    */
   [[nodiscard]] std::shared_ptr<io::ioctx> get_io_context() const;
 
   /**
-   * @brief Replace the io context that serves this DISK space's files.
+   * @brief Replace the io context that serves this DISK or REMOTE space's files / objects.
    *
    * Thread-safe. Conversions already in flight keep using the context they started with (they
-   * hold their own reference to it). The context must be started and support writes. A context
+   * hold their own reference to it), and so do REMOTE representations created before (they
+   * delete their objects through it). The context must be started and support writes. A context
    * that stages through a HOST space's pool of the same manager must not outlive the manager:
-   * the manager drops its DISK spaces' references before its HOST spaces go, but not references
-   * held elsewhere.
+   * the manager drops its DISK and REMOTE spaces' references before its HOST spaces go, but not
+   * references held elsewhere.
    *
    * @param context The new context (must not be null).
-   * @throws std::logic_error if this is not a DISK-tier memory space.
+   * @throws std::logic_error if this is neither a DISK- nor a REMOTE-tier memory space.
    * @throws std::invalid_argument if @p context is null.
    */
   void set_io_context(std::shared_ptr<io::ioctx> context);
@@ -225,11 +241,12 @@ class memory_space {
    * @brief Get the io context, installing `make_default()` first when none is set.
    *
    * Thread-safe: `make_default` runs at most once per successful installation, under this space's
-   * lock, so concurrent callers all observe the same context.
+   * lock, so concurrent callers all observe the same context. (The REMOTE converters do not use
+   * it: a REMOTE space has no default context.)
    *
    * @param make_default Factory for the context to adopt when none is set.
    * @return The (possibly just installed) context; never null.
-   * @throws std::logic_error if this is not a DISK-tier memory space.
+   * @throws std::logic_error if this is neither a DISK- nor a REMOTE-tier memory space.
    * @throws std::runtime_error if `make_default` returns null (nothing is installed).
    */
   std::shared_ptr<io::ioctx> get_or_init_io_context(
@@ -263,7 +280,7 @@ class memory_space {
     _reservation_allocator_resource;
   std::unique_ptr<rmm::cuda_stream_pool> _stream_pool;
   const bool _allow_gds = false;  ///< disk_memory_space_config::allow_gds (DISK tier only)
-  /// io context serving a DISK space's files (null for other tiers and until set or adopted).
+  /// io context serving a DISK or REMOTE space (null for other tiers and until set or adopted).
   /// Mutable: get_or_init_io_context() lazily adopts a default on a const space.
   mutable std::shared_ptr<io::ioctx> _io_context;
   mutable std::mutex _io_context_mutex;  ///< Guards _io_context
