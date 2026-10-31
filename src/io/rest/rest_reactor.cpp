@@ -24,12 +24,14 @@
 /// fills, footer stashes, strong-ETag If-Match reads, the control plane (HEAD, footer probe,
 /// LIST, batched footer resolve) on the same connections, and curl-parity pool behaviour
 /// (lazy replacement of idle-expired or dead connections, the free stale-connection retry,
-/// exchange-based warm-up, optional HTTP/1.1 upkeep).
+/// exchange-based warm-up, optional HTTP/1.1 upkeep).  The worker's state is declared in
+/// reactor_worker.hpp; its S3 write path lives in rest_reactor_write.cpp.
 
 #include "io/rest/errc.hpp"
 #include "io/rest/net/uring_transport.hpp"
 #include "io/rest/reactor_placement.hpp"
 #include "io/rest/reactor_test_hooks.hpp"
+#include "io/rest/reactor_worker.hpp"
 #include "io/rest/shared_services.hpp"
 #include "io/rest/staging_arena.hpp"
 
@@ -82,8 +84,6 @@
 
 namespace cucascade::io::rest {
 
-using clock_type = std::chrono::steady_clock;
-
 /// How long a worker stays idle before its staging arena returns what it holds above its keep.
 constexpr std::chrono::milliseconds staging_idle_trim_delay{200};
 
@@ -96,7 +96,24 @@ void set_reactor_events(reactor_events const* events) noexcept
 {
   g_events.store(events, std::memory_order_release);
 }
+
+reactor_events const* current_reactor_events() noexcept
+{
+  return g_events.load(std::memory_order_acquire);
+}
 }  // namespace testing
+
+using detail::canceled_exception;
+using detail::complete_job;
+using detail::compute_backoff;
+using detail::control_timeout;
+using detail::exec_error;
+using detail::is_retriable;
+using detail::is_retriable_status;
+using detail::presign_ttl;
+using detail::reserve_one_more;
+using detail::runtime_error_ptr;
+using detail::to_exception;
 
 namespace {
 
@@ -112,60 +129,6 @@ thread_local void const* t_worker_intake = nullptr;
 
 char ascii_lower(char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
 
-/// Presigned-URL TTL for one attempt: the whole-request timeout plus clock-skew headroom.
-std::chrono::seconds presign_ttl(config const& cfg) noexcept
-{
-  long const base = cfg.request_timeout_s > 0 ? cfg.request_timeout_s + 60 : 300;
-  return std::chrono::seconds{base};
-}
-
-/// Whole-exchange bound of a control-plane request (HEAD / probe / LIST / warm-up).
-std::chrono::milliseconds control_timeout(config const& cfg) noexcept
-{
-  return std::chrono::milliseconds{cfg.request_timeout_s > 0 ? cfg.request_timeout_s * 1000 : 0};
-}
-
-/// HTTP statuses worth retrying (transient server / throttling).  Permanent 5xx (501, 505, ...)
-/// are not: they would burn the retry budget on an error that cannot succeed.
-bool is_retriable_status(unsigned status) noexcept
-{
-  return status == 408 || status == 429 || status == 500 || status == 502 || status == 503 ||
-         status == 504;
-}
-
-/// Transport failures worth retrying (libcurl's COULDNT_CONNECT / RESOLVE / OPERATION_TIMEDOUT /
-/// GOT_NOTHING / RECV_ERROR / SEND_ERROR / PARTIAL_FILE / SSL_CONNECT_ERROR equivalents).
-/// Verification failures, malformed or unsupported HTTP and policy errors are final.
-bool is_retriable(std::error_code ec) noexcept
-{
-  if (!ec) { return false; }
-  if (ec.category() == error_category()) {
-    switch (static_cast<errc>(ec.value())) {
-      case errc::dns_failed:
-      case errc::connect_failed:
-      case errc::connect_timeout:
-      case errc::tls_handshake_failed:
-      case errc::tls_protocol_error:
-      case errc::tls_bad_record_mac:
-      case errc::stale_connection:
-      case errc::http_length_mismatch:
-      case errc::request_timeout:
-      case errc::io_error: return true;
-      default: return false;
-    }
-  }
-  if (ec.category() == std::system_category() || ec.category() == std::generic_category()) {
-    switch (ec.value()) {
-      case EINVAL:
-      case EBADF:
-      case ENOMEM:
-      case EFAULT: return false;
-      default: return true;
-    }
-  }
-  return false;
-}
-
 /// "bytes a-b/c" for messages.
 std::string describe_range(http::response_meta const& meta)
 {
@@ -174,27 +137,6 @@ std::string describe_range(http::response_meta const& meta)
   if (r.unsatisfied) { return "bytes */" + std::to_string(r.complete); }
   return "bytes " + std::to_string(r.first) + "-" + std::to_string(r.last) + "/" +
          (r.complete == http::unknown_length ? std::string{"*"} : std::to_string(r.complete));
-}
-
-/// Backoff before the next attempt: a numeric Retry-After (capped at 30 s) when present and
-/// honoured, else exponential base << attempt plus uniform jitter.
-std::chrono::milliseconds compute_backoff(std::size_t attempt,
-                                          http::response_meta const& meta,
-                                          config const& cfg)
-{
-  if (cfg.honor_retry_after && meta.retry_after_present) {
-    return std::min(std::chrono::milliseconds{meta.retry_after_ms},
-                    std::chrono::milliseconds{30'000});
-  }
-  std::size_t const shift = std::min<std::size_t>(attempt, 16);
-  auto const base         = cfg.retry_backoff_base * (std::size_t{1} << shift);
-  std::chrono::milliseconds jitter{0};
-  if (cfg.retry_jitter.count() > 0) {
-    thread_local std::mt19937 rng{std::random_device{}()};
-    std::uniform_int_distribution<long> dist(0, static_cast<long>(cfg.retry_jitter.count()));
-    jitter = std::chrono::milliseconds{dist(rng)};
-  }
-  return base + jitter;
 }
 
 /// The validator a data GET for @p obj is conditioned on and checked against: the open's
@@ -382,72 +324,6 @@ shared_byte_span make_leased_byte_span(std::shared_ptr<exec::admission_control> 
   return shared_byte_span{owner, &owner->view};
 }
 
-/// Never throws: when building the exception itself fails (allocation), that failure is the
-/// error delivered, so completion paths cannot lose the job they are completing.
-std::exception_ptr canceled_exception(char const* what) noexcept
-{
-  try {
-    return std::make_exception_ptr(
-      std::system_error(std::make_error_code(std::errc::operation_canceled), what));
-  } catch (...) {
-    return std::current_exception();
-  }
-}
-
-/// A std::runtime_error, or the allocation failure that prevented building it.
-std::exception_ptr runtime_error_ptr(char const* what) noexcept
-{
-  try {
-    return std::make_exception_ptr(std::runtime_error(what));
-  } catch (...) {
-    return std::current_exception();
-  }
-}
-
-/// An error of the execution contract, or the allocation failure that prevented building it.
-std::exception_ptr exec_error(io_exec_errc code, char const* what) noexcept
-{
-  try {
-    return make_exec_error(code, what);
-  } catch (...) {
-    return std::current_exception();
-  }
-}
-
-/// A reactor error as the exception an operation of the execution contract is completed with.
-std::exception_ptr to_exception(grouped_coordinator::error_type const& error) noexcept
-{
-  try {
-    if (auto const* thrown = std::get_if<std::exception_ptr>(&error)) {
-      return *thrown != nullptr ? *thrown : runtime_error_ptr("rest_reactor: unknown I/O error");
-    }
-    if (auto const* status = std::get_if<cudaError_t>(&error)) {
-      return std::make_exception_ptr(cuda_status_error(
-        *status, std::string("rest_reactor: CUDA error: ") + cudaGetErrorString(*status)));
-    }
-    return std::make_exception_ptr(
-      std::system_error(std::get<std::error_code>(error), "rest_reactor"));
-  } catch (...) {
-    return std::current_exception();
-  }
-}
-
-/// Grow @p v ahead of a push_back that must not fail: the growth throws while the caller still
-/// owns the element, and the push itself then cannot (no reallocation, nothrow move).
-template <typename T>
-void reserve_one_more(std::vector<T>& v)
-{
-  static_assert(std::is_nothrow_move_constructible_v<T>);
-  if (v.size() == v.capacity()) { v.reserve(std::max<std::size_t>(8, v.capacity() * 2)); }
-}
-
-file_descriptor make_event_fd()
-{
-  int const fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-  if (fd < 0) { throw std::system_error(errno, std::system_category(), "rest: eventfd"); }
-  return file_descriptor{fd};
-}
-
 void drain_fd(int fd) noexcept
 {
   std::uint64_t value = 0;
@@ -530,6 +406,7 @@ void transport_stats::merge(transport_stats const& o) noexcept
   CUCASCADE_REST_SUM(get_bytes)
   CUCASCADE_REST_SUM(exec_reads)
   CUCASCADE_REST_SUM(exec_gets)
+  CUCASCADE_REST_SUM(exec_writes)
   CUCASCADE_REST_SUM(heads)
   CUCASCADE_REST_SUM(control_requests)
   CUCASCADE_REST_SUM(warmups)
@@ -572,6 +449,21 @@ void transport_stats::merge(transport_stats const& o) noexcept
   CUCASCADE_REST_SUM(control_records)
   CUCASCADE_REST_SUM(mtu_rejects)
   CUCASCADE_REST_SUM(mtu_fallbacks)
+  CUCASCADE_REST_SUM(puts)
+  CUCASCADE_REST_SUM(put_bytes)
+  CUCASCADE_REST_SUM(upload_parts)
+  CUCASCADE_REST_SUM(upload_part_bytes)
+  CUCASCADE_REST_SUM(zero_part_bytes)
+  CUCASCADE_REST_SUM(creates)
+  CUCASCADE_REST_SUM(completes)
+  CUCASCADE_REST_SUM(complete_error_retries)
+  CUCASCADE_REST_SUM(aborts)
+  CUCASCADE_REST_SUM(commits)
+  CUCASCADE_REST_SUM(commit_failures)
+  CUCASCADE_REST_SUM(write_failures)
+  CUCASCADE_REST_SUM(d2h_copies)
+  CUCASCADE_REST_SUM(part_buffer_waits)
+  CUCASCADE_REST_SUM(part_buffers_live)
 #undef CUCASCADE_REST_SUM
   max_inflight = std::max(max_inflight, o.max_inflight);
   if (o.mss_min != 0) { mss_min = mss_min == 0 ? o.mss_min : std::min(mss_min, o.mss_min); }
@@ -589,181 +481,6 @@ detail::shared_services& rest_reactor::reactor_context::services() const
 // worker-side state shared with callers
 // =================================================================================================
 
-struct rest_reactor::control_job {
-  /// Released with the job: a footer probe's budget reservation, set by the caller before the
-  /// job is posted (never touched by the worker).  Declared first, so it is destroyed last:
-  /// the response storage it accounts for (`result`) is freed before the credit returns.
-  std::shared_ptr<void> retained;
-
-  enum class kind : std::uint8_t { head, probe, list, warm };
-  kind k{kind::head};
-  object_ref object;
-  std::string bucket;  ///< list / warm
-  std::string query;   ///< list / warm: canonical query
-  std::size_t probe_bytes{0};
-  int slot{-1};                  ///< warm: the slot it runs on
-  bool fresh_connection{false};  ///< warm-up: close an idle connection in the slot first
-  /// warm: the lease whose connections it prepares (it runs on one of the lease's units).
-  std::shared_ptr<io::detail::lease_state> lease;
-  std::size_t tag{0};  ///< caller's bookkeeping (batch entry index)
-  std::size_t attempt{0};
-  bool stale_retried{false};
-  std::atomic<bool> canceled{false};
-
-  // outcome (written by the worker before `done`)
-  net::exchange_result result;
-  std::error_code ec;  ///< final transport failure
-  bool exhausted{false};
-  std::string last_error;
-  std::exception_ptr error;  ///< authorizer / setup failure, or cancellation
-
-  /// Called on the worker thread once the job is done (after `done` is published).
-  std::function<void(std::shared_ptr<control_job> const&)> on_done;
-
-  std::mutex m;
-  std::condition_variable cv;
-  bool done{false};
-
-  void wait()
-  {
-    std::unique_lock lock{m};
-    cv.wait(lock, [&] { return done; });
-  }
-};
-
-namespace {
-
-/// Publish @p job as done and run its completion hook (worker thread, or the thread that
-/// closes an intake).
-void complete_job(std::shared_ptr<rest_reactor::control_job> const& job) noexcept
-{
-  {
-    std::lock_guard lock{job->m};
-    job->done = true;
-  }
-  job->cv.notify_all();
-  if (job->on_done) {
-    try {
-      job->on_done(job);
-    } catch (...) {  // NOLINT(bugprone-empty-catch): the batch owner records its own errors
-    }
-  }
-}
-
-}  // namespace
-
-/// Reads of the execution contract waiting in a queue.  A list, so that they move between
-/// queues by splicing: only the submitter allocates (its one node, before anything is published).
-using exec_list = std::list<std::shared_ptr<rest_reactor::exec_read>>;
-
-struct rest_reactor::intake {
-  file_descriptor wakeup{make_event_fd()};
-  tiered_blocking_queue<std::unique_ptr<grouped_io_request>> requests;
-  std::mutex control_mtx;
-  std::deque<std::shared_ptr<control_job>> controls;
-  /// Reads accepted through the reactor's rx_context, in arrival order.
-  std::mutex exec_mtx;
-  exec_list exec;
-  bool exec_closed{false};  ///< guarded by exec_mtx: no more reads are accepted
-  std::atomic<bool> warm_requested{false};
-  /// A caller canceled control jobs that may be in flight: the worker aborts their exchanges.
-  std::atomic<bool> abort_requested{false};
-  /// A caller asked for the pinned staging back (rest_reactor::trim_staging).
-  std::atomic<bool> trim_requested{false};
-  std::mutex warm_mtx;
-  std::string warm_bucket;
-  // Guarded by warm_mtx, with warm_requested: what the next warm-up covers.
-  bool warm_all{false};       ///< every idle slot, each on a fresh connection (warmup(bucket))
-  std::size_t warm_units{0};  ///< connections wanted through the execution contract
-  std::shared_ptr<io::detail::lease_state> warm_lease;  ///< the lease whose units to prepare
-
-  void interrupt() noexcept
-  {
-    std::uint64_t one = 1;
-    std::ignore       = ::write(wakeup.get(), &one, sizeof(one));
-  }
-
-  bool closed{false};  ///< guarded by control_mtx: no more control jobs are accepted
-
-  /// Ask the worker to abort the exchanges of canceled control jobs.  Never allocates.
-  void request_abort() noexcept
-  {
-    abort_requested.store(true, std::memory_order_release);
-    interrupt();
-  }
-
-  bool take_control(std::shared_ptr<control_job>& out)
-  {
-    std::lock_guard lock{control_mtx};
-    if (controls.empty()) { return false; }
-    out = std::move(controls.front());
-    controls.pop_front();
-    return true;
-  }
-
-  [[nodiscard]] bool has_control()
-  {
-    std::lock_guard lock{control_mtx};
-    return !controls.empty();
-  }
-
-  /// Queue the read in @p node (a one-element list).  False once the intake is closed: @p node
-  /// is untouched.  Allocates nothing.
-  bool post_exec(exec_list& node) noexcept
-  {
-    {
-      std::lock_guard lock{exec_mtx};
-      if (exec_closed) { return false; }
-      exec.splice(exec.end(), node);
-    }
-    interrupt();
-    return true;
-  }
-
-  /// Move every queued read to the end of @p out.  With @p close, refuse further ones.
-  void take_exec(exec_list& out, bool close = false) noexcept
-  {
-    std::lock_guard lock{exec_mtx};
-    if (close) { exec_closed = true; }
-    out.splice(out.end(), exec);
-  }
-
-  /// Queue @p job.  False once the intake is closed (the job is untouched).
-  bool post_control(std::shared_ptr<control_job> job)
-  {
-    {
-      std::lock_guard lock{control_mtx};
-      if (closed) { return false; }
-      controls.push_back(std::move(job));
-    }
-    interrupt();
-    return true;
-  }
-
-  /// Refuse further control jobs and fail the queued ones with @p error.  Takes them one at a
-  /// time (completed outside the lock) rather than swapping into a temporary deque, whose
-  /// construction allocates: this runs on cleanup paths, including after an allocation failure.
-  void close(std::exception_ptr const& error) noexcept
-  {
-    {
-      std::lock_guard lock{control_mtx};
-      closed = true;
-    }
-    for (;;) {
-      std::shared_ptr<control_job> job;
-      {
-        std::lock_guard lock{control_mtx};
-        if (controls.empty()) { return; }
-        job = std::move(controls.front());
-        controls.pop_front();
-      }
-      if (job == nullptr) { continue; }
-      job->error = error;
-      complete_job(job);
-    }
-  }
-};
-
 // clang-format off
 #define CUCASCADE_REST_STATS(X) \
   X(requests_started) \
@@ -771,6 +488,7 @@ struct rest_reactor::intake {
   X(get_bytes) \
   X(exec_reads) \
   X(exec_gets) \
+  X(exec_writes) \
   X(heads) \
   X(control_requests) \
   X(warmups) \
@@ -815,7 +533,22 @@ struct rest_reactor::intake {
   X(mtu_rejects) \
   X(mtu_fallbacks) \
   X(mss_min) \
-  X(mss_max)
+  X(mss_max) \
+  X(puts) \
+  X(put_bytes) \
+  X(upload_parts) \
+  X(upload_part_bytes) \
+  X(zero_part_bytes) \
+  X(creates) \
+  X(completes) \
+  X(complete_error_retries) \
+  X(aborts) \
+  X(commits) \
+  X(commit_failures) \
+  X(write_failures) \
+  X(d2h_copies) \
+  X(part_buffer_waits) \
+  X(part_buffers_live)
 // clang-format on
 
 struct rest_reactor::atomic_stats {
@@ -837,249 +570,6 @@ struct rest_reactor::atomic_stats {
     CUCASCADE_REST_STATS(CUCASCADE_REST_LOAD)
 #undef CUCASCADE_REST_LOAD
     return s;
-  }
-};
-
-// =================================================================================================
-// reactor_worker: the per-worker state (one per worker thread)
-// =================================================================================================
-
-/// The worker loop of a reactor (or of a private helper serving control-plane jobs while the
-/// reactor is not running).  Thread-confined.
-class reactor_worker {
- public:
-  reactor_worker(rest_reactor& r, rest_reactor::intake& in, bool private_mode);
-  ~reactor_worker();
-
-  reactor_worker(reactor_worker const&)            = delete;
-  reactor_worker& operator=(reactor_worker const&) = delete;
-
-  void run(std::stop_token const& stop);
-
-  using exec_read = rest_reactor::exec_read;
-
-  /// One physical GET (the retry envelope around a backend-neutral operation).  Public for
-  /// @c rest_reactor::exec_read, which builds the GETs of a read when it is accepted.
-  struct data_op {
-    object_ref object;
-    std::unique_ptr<io_op_request> op;
-    std::size_t attempt{0};
-    std::size_t auth_attempt{0};
-    bool needs_staging{false};
-    bool stale_retried{false};
-    bool fresh{false};  ///< the free stale-connection retry: run on a fresh connection
-    std::size_t logical_bytes{0};
-    /// Pinned staging of a staged read, held only while the GET occupies a connection or its
-    /// device copy is pending: a retry gives it back for the backoff and takes it again.
-    detail::staging_lease lease;
-    /// A GET of a read of the execution contract: the read it belongs to (set when it is issued,
-    /// so a read does not own itself through the GETs it has not issued) and its index in the
-    /// read's plan.  Such a GET has no coordinator, staging or device copy: its bytes go to the
-    /// storage the submitter attached and its outcome to @c exec->state.
-    std::shared_ptr<exec_read> exec;
-    std::size_t exec_index{0};
-    /// The connection it occupies, SIZE_MAX while it waits (fresh, or for a retry).
-    std::size_t slot{SIZE_MAX};
-
-    [[nodiscard]] bool is_device() const noexcept
-    {
-      return op != nullptr && op->device_copy != nullptr;
-    }
-  };
-
-  /// Report every GET of @p entry that was not issued as dropped, and deliver the read if that
-  /// was the last thing it waited for.  @p entry must be in no queue.  Also used without a
-  /// worker, for reads queued on a reactor whose worker could not start.
-  static void drop_exec(std::shared_ptr<exec_read> const& entry,
-                        std::exception_ptr const& error) noexcept;
-  /// Complete the operation of @p entry once every GET of it was reported.  At most once.
-  static void deliver_exec(std::shared_ptr<exec_read> const& entry) noexcept;
-
- private:
-  using control_job = rest_reactor::control_job;
-  using lease_state = io::detail::lease_state;
-
-  /// Runnable work: a data GET or a control-plane job, with the ledger unit it was given once
-  /// it was picked to start (none while it waits in a queue).
-  struct work {
-    std::unique_ptr<data_op> data;
-    std::shared_ptr<control_job> ctl;
-    unit_source unit{unit_source::none};
-    explicit operator bool() const noexcept { return data != nullptr || ctl != nullptr; }
-  };
-
-  struct slot_state {
-    std::unique_ptr<data_op> data;
-    std::shared_ptr<control_job> ctl;
-    bool held{false};  ///< kept during a device copy
-    /// The ledger unit the slot's work runs on, and the lease it was begun under.  Held from the
-    /// moment the work is picked until the transport is done with it: the slot is released, the
-    /// operation leaves it for a retry, or a read of the execution contract settles (which
-    /// returns the unit before the result is delivered).
-    unit_source unit{unit_source::none};
-    std::shared_ptr<lease_state> lease;
-    [[nodiscard]] bool free() const noexcept { return data == nullptr && ctl == nullptr && !held; }
-  };
-
-  struct retry_entry {
-    clock_type::time_point due;
-    work w;
-  };
-  static bool retry_later(retry_entry const& a, retry_entry const& b) { return a.due > b.due; }
-
-  struct parked_copy {
-    std::size_t slot{SIZE_MAX};  ///< held slot, SIZE_MAX when released at once
-    std::unique_ptr<cuda::cuda_event> event;
-    std::unique_ptr<data_op> op;
-  };
-
-  // ---- setup ----
-  void epoll_add(int fd);
-  [[nodiscard]] net::transport_options transport_options() const;
-
-  // ---- slots ----
-  [[nodiscard]] int pick_slot() const;
-  [[nodiscard]] int pick_empty_slot() const;
-  [[nodiscard]] std::size_t overflow_metadata_slots() const noexcept;
-  [[nodiscard]] std::size_t free_slots() const;
-  [[nodiscard]] std::size_t legacy_free_slots() const;
-  void release_slot(std::size_t index) noexcept;
-
-  // ---- ledger units ----
-  [[nodiscard]] bool begin_unit(work& w) noexcept;
-  [[nodiscard]] bool take_unit(std::size_t index,
-                               traffic_class traffic,
-                               std::shared_ptr<lease_state> const& lease) noexcept;
-  void hold_unit(std::size_t index, work& w) noexcept;
-  void release_unit(std::size_t index) noexcept;
-
-  // ---- reads of the execution contract ----
-  void admit_exec() noexcept;
-  [[nodiscard]] bool take_exec(exec_list& queue, work& w, bool overflow) noexcept;
-  [[nodiscard]] bool take_control_job(work& w, bool overflow);
-  [[nodiscard]] bool take_metadata(work& w, bool overflow);
-  [[nodiscard]] bool take_data(work& w, std::size_t free_connections);
-  void settle_exec(data_op& op, std::exception_ptr error, bool dropped = false) noexcept;
-  void cancel_data(std::unique_ptr<data_op>& op) noexcept;
-  void warm_slots(std::string const& bucket,
-                  std::size_t wanted,
-                  bool fresh,
-                  std::shared_ptr<lease_state> const& lease);
-
-  // ---- intake ----
-  work next_work(std::size_t free_connections);
-  std::unique_ptr<data_op> next_fresh(std::size_t free_connections);
-  void expand_active(std::size_t free_connections);
-
-  // ---- submission ----
-  void submit();
-  void start_data(std::size_t index, std::unique_ptr<data_op> op);
-  void start_control(std::size_t index, std::shared_ptr<control_job> job);
-  void maybe_warm();
-  void maybe_upkeep();
-  void abort_canceled() noexcept;
-
-  // ---- completion ----
-  void process_completions();
-  bool finish_data(std::size_t index, net::exchange_result& r);
-  void finish_control(std::size_t index, net::exchange_result& r) noexcept;
-  void complete_control(std::shared_ptr<control_job> const& job) noexcept;
-  bool start_copy(std::size_t index);
-  void poll_copies();
-  void fail_data(std::unique_ptr<data_op>& op,
-                 grouped_coordinator::error_type const& error,
-                 bool host_data_valid = false) noexcept;
-  void fail_work(work& w,
-                 grouped_coordinator::error_type const& data_error,
-                 std::exception_ptr const& control_error) noexcept;
-  // Ownership hand-offs: each one either queues the work or, when the queue cannot grow, fails
-  // it with that error; none can drop an operation whose caller is waiting.
-  void push_ready(work w, bool front) noexcept;
-  void schedule_retry(work& w, clock_type::duration delay);
-  void retry_data(std::unique_ptr<data_op> op,
-                  http::response_meta const& meta,
-                  bool is_auth,
-                  std::string const& reason) noexcept;
-  void arm_retry_timer();
-  void collect_due_retries();
-  [[nodiscard]] bool stage(data_op& op) noexcept;
-  void split_tail(data_op& head, std::size_t head_bytes);
-  static void unstage(data_op& op) noexcept;
-  void service_staging();
-  std::unique_ptr<cuda::cuda_event> take_event();
-  void recycle_event(std::unique_ptr<cuda::cuda_event> event) noexcept;
-
-  // ---- waiting ----
-  void wait();
-  [[nodiscard]] bool runnable() const;
-  [[nodiscard]] bool idle() const noexcept;
-  void publish_stats() noexcept;
-  void count_status(unsigned status) noexcept;
-  void drain(std::exception_ptr failure) noexcept;
-
-  rest_reactor& _r;
-  rest_reactor::intake& _in;
-  bool _private;
-  config const& _cfg;
-  bool _uring_wait{false};
-  std::unique_ptr<net::uring_transport> _transport;
-  /// Declared before every queue that owns operations: their leases go back to it first.
-  std::unique_ptr<detail::staging_arena> _arena;
-  std::optional<clock_type::time_point> _idle_since;
-  file_descriptor _epoll_fd;
-  file_descriptor _retry_timer;
-  std::vector<slot_state> _slots;
-  std::vector<retry_entry> _retry_heap;
-  std::deque<work> _ready;
-  std::deque<std::unique_ptr<data_op>> _pending;
-  std::unique_ptr<grouped_io_request> _active;
-  std::vector<parked_copy> _copying;
-  std::vector<std::unique_ptr<cuda::cuda_event>> _events;
-  std::size_t _inflight{0};
-  /// Control jobs admitted in a row while fresh data waited (next_work).
-  std::size_t _control_streak{0};
-  /// The reactor's connection ledger; null for a private helper, whose transport is its own.
-  execution_ledger* _ledger{nullptr};
-  /// Ledger units this worker cannot run (its staging covers fewer connections than configured):
-  /// held busy for its lifetime so that no lease is granted a connection that does not exist.
-  std::size_t _withheld{0};
-  /// Reads of the execution contract with GETs still to issue: leased, unleased metadata, and
-  /// the unleased rest.  A read leaves its queue with its last GET; its GETs own it from there.
-  exec_list _xleased;
-  exec_list _xmeta;
-  exec_list _xunleased;
-  /// Whose turn it is when both kinds wait: control-plane jobs or unleased metadata reads, and
-  /// unleased reads or the managed backlog.
-  bool _metadata_jobs_first{true};
-  bool _exec_data_first{true};
-  /// submit() stopped with a retry waiting and a free slot: the retry has no ledger unit to run
-  /// on.  It becomes runnable only when capacity returns, which wakes the worker.
-  bool _starved{false};
-  std::string _upkeep_bucket;
-  clock_type::time_point _next_upkeep{};
-  std::size_t _upkeep_cursor{0};
-  transport_stats _s{};
-};
-
-/// One read accepted through the reactor's rx_context.  Built whole on the submitter's thread
-/// (the plan, the result, every GET with its destination iovecs); from then on only the worker
-/// touches it, and nothing it does to complete the read allocates on its behalf.
-struct rest_reactor::exec_read {
-  std::shared_ptr<io::detail::lease_state> lease;  ///< null: unleased
-  traffic_class traffic{traffic_class::legacy};
-  std::shared_ptr<rx_operation> operation;
-  std::unique_ptr<rx_request_state> state;
-  /// One GET per operation of the plan, in plan order; null once issued.
-  std::vector<std::unique_ptr<reactor_worker::data_op>> ops;
-  std::size_t next{0};     ///< the next GET to issue
-  std::size_t running{0};  ///< GETs issued and not settled (on a connection or awaiting a retry)
-  std::size_t max_parallel{0};
-  bool delivered{false};
-
-  /// Whether the GETs not issued yet must not be: the interest was cancelled, or a GET failed.
-  [[nodiscard]] bool stop_requested() const noexcept
-  {
-    return operation->cancel_requested() || state->failed();
   }
 };
 
@@ -1146,6 +636,12 @@ reactor_worker::reactor_worker(rest_reactor& r, rest_reactor::intake& in, bool p
     epoll_add(_retry_timer.get());
     epoll_add(_transport->completion_fd());
   }
+  // Part buffers may be released on any thread (where the upload state drops them): their
+  // release wakes this loop so the work parked on staging retries.
+  {
+    std::lock_guard lock{_parts->wake_mutex};
+    _parts->wake = [in = &_in] { in->interrupt(); };
+  }
 }
 
 reactor_worker::~reactor_worker()
@@ -1153,6 +649,9 @@ reactor_worker::~reactor_worker()
   for (; _withheld != 0; --_withheld) {
     _ledger->end(unit_source::general, nullptr);
   }
+  // Part buffers outlive the worker (an uncommitted object keeps them): stop waking it.
+  std::lock_guard lock{_parts->wake_mutex};
+  _parts->wake = nullptr;
 }
 
 net::transport_options reactor_worker::transport_options() const
@@ -1269,6 +768,7 @@ void reactor_worker::release_slot(std::size_t index) noexcept
   auto& s = _slots[index];
   s.data.reset();
   s.ctl.reset();
+  s.call.reset();
   s.held = false;
 }
 
@@ -1281,6 +781,8 @@ bool reactor_worker::begin_unit(work& w) noexcept
   if (w.ctl != nullptr) {
     auto* lease = w.ctl->lease.get();
     w.unit = _ledger->try_begin(lease != nullptr ? lease->traffic : traffic_class::metadata, lease);
+  } else if (w.call != nullptr) {
+    w.unit = _ledger->try_begin(w.call->traffic, w.call->lease.get());
   } else if (w.data->exec != nullptr) {
     w.unit = _ledger->try_begin(w.data->exec->traffic, w.data->exec->lease.get());
   } else {
@@ -1310,6 +812,8 @@ void reactor_worker::hold_unit(std::size_t index, work& w) noexcept
   if (s.unit == unit_source::none) { return; }
   if (w.ctl != nullptr) {
     s.lease = w.ctl->lease;
+  } else if (w.call != nullptr) {
+    s.lease = w.call->lease;
   } else if (w.data != nullptr && w.data->exec != nullptr) {
     s.lease = w.data->exec->lease;
   }
@@ -1661,6 +1165,12 @@ std::unique_ptr<reactor_worker::data_op> reactor_worker::next_fresh(std::size_t 
         continue;
       }
     }
+    if (_active->slices.front().kind != io_op_kind::read) {
+      // A write or flush request (homogeneous): every slice becomes write work at once (calls
+      // queued on this worker, consumed by the same submit pass).
+      expand_write();
+      continue;
+    }
     expand_active(free_connections);
   }
 }
@@ -1668,39 +1178,58 @@ std::unique_ptr<reactor_worker::data_op> reactor_worker::next_fresh(std::size_t 
 reactor_worker::work reactor_worker::next_work(std::size_t free_connections)
 {
   work w;
-  // Retries that came due and free stale-connection retries: the first with a unit to run on.
-  // One that waits for a unit of its lease (or for an unreserved one) does not hold up the rest.
-  for (auto it = _ready.begin(); it != _ready.end(); ++it) {
-    if (!begin_unit(*it)) { continue; }
-    w = std::move(*it);
-    _ready.erase(it);
+  for (;;) {
+    // Work handed back by a settlement of this pass runs first (it only queues calls).
+    run_resumed();
+    // Retries that came due and free stale-connection retries: the first with a unit to run on.
+    // One that waits for a unit of its lease (or for an unreserved one, or a write call for a
+    // connection under the write cap) does not hold up the rest.
+    if (take_ready(w)) { return w; }
+    // Leased reads and the calls of leased writes: their connections are reserved, so nothing
+    // queued is in their way.
+    if (_ledger != nullptr && take_exec(_xleased, w, /*overflow=*/true)) { return w; }
+    if (take_call(w, /*leased=*/true)) { return w; }
+    // Metadata -- control-plane jobs (blocking callers) and unleased metadata reads -- goes
+    // before data.  On the metadata pool it waits for nothing else.  Beyond the pool it overflows
+    // into the connections data runs on, but while data is waiting it may hold at most half of
+    // the connections there and take at most that many free slots in a row, so neither a footer
+    // batch nor a stream of metadata calls can starve demand reads or writes (on a
+    // one-connection worker the two alternate).
+    bool const calls_waiting = !_calls.empty() && write_slot_allowed();
+    bool const data_waiting = calls_waiting || _in.writes.size_approx() != 0 || !_pending.empty() ||
+                              _active != nullptr || _in.requests.size_approx() != 0 ||
+                              !_xunleased.empty();
+    if (!data_waiting) { _control_streak = 0; }
+    std::size_t const control_cap =
+      data_waiting ? std::max<std::size_t>(1, _slots.size() / 2) : _slots.size();
+    bool const overflow = overflow_metadata_slots() < control_cap && _control_streak < control_cap;
+    if (take_metadata(w, overflow)) {
+      if (data_waiting && w.unit != unit_source::control) { ++_control_streak; }
+      return w;
+    }
+    // Unleased write calls: on the connections neither reserved nor protected for leases, like
+    // the managed read backlog, and ahead of it (a call is work already under way).
+    if (calls_waiting && take_call(w, /*leased=*/false)) {
+      _control_streak = 0;
+      return w;
+    }
+    // Write and flush requests have their own intake: each slice becomes write work at once
+    // (calls queued on this worker, started in this pass).
+    if (_in.writes.size_approx() != 0) {
+      take_writes();
+      if (!_calls.empty() || !_resumed.empty()) { continue; }
+    }
+    auto const calls_before = _calls.size();
+    if (take_data(w, free_connections)) {
+      _control_streak = 0;
+      return w;
+    }
+    // Write requests expanded into calls or resumed work: start them in this pass.
+    if (_calls.size() != calls_before || !_resumed.empty()) { continue; }
+    // No data could start: metadata takes whatever is free.
+    if (!overflow) { std::ignore = take_metadata(w, /*overflow=*/true); }
     return w;
   }
-  // Leased reads: their connections are reserved, so nothing queued is in their way.
-  if (_ledger != nullptr && take_exec(_xleased, w, /*overflow=*/true)) { return w; }
-  // Metadata -- control-plane jobs (blocking callers) and unleased metadata reads -- goes before
-  // data.  On the metadata pool it waits for nothing else.  Beyond the pool it overflows into
-  // the connections data runs on, but while data is waiting it may hold at most half of the
-  // connections there and take at most that many free slots in a row, so neither a footer batch
-  // nor a stream of metadata calls can starve demand reads (on a one-connection worker the two
-  // alternate).
-  bool const data_waiting = !_pending.empty() || _active != nullptr ||
-                            _in.requests.size_approx() != 0 || !_xunleased.empty();
-  if (!data_waiting) { _control_streak = 0; }
-  std::size_t const control_cap =
-    data_waiting ? std::max<std::size_t>(1, _slots.size() / 2) : _slots.size();
-  bool const overflow = overflow_metadata_slots() < control_cap && _control_streak < control_cap;
-  if (take_metadata(w, overflow)) {
-    if (data_waiting && w.unit != unit_source::control) { ++_control_streak; }
-    return w;
-  }
-  if (take_data(w, free_connections)) {
-    _control_streak = 0;
-    return w;
-  }
-  // No data could start: metadata takes whatever is free.
-  if (!overflow) { std::ignore = take_metadata(w, /*overflow=*/true); }
-  return w;
 }
 
 // ---- submission -------------------------------------------------------------------------------
@@ -1708,19 +1237,26 @@ reactor_worker::work reactor_worker::next_work(std::size_t free_connections)
 void reactor_worker::submit()
 {
   admit_exec();
+  admit_exec_writes();
+  // Handed-back work first: it queues the calls whose settlement frees part buffers, which the
+  // writes parked for a buffer count on.
+  run_resumed();
+  if (_parts->released.exchange(false, std::memory_order_acq_rel)) { requeue_part_waiters(); }
   _starved = false;
   for (;;) {
     int slot = pick_slot();
     if (slot < 0) { break; }
     auto w = next_work(legacy_free_slots());
     if (!w) {
-      // A slot is free and yet nothing started: what waits has no ledger unit to run on.
-      _starved = !_ready.empty();
+      // A slot is free and yet nothing started: what waits has no ledger unit to run on (or, a
+      // write call, no connection under the write cap).
+      _starved = !_ready.empty() || !_calls.empty();
       break;
     }
     // The free stale-connection retry goes to an empty slot (a fresh connection), not to another
     // pooled one that may be just as stale; with none empty, the slot's connection is replaced.
-    if ((w.data != nullptr && w.data->fresh) || (w.ctl != nullptr && w.ctl->fresh_connection)) {
+    if ((w.data != nullptr && w.data->fresh) || (w.ctl != nullptr && w.ctl->fresh_connection) ||
+        (w.call != nullptr && w.call->fresh)) {
       if (int const empty = pick_empty_slot(); empty >= 0) { slot = empty; }
     }
     auto const index = static_cast<std::size_t>(slot);
@@ -1729,6 +1265,10 @@ void reactor_worker::submit()
     hold_unit(index, w);
     if (w.ctl != nullptr) {
       start_control(index, std::move(w.ctl));
+      continue;
+    }
+    if (w.call != nullptr) {
+      start_call(index, std::move(w.call));
       continue;
     }
     auto& op = w.data;
@@ -1747,6 +1287,11 @@ void reactor_worker::submit()
     }
     start_data(index, std::move(op));
   }
+  // A synchronous failure inside the loop may have handed work back: it runs in this pass.  The
+  // calls it queues were not looked at above, so they are not known to be starved.
+  auto const calls_before = _calls.size();
+  run_resumed();
+  if (_calls.size() != calls_before) { _starved = false; }
   if (!_uring_wait) { _transport->flush(); }
 }
 
@@ -1952,6 +1497,20 @@ void reactor_worker::start_control(std::size_t index, std::shared_ptr<control_jo
         x.accept_status    = job->k == kind::list ? 200 : 0;
         x.fresh_connection = job->fresh_connection;
         break;
+      case kind::abort: {
+        // Any object-level request signed from its spec (method, sub-resource query, body):
+        // AbortMultipartUpload today; another kind (DeleteObject) only adds its case here and
+        // its classification in finish_control.
+        request_spec const spec{job->object, job->method, job->query, job->has_body};
+        auth               = _r._ctx->authorizer()->authorize_request(spec, presign_ttl(_cfg));
+        x.method           = detail::http_method_of(job->method);
+        x.has_body         = job->has_body;
+        x.target           = net::body_target::discard;
+        x.accept_status    = 0;
+        x.fresh_connection = job->fresh_connection;
+        ++_s.aborts;
+        break;
+      }
     }
     x.url     = std::move(auth.url);
     x.headers = std::move(auth.headers);
@@ -2046,7 +1605,7 @@ bool reactor_worker::idle() const noexcept
 {
   if (_inflight != 0 || !_copying.empty() || !_ready.empty() || !_pending.empty() ||
       _active != nullptr || !_retry_heap.empty() || !_xleased.empty() || !_xmeta.empty() ||
-      !_xunleased.empty()) {
+      !_xunleased.empty() || !_calls.empty() || !_resumed.empty() || !_part_wait.empty()) {
     return false;
   }
   return std::all_of(_slots.begin(), _slots.end(), [](auto const& s) { return s.free(); });
@@ -2121,6 +1680,8 @@ void reactor_worker::process_completions()
       if (!held) { release_slot(c.slot); }
     } else if (s.ctl != nullptr) {
       finish_control(c.slot, c.result);
+    } else if (s.call != nullptr) {
+      finish_call(c.slot, c.result);
     }
   }
 }
@@ -2149,6 +1710,14 @@ void reactor_worker::fail_work(work& w,
     w.ctl->error = control_error;
     complete_control(w.ctl);
     w.ctl.reset();
+  }
+  if (w.call != nullptr) {
+    // A write call that could not be queued (drain settles its calls before failing the rest).
+    auto c   = std::move(w.call);
+    c->ec    = detail::code_of(control_error);
+    c->error = control_error;
+    if (!c->ec) { c->ec = make_error_code(errc::io_error); }
+    settle_call(std::move(c));
   }
 }
 
@@ -2184,7 +1753,7 @@ void reactor_worker::retry_data(std::unique_ptr<data_op> op,
 {
   // The operation stays owned by `w` until the heap holds it: a failure anywhere in between
   // (the diagnostic text, the backoff, the heap growth) fails it instead of dropping it.
-  work w{std::move(op), nullptr};
+  work w{std::move(op), nullptr, nullptr};
   // The connection goes back for the backoff, and with it the ledger unit: the retry takes one
   // again when it is due (a leased read's, from its lease).
   if (w.data->slot != SIZE_MAX) {
@@ -2250,7 +1819,7 @@ bool reactor_worker::finish_data(std::size_t index, net::exchange_result& r)
     unstage(request);     // it leaves the connection; submit() stages it again
     release_unit(index);  // and takes a unit again when it is picked
     request.slot = SIZE_MAX;
-    push_ready(work{std::move(slot.data), nullptr}, /*front=*/true);
+    push_ready(work{std::move(slot.data), nullptr, nullptr}, /*front=*/true);
     return false;
   }
 
@@ -2340,7 +1909,7 @@ void reactor_worker::finish_control(std::size_t index, net::exchange_result& r) 
   // `w` owns the job until it is completed or handed to a queue: a failure in between (the
   // diagnostic text, the backoff, the heap growth) completes it with that error, so its waiting
   // caller is never left without an answer.
-  work w{nullptr, std::move(_slots[index].ctl)};
+  work w{nullptr, std::move(_slots[index].ctl), nullptr};
   release_slot(index);
   try {
     auto& job  = *w.ctl;
@@ -2351,6 +1920,19 @@ void reactor_worker::finish_control(std::size_t index, net::exchange_result& r) 
         CUCASCADE_LOG_DEBUG(
           "rest_reactor: warm-up exchange to {} failed: {}", job.bucket, r.ec.message());
       }
+      job.result = std::move(r);
+      complete_control(w.ctl);
+      return;
+    }
+    if (job.k == kind::abort) {
+      // Best effort, one attempt: bucket lifecycle rules collect an upload whose abort failed.
+      if (r.ec || r.meta.status / 100 != 2) {
+        CUCASCADE_LOG_DEBUG("rest_reactor: AbortMultipartUpload for {}/{} failed: {}",
+                            job.object.bucket,
+                            job.object.key,
+                            r.ec ? r.ec.message() : "HTTP " + std::to_string(r.meta.status));
+      }
+      job.ec     = r.ec;
       job.result = std::move(r);
       complete_control(w.ctl);
       return;
@@ -2437,7 +2019,8 @@ bool reactor_worker::start_copy(std::size_t index)
   bool const hold =
     _cfg.hold_slot_during_copy || (op.lease && (_arena == nullptr || !_arena->detach(op.lease)));
   // Capacity reserved above and parked_copy moves without throwing: this cannot fail.
-  _copying.push_back(parked_copy{hold ? index : SIZE_MAX, std::move(event), std::move(slot.data)});
+  _copying.push_back(
+    parked_copy{hold ? index : SIZE_MAX, std::move(event), std::move(slot.data), nullptr});
   slot.held = hold;
   return hold;
 }
@@ -2449,6 +2032,13 @@ void reactor_worker::poll_copies()
     auto const result = it->event->query();
     if (result == query_result::in_progress) {
       ++it;
+      continue;
+    }
+    if (it->write != nullptr) {
+      // D2H into a part buffer (a device write): the bytes are assembled, or the write fails.
+      recycle_event(std::move(it->event));
+      d2h_copied(*it, result == query_result::success);
+      it = _copying.erase(it);
       continue;
     }
     if (result == query_result::success) {
@@ -2499,8 +2089,15 @@ void reactor_worker::collect_due_retries()
 
 bool reactor_worker::runnable() const
 {
-  // Ready work with a free slot to run on -- and, as far as submit() could tell, a ledger unit.
-  return !_ready.empty() && !_starved && pick_slot() >= 0;
+  // Writes parked for a part buffer whose release came after this pass's submit() looked, or
+  // ready work with a free slot to run on -- and, as far as submit() could tell, a ledger unit
+  // (and for a write call a connection under the write cap: take_ready skips it otherwise).
+  if (_parts->released.load(std::memory_order_acquire) && !_part_wait.empty()) { return true; }
+  if (_ready.empty() || _starved || pick_slot() < 0) { return false; }
+  bool const calls_allowed = write_slot_allowed();
+  return std::any_of(_ready.begin(), _ready.end(), [calls_allowed](work const& w) {
+    return w.call == nullptr || w.call->lease != nullptr || calls_allowed;
+  });
 }
 
 void reactor_worker::wait()
@@ -2510,7 +2107,13 @@ void reactor_worker::wait()
   // its producer wrote the wake-up eventfd.  What submit() could not start for want of a slot
   // waits for a completion, which wakes the loop; anything else runnable is polled for at once.
   std::int64_t timeout_us = _copying.empty() ? -1 : _cfg.copy_poll_interval.count();
-  auto const net_ms       = _transport->timeout_ms();
+  if (!_resumed.empty() || calls_runnable() ||
+      (_parts->released.load(std::memory_order_acquire) && !_part_wait.empty())) {
+    // Work came back during the pass (a part buffer released on another thread), or a write call
+    // could start: never block on it.
+    timeout_us = 0;
+  }
+  auto const net_ms = _transport->timeout_ms();
   if (net_ms >= 0) {
     timeout_us =
       timeout_us < 0 ? net_ms * 1000LL : std::min<std::int64_t>(timeout_us, net_ms * 1000LL);
@@ -2601,6 +2204,8 @@ void reactor_worker::publish_stats() noexcept
   s.mtu_fallbacks = t.mtu_fallbacks;
   s.mss_min       = t.mss_min;
   s.mss_max       = t.mss_max;
+
+  s.part_buffers_live = _parts->live.load(std::memory_order_relaxed);
   _r._stats->store(s);
 }
 
@@ -2658,9 +2263,19 @@ void reactor_worker::drain(std::exception_ptr failure) noexcept
     std::lock_guard lock(_r._enqueue_mutex);
     _r._accepting = false;
   }
+  _draining = true;  // write work settled from now on fails instead of continuing
   // The kernel may still write into staging or caller memory: reap everything first.
   _transport->shutdown();
   for (auto& copy : _copying) {
+    if (copy.write != nullptr) {
+      // A device write's D2H into a part buffer: let the DMA finish, then cancel the write.
+      try {
+        copy.event->synchronize();
+      } catch (...) {  // NOLINT(bugprone-empty-catch): the write fails either way
+      }
+      d2h_copied(copy, false);
+      continue;
+    }
     if (copy.op == nullptr) { continue; }
     try {
       copy.event->synchronize();
@@ -2674,6 +2289,7 @@ void reactor_worker::drain(std::exception_ptr failure) noexcept
     }
   }
   _copying.clear();
+  drain_writes(error);
   for (std::size_t i = 0; i < _slots.size(); ++i) {
     auto& s = _slots[i];
     if (s.data != nullptr) { fail_data(s.data, error_for(s.data)); }
@@ -2707,11 +2323,13 @@ void reactor_worker::drain(std::exception_ptr failure) noexcept
   _in.close(control_error);
   if (!_private) {
     std::unique_ptr<grouped_io_request> group;
-    while (_in.requests.try_dequeue(group)) {
-      if (group == nullptr) { continue; }
-      _r._queued_bytes.fetch_sub(group->remaining_bytes(), std::memory_order_relaxed);
-      group->cancel_remaining(error);
-      group.reset();
+    for (auto* queue : {&_in.requests, &_in.writes}) {
+      while (queue->try_dequeue(group)) {
+        if (group == nullptr) { continue; }
+        _r._queued_bytes.fetch_sub(group->remaining_bytes(), std::memory_order_relaxed);
+        group->cancel_remaining(error);
+        group.reset();
+      }
     }
     // Reads of the execution contract with GETs never issued: the queued ones and what arrived
     // since the last pass.  The intake accepts no more of them.
@@ -2724,6 +2342,15 @@ void reactor_worker::drain(std::exception_ptr failure) noexcept
       auto const entry = std::move(rest.front());
       rest.pop_front();
       drop_exec(entry, exec_failure);
+    }
+    // Writes of the execution contract the worker never took, and the ones whose commit it
+    // never ran.
+    exec_write_list writes;
+    _in.take_exec_writes(writes, /*close=*/true);
+    while (!writes.empty()) {
+      auto const entry = std::move(writes.front());
+      writes.pop_front();
+      drop_exec_write(entry, exec_failure);
     }
   }
 }
@@ -2784,17 +2411,15 @@ class private_driver {
 // =================================================================================================
 
 // =================================================================================================
-// the I/O execution contract: this reactor's connections as an rx_context
+// the I/O execution contract: this reactor's connections as an rx_context and a tx_context
 // =================================================================================================
 
-class rest_reactor::rx_side final : public rx_context {
+/// What both directions share: one ledger counts the connections, whichever way the bytes go.
+template <class Base>
+class rest_reactor::exec_side : public Base {
  public:
-  explicit rx_side(rest_reactor& r) noexcept : _r(r) {}
+  explicit exec_side(rest_reactor& r) noexcept : _r(r) {}
 
-  [[nodiscard]] io_capabilities capabilities() const noexcept override
-  {
-    return _r.exec_capabilities();
-  }
   [[nodiscard]] usable_capacity capacity() const noexcept override { return _r.exec_capacity(); }
 
   usable_capacity warmup(std::size_t units) override
@@ -2836,8 +2461,9 @@ class rest_reactor::rx_side final : public rx_context {
     return _r._ledger->execution_returned();
   }
 
-  /// Stops what goes through this context: no new leases, no new reads.  Reads already accepted
-  /// run to their end, and the reactor keeps serving its other callers.
+  /// Stops what goes through the execution contract, in both directions (they share the
+  /// ledger): no new leases, no new reads or writes.  Work already accepted runs to its end, and
+  /// the reactor keeps serving its other callers.
   void shutdown() noexcept override
   {
     {
@@ -2845,6 +2471,19 @@ class rest_reactor::rx_side final : public rx_context {
       _r._exec_closed = true;
     }
     _r._ledger->close();
+  }
+
+ protected:
+  rest_reactor& _r;
+};
+
+class rest_reactor::rx_side final : public exec_side<rx_context> {
+ public:
+  using exec_side<rx_context>::exec_side;
+
+  [[nodiscard]] io_capabilities capabilities() const noexcept override
+  {
+    return _r.exec_capabilities();
   }
 
   [[nodiscard]] std::shared_ptr<rx_operation> submit(lease_ref const& lease,
@@ -2858,9 +2497,28 @@ class rest_reactor::rx_side final : public rx_context {
   {
     return _r.submit_exec(nullptr, std::move(request), traffic);
   }
+};
 
- private:
-  rest_reactor& _r;
+class rest_reactor::tx_side final : public exec_side<tx_context> {
+ public:
+  using exec_side<tx_context>::exec_side;
+
+  [[nodiscard]] io_capabilities capabilities() const noexcept override
+  {
+    return _r.exec_tx_capabilities();
+  }
+
+  [[nodiscard]] std::shared_ptr<tx_operation> submit(lease_ref const& lease,
+                                                     tx_request request) override
+  {
+    return _r.submit_exec_write(&lease, std::move(request), lease.traffic());
+  }
+
+  [[nodiscard]] std::shared_ptr<tx_operation> submit_unleased(tx_request request,
+                                                              traffic_class traffic) override
+  {
+    return _r.submit_exec_write(nullptr, std::move(request), traffic);
+  }
 };
 
 rest_reactor::rest_reactor(std::shared_ptr<reactor_context> ctx,
@@ -2898,6 +2556,7 @@ rest_reactor::rest_reactor(std::shared_ptr<reactor_context> ctx,
   // One unit per configured connection.  Leases can be taken before the worker starts.
   _ledger = execution_ledger::create(_config.max_connections, _config.metadata_connections);
   _rx     = std::make_unique<rx_side>(*this);
+  _tx     = std::make_unique<tx_side>(*this);
   // Capacity that comes back on another thread (a lease released, protected or metadata units
   // changed) can make queued work runnable: the worker has to look.  What comes back on the
   // worker's own thread needs no wake-up, since it submits again before it waits.  The callback
@@ -2968,11 +2627,13 @@ void rest_reactor::worker_loop(std::stop_token const& stop_token)
     }
     _intake->close(error);
     std::unique_ptr<grouped_io_request> group;
-    while (_intake->requests.try_dequeue(group)) {
-      if (group == nullptr) { continue; }
-      _queued_bytes.fetch_sub(group->remaining_bytes(), std::memory_order_relaxed);
-      group->cancel_remaining(error);
-      group.reset();
+    for (auto* queue : {&_intake->requests, &_intake->writes}) {
+      while (queue->try_dequeue(group)) {
+        if (group == nullptr) { continue; }
+        _queued_bytes.fetch_sub(group->remaining_bytes(), std::memory_order_relaxed);
+        group->cancel_remaining(error);
+        group.reset();
+      }
     }
     exec_list rest;
     _intake->take_exec(rest, /*close=*/true);
@@ -2981,6 +2642,14 @@ void rest_reactor::worker_loop(std::stop_token const& stop_token)
       rest.pop_front();
       reactor_worker::drop_exec(entry, error);
     }
+    exec_write_list writes;
+    _intake->take_exec_writes(writes, /*close=*/true);
+    while (!writes.empty()) {
+      auto const entry = std::move(writes.front());
+      writes.pop_front();
+      reactor_worker::drop_exec_write(entry, error);
+    }
+    reactor_worker::fail_handed_back(*_intake, std::make_error_code(std::errc::operation_canceled));
   }
   t_worker_intake = nullptr;
   std::lock_guard lock(_enqueue_mutex);
@@ -3017,19 +2686,6 @@ void rest_reactor::enqueue(std::unique_ptr<grouped_io_request> req) noexcept
     req->cancel_remaining(std::make_error_code(std::errc::invalid_argument));
     return;
   }
-  // A write or flush slice must never be read as a GET: fail the whole request.
-  if (std::ranges::any_of(req->slices, [](prepared_io_slice const& slice) {
-        return slice.kind != io_op_kind::read;
-      })) {
-    std::exception_ptr error;
-    try {
-      throw not_implemented_error("rest: write");
-    } catch (...) {
-      error = std::current_exception();
-    }
-    req->cancel_remaining(error);
-    return;
-  }
   auto const bytes = req->remaining_bytes();
   auto const error = std::make_error_code(std::errc::operation_canceled);
   bool enqueued    = false;
@@ -3038,8 +2694,9 @@ void rest_reactor::enqueue(std::unique_ptr<grouped_io_request> req) noexcept
     if (_accepting) {
       _queued_bytes.fetch_add(bytes, std::memory_order_relaxed);
       auto const priority = req->priority;
+      bool const write    = !req->slices.empty() && req->slices.front().kind != io_op_kind::read;
       try {
-        enqueued = _intake->requests.enqueue(std::move(req), priority);
+        enqueued = (write ? _intake->writes : _intake->requests).enqueue(std::move(req), priority);
       } catch (...) {
         enqueued = false;
       }
@@ -3104,6 +2761,8 @@ void rest_reactor::warmup(std::string bucket)
 // =================================================================================================
 
 rx_context& rest_reactor::rx() noexcept { return *_rx; }
+
+tx_context& rest_reactor::tx() noexcept { return *_tx; }
 
 io_capabilities rest_reactor::exec_capabilities() const noexcept
 {
@@ -3732,25 +3391,6 @@ std::unique_ptr<rest_reactor::io_object_type> rest_reactor::create_io_object(std
   // reactor instance — see rest_ioctx::create_io_object.
   throw std::logic_error(
     "rest_reactor::create_io_object: use rest_ioctx::create_io_object (needs HEAD + authorizer)");
-}
-
-std::unique_ptr<rest_reactor::io_object_type> rest_reactor::create_io_object_for_write(
-  std::string /*path*/, write_open_options /*options*/)
-{
-  throw not_implemented_error("rest: open_io_object_for_write");
-}
-
-std::size_t rest_reactor::host_write(io_object_type const& /*object*/,
-                                     std::size_t /*offset*/,
-                                     std::size_t /*size*/,
-                                     std::uint8_t const* /*src*/)
-{
-  throw not_implemented_error("rest: host_write");
-}
-
-void rest_reactor::flush(io_object_type const& /*object*/)
-{
-  throw not_implemented_error("rest: flush");
 }
 
 std::vector<byte_range> rest_reactor::align_and_coalesce(std::span<const byte_range> ranges,

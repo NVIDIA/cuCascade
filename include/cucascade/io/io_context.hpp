@@ -714,6 +714,12 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// @c ~templated_ioctx).
   std::shared_ptr<cache::metadata_store> _metadata_store{std::make_shared<cache::metadata_store>()};
 
+  /// Drop what the prefetching cache (when attached) and the metadata store
+  /// hold for @p object_path.  The write front ends call it around every
+  /// write; a backend whose written bytes become visible later (an object
+  /// store's commit) calls it again at that point.
+  void invalidate_cached(std::string_view object_path) noexcept;
+
  private:
   /// Set while the managed execution path is enabled.
   std::shared_ptr<detail::managed_execution> _managed;
@@ -730,10 +736,6 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
                                               std::span<const write_slice> device_slices,
                                               ::cuda::stream_ref stream,
                                               io_priority priority) noexcept;
-
-  /// Drop what the prefetching cache (when attached) and the metadata store
-  /// hold for @p object_path.
-  void invalidate_cached(std::string_view object_path) noexcept;
 
   /// Stamp a freshly opened object with its path's metadata epoch.
   std::shared_ptr<io_object> stamped(std::shared_ptr<io_object> object) noexcept

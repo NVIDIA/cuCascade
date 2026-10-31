@@ -126,7 +126,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     io/rest/test_rest_pool_plan.cpp
     io/rest/test_rest_read_robustness.cpp
     io/rest/test_rest_validation_tag.cpp
-    io/rest/test_rest_write_unimplemented.cpp
+    io/rest/test_rest_write.cpp
     io/rest/test_shared_byte_span.cpp
     io/rest/test_staging_arena.cpp
     io/rest/s3/test_loopback_s3_server.cpp
@@ -203,6 +203,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     io/execution/test_read_handle.cpp
     io/execution/test_read_route.cpp
     io/execution/test_rest_rx_context.cpp
+    io/execution/test_rest_tx_context.cpp
     io/execution/test_uring_exec_context.cpp
     # Replaces the global operator new for the whole test binary
     utils/allocation_counter.cpp)

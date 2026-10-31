@@ -585,6 +585,32 @@ struct device_cpy_request {
   return total;
 }
 
+struct io_op_request;
+
+/**
+ * @brief Follows one physical operation to its end (see @c io_op_request::observer).
+ *
+ * A request's coordinator reports one outcome for the whole request.  An observer is told the
+ * outcome of each operation it was attached to, with the error that ended it.
+ */
+class io_op_observer {
+ public:
+  io_op_observer()                                 = default;
+  io_op_observer(io_op_observer const&)            = delete;
+  io_op_observer& operator=(io_op_observer const&) = delete;
+  virtual ~io_op_observer()                        = default;
+
+  /**
+   * @brief @p op ended: successfully when @p error is null, else with @p error.
+   *
+   * Runs exactly once per operation, on the thread that completes it (a reactor worker), after
+   * the operation's @c on_complete callback and before its coordinator is credited.  Must not
+   * throw and must not block on the completing reactor.
+   */
+  virtual void on_outcome(io_op_request const& op,
+                          grouped_coordinator::error_type const* error) noexcept = 0;
+};
+
 /**
  * @brief Backend-neutral physical operation produced by a reactor worker.
  *
@@ -596,6 +622,10 @@ struct device_cpy_request {
  * range the operation wrote; @ref finish_success first raises the object's
  * size to its end (@c io_object::note_written), so a reactor reports a write
  * as successful only once every byte of @ref io_rng is in the file.
+ *
+ * An operation may name an @ref observer: whoever follows operations one by
+ * one rather than through the request's coordinator (a write of the I/O
+ * execution contract, which reports each extent on its own).
  */
 struct io_op_request {
   std::shared_ptr<const io_object> obj;
@@ -607,12 +637,15 @@ struct io_op_request {
   std::shared_ptr<grouped_coordinator> coordinator;
   std::shared_ptr<prepared_io_completion> on_complete;
   std::vector<cache::cached_chunk*> completion_chunks;
+  /// Told how this operation ended, or null (see @ref io_op_observer).
+  std::shared_ptr<io_op_observer> observer;
 
   void finish_success() noexcept
   {
     if (_terminal.exchange(true, std::memory_order_acq_rel)) return;
     if (kind == io_op_kind::write && obj != nullptr) { obj->note_written(io_rng.end()); }
     if (on_complete != nullptr) { (*on_complete)(completion_chunks, true); }
+    if (observer != nullptr) { observer->on_outcome(*this, nullptr); }
     coordinator->on_complete();
   }
 
@@ -621,6 +654,7 @@ struct io_op_request {
   {
     if (_terminal.exchange(true, std::memory_order_acq_rel)) return;
     if (on_complete != nullptr) { (*on_complete)(completion_chunks, host_data_valid); }
+    if (observer != nullptr) { observer->on_outcome(*this, &error); }
     coordinator->report_error(error);
   }
 

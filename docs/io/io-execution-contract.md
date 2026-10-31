@@ -146,7 +146,7 @@ complete leased path returns none.
 
 | Backend | Unit | Context | Configuration |
 |---|---|---|---|
-| REST | connection | `rest_reactor::rx()`, RX only | `metadata_connections`, `exec_target_bytes`, `exec_max_gap_bytes` |
+| REST | connection | `rest_reactor::rx()` / `tx()`, one ledger for both | `metadata_connections`, `exec_target_bytes`, `exec_max_gap_bytes`, `write_split_bytes`, `max_write_connections` |
 | Local io_uring | ring operation | `uring_reactor::rx()` / `tx()`, a ring of their own | `exec_queue_depth`, `exec_metadata_units`, `exec_target_bytes`, `exec_max_gap_bytes` |
 | cuFile | lane | `cufile_reactor::rx()` / `tx()` into device memory, `host_rx()` / `host_tx()` into host memory | `exec_lanes` |
 
@@ -155,6 +155,20 @@ holds. A gap of at most `exec_max_gap_bytes` is bridged into the request's scrat
 without scratch is never bridged. A read whose every range lies in the footer stash completes
 inline, without a connection. Signing, TLS, retries, the stale-connection retry and the ETag
 precondition stay in the reactor.
+
+REST writes. `tx()` writes host storage to an object opened with `open_io_object_for_write`
+(an S3 upload: single PUT or multipart). One physical operation is one part of the upload
+(`write_split_bytes`): an extent is cut at the object's part boundaries, a whole part is sent
+from the extent's storage and anything else is assembled in a part buffer of the context's host
+resource. Every S3 call of the request (CreateMultipartUpload, UploadPart, PUT,
+CompleteMultipartUpload) holds a unit of its lease while it holds a connection. `flush` commits
+the object after the last piece; nothing is visible in the store before that, and a request with
+no extent only commits. `rx()` and `tx()` of a reactor share its ledger, so a lease reserves
+connections whichever direction it is used in, and shutting either down closes both. Unleased
+writes (`submit_unleased`, and the managed `ioctx` write calls) are held to
+`max_write_connections`. A request the worker has taken is not cancelled: its pieces finish and
+the result says which extents are in the upload. Device sources are refused with
+`not_supported`. See `rest-transport.md`, "Writes".
 
 Local io_uring. The contract runs on a dedicated ring with its own driver thread, created at the
 first `warmup`, `warm` or submission. Legacy traffic stays on the reactor's ring and never shares
