@@ -160,7 +160,10 @@ no heap allocation to take or return a lease). Per connection it keeps a floor
 to `min_segment_bytes`, which it keeps; and holds at most `max_segment_bytes`, returning what is
 above `min_segment_bytes` when another reactor is short (below), when it has not needed that
 much over the last two 500 ms windows, when the worker has been idle for 200 ms, or on
-`rest_ioctx::trim_staging()` (which goes down to the floor). Arenas do not hand blocks to each
+`rest_ioctx::trim_staging()` (which goes down to the floor). `staging_max_bytes` lowers the
+most a connection may hold; at the floor an arena is its floors and nothing else, so the
+reactors' share of the host resource is fixed (a REMOTE spill context does this to keep its part
+buffers' share apart, remote-tier-design.md). Arenas do not hand blocks to each
 other; they share through the host resource. A reactor whose growth is refused bumps a counter
 in the shared `reactor_context`, and every other reactor of the pool, at its next lease or loop
 pass, returns the blocks it has free above `min_segment_bytes` (not those in use, and it keeps
@@ -283,6 +286,20 @@ every claim exactly once.
   under `max_write_connections`.
 - **User-space TLS:** bodies are sealed 16 records (256 KiB) per SEND (`tx_batch_records`).
   kTLS sends straight from the body iovecs.
+- **Delete:** `ioctx::remove_io_object[_async]` maps to `DeleteObject` (`DELETE /bucket/key`), a
+  control job on the ioctx's control reactor signed from its request spec like
+  AbortMultipartUpload, retried with `max_retry_attempts` (403 final). 2xx is success; so is a
+  404 `NoSuchKey`, or a 404 without a code whose error body was read to its end (the key is gone,
+  also while the reactor stops); another 404 (e.g. `NoSuchBucket`) fails, and a 404 whose error
+  body was cut or not drained is retried like a transport error. On the reactor's ledger a
+  delete someone waits for is control-plane work (a metadata unit, like HEAD); `io_priority::low`
+  makes it background work: unleased, never on the metadata pool, and started only when no reads
+  or writes were handed out. The job owns the promise, so the
+  future may be dropped; before `start()` / after `shutdown()` it runs on a private helper like
+  `head_object`; a delete queued or in flight at shutdown fails with `operation_canceled`. The
+  ioctx front end invalidates the path before and after, as for a write. The REMOTE memory tier
+  deletes its objects this way (remote-tier-design.md); the local backends report
+  `not_supported`.
 - **Object:** `rest_write_object::size()` is the end of the highest byte written,
   `validation_tag()` empty until the commit and the new ETag after it; its identity is
   `opened_handle` of size 0, as for every writable object. Lifetime: flush or drop every write
@@ -337,4 +354,5 @@ sends, receives, direct and scratch bytes, timeouts and stalls, kTLS control rec
 rejects and fallbacks, the smallest and largest MSS observed; for writes: PUTs and UploadParts
 (and their bytes, of which zeros), creates, completes, Complete re-sends after a `200 OK` +
 `<Error>`, aborts, commits and commit failures, write failures, D2H copies, part-buffer waits,
-the part buffers live and the writes accepted through the TX context (`exec_writes`).
+the part buffers live and the writes accepted through the TX context (`exec_writes`);
+DeleteObject requests (`deletes`).

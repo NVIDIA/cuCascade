@@ -7,7 +7,7 @@ Comprehensive documentation for the cuCascade GPU memory management library.
 | Document | Description |
 |----------|-------------|
 | [Architecture Overview](ARCHITECTURE.md) | High-level system design, component relationships, and data flow |
-| [Memory Management](memory-management.md) | Deep dive into the three-tier memory system, reservations, and allocators |
+| [Memory Management](memory-management.md) | Deep dive into the tiered memory system (GPU, HOST, DISK, REMOTE), reservations, and allocators |
 | [Data Management](data-management.md) | Data batch lifecycle, repositories, and representation conversion |
 | [Topology & Configuration](topology-and-configuration.md) | Hardware discovery, NUMA awareness, and system configuration |
 | [cuFile / GPUDirect Storage backend](io/cufile-gds.md) | One lane reactor per GPU, the registered arena, read and write paths, stream ordering, Storage Scale checklist |
@@ -17,6 +17,7 @@ Comprehensive documentation for the cuCascade GPU memory management library.
 | [CI and the Merge Queue](ci.md) | PR testing, approvals, queue entry, diagnostics, and retries |
 | [Data Batch State Transitions](data_batch_state_transitions.md) | State machine reference for `data_batch` |
 | [Bandwidth Profiler](bandwidth-profiler.md) | Design of `measure_bandwidth`, which measures pairwise transfer throughput between memory spaces |
+| [REMOTE tier](io/remote-tier-design.md) | Spilling batches to an S3 object store: configuration, object naming, failure handling, lifecycle-rule requirement |
 
 ## Reading Paths
 
@@ -39,7 +40,7 @@ Comprehensive documentation for the cuCascade GPU memory management library.
 
 cuCascade is built as layered libraries. At the bottom, `cucascade_topology_discovery` provides NVML/sysfs hardware topology discovery (`src/memory/topology_discovery.cpp`; the only library built with `CUCASCADE_TOPOLOGY_ONLY`). On top of it, the cudf-free core library (`cucascade`) contains two main modules, plus CUDA event and batched device-copy helpers (`include/cucascade/cuda/`, `src/cuda/`):
 
-- **Memory Module** (`include/cucascade/memory/`, `src/memory/`): Manages a three-tier memory hierarchy (GPU, HOST, DISK) with reservation-based allocation, per-stream tracking, NUMA-aware host allocation, and pluggable OOM/limit policies.
+- **Memory Module** (`include/cucascade/memory/`, `src/memory/`): Manages a tiered memory hierarchy (GPU, HOST, DISK, REMOTE object store) with reservation-based allocation, per-stream tracking, NUMA-aware host allocation, and pluggable OOM/limit policies.
 
 - **Data Module** (`include/cucascade/data/`, `src/data/`): Manages data lifecycle across memory tiers with reader/writer-locked batches (`idle`, `read_only` and `mutable_locked` states, accessed through the RAII `read_only_data_batch`/`mutable_data_batch` handles), type-indexed representation converters, and partitioned (optionally position-ordered) repository storage for multi-pipeline coordination.
 
