@@ -655,3 +655,37 @@ TEST_CASE("rest tx: an object written through two reactors commits through eithe
   CHECK(first.idle_units() == 1);
   CHECK(second.idle_units() == 1);
 }
+
+TEST_CASE("rest: a background DeleteObject waits for a connection no lease holds",
+          "[io_exec][rest][delete]")
+{
+  auto cfg                 = tx_config(3);
+  cfg.metadata_connections = 1;
+  tx_rig r(cfg);
+  r.server.put_stored_object("now.bin", rest_test_payload(4096));
+  r.server.put_stored_object("later.bin", rest_test_payload(4096));
+
+  // Every general connection is reserved.  A delete someone waits for is control-plane work: it
+  // runs on the metadata connection.  A background one (io_priority::low) is unleased work like
+  // the managed backlog, never on the metadata pool, and waits for the reservation to end.
+  auto lease = r.tx().try_acquire({traffic_class::spill, 2, 0});
+  REQUIRE(lease);
+  auto now = r.ioctx->remove_io_object_async("s3://bkt/now.bin");
+  REQUIRE(std::move(now).wait(wait_bound));
+  std::move(now).get(1s);
+  CHECK_FALSE(r.server.stored_object("now.bin").has_value());
+  CHECK(r.server.delete_object_count() == 1);
+
+  auto later = r.ioctx->remove_io_object_async("s3://bkt/later.bin", io_priority::low);
+  CHECK_FALSE(std::move(later).wait(100ms));
+  CHECK(r.server.delete_object_count() == 1);
+  CHECK(r.server.stored_object("later.bin").has_value());
+
+  lease.release();
+  REQUIRE(std::move(later).wait(wait_bound));
+  std::move(later).get(1s);
+  CHECK_FALSE(r.server.stored_object("later.bin").has_value());
+  CHECK(r.server.delete_object_count() == 2);
+  CHECK(r.ioctx->stats().deletes == 2);
+  REQUIRE(eventually([&] { return r.tx().capacity().unleased_busy_units == 0; }));
+}
