@@ -662,6 +662,45 @@ TEST_CASE("rest device reads: a retry gives its staging back for the backoff",
   CHECK(mr.get_available_memory() == capacity);
 }
 
+TEST_CASE("rest reactors capped at the staging floor never grow their staging",
+          "[rest][e2e][staging][gpu]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+  constexpr std::size_t mib      = 1UL << 20;
+  constexpr std::size_t capacity = 128 * mib;
+  cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
+  cucascade::memory::fixed_size_host_memory_resource mr{
+    0, upstream, capacity, capacity, mib, 16, 1};
+  auto payload = rest_test_payload(32 * mib);
+  loopback_range_server server(payload);
+  auto cfg              = rest_contract_config();  // four connections, 1 MiB floor each
+  cfg.staging_max_bytes = cfg.staging_floor_bytes;
+  auto fx               = make_ioctx(server, cfg, &mr);
+  {
+    rest_shutdown_guard cleanup{*fx.ioctx};
+    auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
+    rmm::cuda_stream stream;
+    rmm::device_buffer destination(payload.size(), stream);
+    auto read = fx.ioctx->device_read_async_io(*object,
+                                               0,
+                                               payload.size(),
+                                               static_cast<std::uint8_t*>(destination.data()),
+                                               ::cuda::stream_ref{stream.value()});
+    REQUIRE(std::move(read).get(30s) == payload.size());
+    require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
+                             payload);
+    // Plenty of memory, and none of it taken: the read ran in GETs of the floor.
+    auto const stats = fx.ioctx->reactor_stats();
+    CHECK(stats.staging_held_bytes == 4 * mib);
+    CHECK(stats.staging_refill_failures == 0);
+    CHECK(stats.staging_splits >= 1);
+    CHECK(stats.gets >= 32);
+    CHECK(stats.failures == 0);
+    CHECK(mr.get_available_memory() == capacity - 4 * mib);
+  }
+  CHECK(mr.get_available_memory() == capacity);
+}
+
 TEST_CASE("rest reactors return pinned staging when idle and on request",
           "[rest][e2e][staging][gpu]")
 {

@@ -195,6 +195,13 @@ struct config {
   /// @c rest_ioctx::trim_staging.  A GET given less staging than
   /// its segment fetches what fits and the rest of the range follows as a further GET.
   std::size_t staging_floor_bytes{1UL << 20};
+  /// The most pinned staging a reactor holds per connection, or 0 (the default) for
+  /// @c max_segment_bytes.  At @c staging_floor_bytes or below, a reactor's staging is its floor
+  /// and nothing else: it never asks the host resource for more, so whatever else that resource
+  /// serves (the part buffers of writes) is never short because of reads, and the reactors'
+  /// share of it is exactly @c max_connections x @c staging_floor_bytes each.  Staged GETs are
+  /// then at most this large.
+  std::size_t staging_max_bytes{0};
 
   // -- transport ---------------------------------------------------------------
 

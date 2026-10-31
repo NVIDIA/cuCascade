@@ -592,11 +592,15 @@ reactor_worker::reactor_worker(rest_reactor& r, rest_reactor::intake& in, bool p
     detail::staging_arena_options options;
     options.slots       = _cfg.max_connections;
     options.floor_bytes = _cfg.staging_floor_bytes;
-    options.soft_bytes  = _cfg.min_segment_bytes;
-    options.max_bytes   = _cfg.max_segment_bytes;
-    options.pressure    = &_r._ctx->staging_pressure();
-    _arena              = std::make_unique<detail::staging_arena>(*host, options);
-    connections         = _arena->slots();
+    // staging_max_bytes caps what a connection may hold; at the floor the arena never grows.
+    auto const ceiling = _cfg.staging_max_bytes != 0
+                           ? std::max(_cfg.staging_max_bytes, _cfg.staging_floor_bytes)
+                           : _cfg.max_segment_bytes;
+    options.soft_bytes = std::min(_cfg.min_segment_bytes, ceiling);
+    options.max_bytes  = ceiling;
+    options.pressure   = &_r._ctx->staging_pressure();
+    _arena             = std::make_unique<detail::staging_arena>(*host, options);
+    connections        = _arena->slots();
     if (connections < _cfg.max_connections) {
       CUCASCADE_LOG_ERROR(
         "rest_reactor {}: the host resource covers the {}-byte staging floor of only {} of {} "
