@@ -16,6 +16,7 @@
  */
 
 #include "utils/cudf_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/mock_test_utils.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -1377,7 +1378,7 @@ TEST_CASE("gpu_table_representation rejects a stream owned by another device",
 {
   int device_count = 0;
   CUCASCADE_CUDA_TRY(cudaGetDeviceCount(&device_count));
-  if (device_count < 2) { SKIP("requires at least two CUDA devices"); }
+  if (device_count < 2) { CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices"); }
 
   rmm::cuda_set_device_raii const pin_device{rmm::cuda_device_id{0}};
 
@@ -1490,7 +1491,7 @@ TEST_CASE("gpu_table_representation works on its own device whichever device is 
 {
   int device_count = 0;
   CUCASCADE_CUDA_TRY(cudaGetDeviceCount(&device_count));
-  if (device_count < 2) { SKIP("requires at least two CUDA devices"); }
+  if (device_count < 2) { CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices"); }
 
   // The table, its space, and its writer stream live on device 1.
   std::shared_ptr<memory::memory_space> device1_space;

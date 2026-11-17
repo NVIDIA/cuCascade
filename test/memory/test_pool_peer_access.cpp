@@ -29,6 +29,7 @@
  */
 
 #include "log/log_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/common.hpp>
@@ -843,9 +844,9 @@ TEST_CASE("Pool peer access grants are per pool, repeatable, and include self-ac
   auto const device_count_error = cudaGetDeviceCount(&device_count);
   if (device_count_error != cudaSuccess) {
     INFO("cudaGetDeviceCount error code: " << static_cast<int>(device_count_error));
-    SKIP("CUDA runtime is unavailable");
+    CUCASCADE_SKIP_MISSING_HARDWARE("CUDA runtime is unavailable");
   }
-  if (device_count < 2) { SKIP("requires at least two CUDA devices"); }
+  if (device_count < 2) { CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices"); }
 
   constexpr int owner     = 0;
   constexpr int accessing = 1;
@@ -854,7 +855,7 @@ TEST_CASE("Pool peer access grants are per pool, repeatable, and include self-ac
   REQUIRE(cudaDeviceCanAccessPeer(&owner_to_accessing, owner, accessing) == cudaSuccess);
   REQUIRE(cudaDeviceCanAccessPeer(&accessing_to_owner, accessing, owner) == cudaSuccess);
   if (owner_to_accessing == 0 || accessing_to_owner == 0) {
-    SKIP("requires bidirectional CUDA peer capability");
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires bidirectional CUDA peer capability");
   }
 
   int saved_device = 0;
@@ -888,7 +889,7 @@ TEST_CASE("Pool peer access grants are per pool, repeatable, and include self-ac
 
   auto first = cucascade::memory::grant_pool_peer_access(first_pool.pool, owner, accessing);
   if (first.status() == pool_peer_access_status::UNSUPPORTED) {
-    SKIP("CUDA reports the selected peer pair as unsupported");
+    CUCASCADE_SKIP_MISSING_HARDWARE("CUDA reports the selected peer pair as unsupported");
   }
   INFO("CUDA error: " << cudaGetErrorName(first.error()));
   REQUIRE(first.status() == pool_peer_access_status::GRANTED);
