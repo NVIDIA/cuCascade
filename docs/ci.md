@@ -36,33 +36,26 @@ The required `check` job succeeds only when lint, build, and test jobs all succe
 ## Multi-GPU qualification
 
 Merge groups also run `multi-gpu-test` on `linux-amd64-gpu-t4-latest-2`, using the
-existing CUDA 13 stable build artifact after all builds succeed. The job records
-hardware and topology, then runs `[multi-device]` in the core, cuDF, and topology
-test executables. The core peer-access tests verify real transfers in both
-directions; unsupported hardware, any skipped case or section, empty selection,
-process failure, or timeout fails the job.
+existing CUDA 13 stable build artifact after all builds succeed. The job runs
+`[multi-device]` in the core, cuDF, and topology test executables with
+`CUCASCADE_REQUIRE_HARDWARE=1`, which turns tests that would skip for missing
+hardware into failures. An empty selection (which Catch2 reports as an error), process failure, or timeout also fails
+the job.
 
 This qualification job is initially outside the required `check`. A green `check`
 does not establish multi-GPU coverage until qualification is complete and the job
-is added to that summary. Inspect the separate job and its diagnostics artifact.
+is added to that summary. Inspect the separate job and its diagnostics artifact,
+when available.
 
-After building, run the checks in the matching Pixi environment. For the default
-build:
-
-```bash
-pixi run python scripts/run_multi_gpu_tests.py
-```
-
-Use `--build-dir` for other build directories, for example:
+To reproduce locally on a multi-GPU machine after building:
 
 ```bash
-pixi run -e cuda-13-stable python scripts/run_multi_gpu_tests.py --build-dir build/cuda-13-stable
+CUCASCADE_REQUIRE_HARDWARE=1 ./build/release/test/cucascade_tests "[multi-device]"
 ```
 
-Reports and logs are written under the chosen build directory in
-`multi-gpu-results/`. The runner allows five minutes per executable and runs them
-sequentially. The CI test step has a separate timeout so failure diagnostics can
-upload before the job's overall timeout.
+JUnit reports are written under `build/release/multi-gpu-results/` in CI. Each
+executable is limited to five minutes; the CI test step has a separate timeout so
+diagnostics can upload before the job's overall timeout.
 
 ## Enter the merge queue
 
