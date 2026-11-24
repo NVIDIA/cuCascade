@@ -67,8 +67,10 @@ struct pinned_host_pool_config {
  *   of the memory to have finished.
  * - Callers must order each use after allocation and each free after allocation and all uses,
  *   including across streams.
- * - Calls that reach CUDA on the legacy default stream or `cudaStreamPerThread` require a
- *   current CUDA context on the calling thread.
+ * - Every call uses the CUDA runtime. On a thread with no current CUDA context, a call that reaches
+ *   CUDA makes the primary context of the thread's current device current (device 0 unless the
+ *   thread called `cudaSetDevice`), as `cudaHostAlloc` does. This includes calls on the legacy
+ *   default stream and `cudaStreamPerThread`.
  * - Submit a free for every allocation before destroying the last handle. Handles must not
  *   live in static storage.
  */
@@ -82,9 +84,9 @@ class pinned_host_pool_memory_resource
    *
    * @param config The pool settings.
    * @throws cucascade::logic_error if `config` breaks a rule of `pinned_host_pool_config`.
-   * @throws cucascade::cuda_error if CUDA cannot be initialized or cannot create the pool or the
-   *         private stream, e.g., when no GPU is visible, the node does not exist, or the driver
-   *         lacks HostNuma pool support.
+   * @throws cucascade::cuda_error if CUDA cannot create the pool, give a visible device access to
+   *         it, or create the private stream, e.g., when no GPU is visible, the node does not
+   *         exist, or the driver lacks HostNuma pool support.
    */
   explicit pinned_host_pool_memory_resource(pinned_host_pool_config const& config);
 
@@ -102,7 +104,7 @@ class pinned_host_pool_memory_resource
    * queued work completes.
    *
    * @return The reserved size of the pool in bytes.
-   * @throws cucascade::cuda_error if the driver query fails.
+   * @throws cucascade::cuda_error if the CUDA query fails.
    */
   [[nodiscard]] std::size_t reserved_bytes() const { return get().reserved_bytes(); }
 
@@ -112,7 +114,7 @@ class pinned_host_pool_memory_resource
    * Follows the same timing rule as `reserved_bytes()`.
    *
    * @return The allocated size of the pool in bytes.
-   * @throws cucascade::cuda_error if the driver query fails.
+   * @throws cucascade::cuda_error if the CUDA query fails.
    */
   [[nodiscard]] std::size_t used_bytes() const { return get().used_bytes(); }
 };

@@ -19,11 +19,14 @@
 
 #include <cucascade/cuda/stream.hpp>
 
-#include <cuda/memory_pool>
+#include <rmm/cuda_stream.hpp>
+
 #include <cuda/memory_resource>
-#include <cuda/stream>
+#include <cuda_runtime_api.h>
 
 #include <cstddef>
+#include <memory>
+#include <type_traits>
 
 namespace cucascade {
 namespace memory {
@@ -33,13 +36,25 @@ struct pinned_host_pool_config;
 namespace detail {
 
 /**
+ * @brief Destroys a `cudaMemPool_t`; failures are logged, never thrown.
+ */
+struct pool_deleter {
+  void operator()(cudaMemPool_t pool) const noexcept;
+};
+
+/**
+ * @brief Sole owner of one `cudaMemPool_t`.
+ */
+using pool_handle = std::unique_ptr<std::remove_pointer_t<cudaMemPool_t>, pool_deleter>;
+
+/**
  * @brief The shared state behind every copy of a `pinned_host_pool_memory_resource` handle.
  *
  * `pinned_host_pool_memory_resource` holds one `pinned_host_pool_memory_resource_impl` inside a
  * `::cuda::mr::shared_resource` block, so all copies of a handle use the same object, which owns
- * the CUDA HostNuma memory pool and a private stream for the synchronous calls, and turns every
- * CCCL error into a cuCascade or RMM exception. Its state never changes after construction, so
- * every member is thread-safe.
+ * the CUDA HostNuma memory pool (`cudaMemPool_t`) and a private stream for the synchronous calls,
+ * and turns every CUDA failure into a cuCascade or RMM exception. Its state never changes after
+ * construction, so every member is thread-safe.
  */
 class pinned_host_pool_memory_resource_impl {
  public:
@@ -51,8 +66,8 @@ class pinned_host_pool_memory_resource_impl {
    *
    * @param config The pool settings.
    * @throws cucascade::logic_error if `config` is invalid.
-   * @throws cucascade::cuda_error if CUDA cannot be initialized or cannot create the pool or the
-   *         private stream.
+   * @throws cucascade::cuda_error if CUDA cannot create the pool, give a visible device access to
+   *         it, or create the private stream, e.g., when no GPU is visible.
    */
   explicit pinned_host_pool_memory_resource_impl(pinned_host_pool_config const& config);
 
@@ -125,7 +140,7 @@ class pinned_host_pool_memory_resource_impl {
    * @brief Returns the bytes the pool holds from the operating system, in use or idle.
    *
    * @return The pool's current reserved size in bytes.
-   * @throws cucascade::cuda_error if the driver query fails.
+   * @throws cucascade::cuda_error if the CUDA query fails.
    */
   [[nodiscard]] std::size_t reserved_bytes() const;
 
@@ -133,7 +148,7 @@ class pinned_host_pool_memory_resource_impl {
    * @brief Returns the bytes of the pool allocated to callers.
    *
    * @return The pool's current used size in bytes.
-   * @throws cucascade::cuda_error if the driver query fails.
+   * @throws cucascade::cuda_error if the CUDA query fails.
    */
   [[nodiscard]] std::size_t used_bytes() const;
 
@@ -168,9 +183,13 @@ class pinned_host_pool_memory_resource_impl {
   }
 
  private:
+  /// The private stream as a `::cuda::stream_ref`.
+  [[nodiscard]] ::cuda::stream_ref private_stream() const noexcept;
+
+  // Members are destroyed in reverse order: the private stream before the pool it allocates from.
   std::size_t const _max_pool_bytes;
-  ::cuda::shared_pinned_memory_pool _pool;
-  ::cuda::stream _private_stream;
+  pool_handle const _pool;
+  rmm::cuda_stream const _private_stream;
 };
 
 }  // namespace detail
