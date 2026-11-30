@@ -373,7 +373,7 @@ for (size_t i = 0; i < alloc->size(); i++) {
 
 ### Backing and Configuration
 
-The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the resource creates and owns directly through the CUDA runtime. The CUDA driver manages page placement and reuse. Freed memory stays reserved in the pool for reuse; it is returned to the operating system when the pool is destroyed and no allocations from it remain outstanding. Every visible GPU is given access to the pool, and the host may access it directly.
+The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the resource creates and owns directly through the CUDA runtime. The CUDA driver manages page placement and reuse. Freed memory stays reserved in the pool for reuse; it is returned to the operating system when the pool is destroyed and no allocations from it remain outstanding. Every GPU visible at construction is given access to the pool, and the host may access it directly.
 
 | Constructor parameter | Type | Rule |
 |---|---|---|
@@ -394,9 +394,9 @@ pool.deallocate(stream, p, 1 << 20, 256);
 
 ### Byte Limit
 
-`allocated_bytes()` is the sum of the sizes of the live allocations: it rises when `allocate` or `allocate_sync` is called and falls when `deallocate` or `deallocate_sync` is called, using the `bytes` the caller passes. After validating alignment, `allocate` and `allocate_sync` throw `rmm::out_of_memory` before calling CUDA if the request would raise `allocated_bytes()` above `max_pool_bytes`, so `allocated_bytes()` never exceeds it and `max_pool_bytes() - allocated_bytes()` cannot wrap.
+`allocated_bytes()` is the sum of the sizes of the live allocations: it rises when `allocate` or `allocate_sync` succeeds and falls when `deallocate` enqueues the free or `deallocate_sync` finishes waiting for the private stream, using the `bytes` the caller passes. If a free fails in CUDA, the allocation stays live in the pool and `allocated_bytes()` keeps counting it. After validating alignment, `allocate` and `allocate_sync` throw `rmm::out_of_memory` before calling CUDA if the request would raise `allocated_bytes()` above `max_pool_bytes`, so `allocated_bytes()` never exceeds it and `max_pool_bytes() - allocated_bytes()` cannot wrap.
 
-The resource also passes `max_pool_bytes` to CUDA as the pool's maximum size. The driver has been observed to round the size up when growing the pool (32 MiB steps), so `reserved_bytes()` may exceed the configured value; the counter is what enforces the exact limit. CUDA reuses freed memory only once the free has completed on its stream, so while frees are queued a request within the limit can still throw `rmm::out_of_memory` from CUDA.
+The resource also passes `max_pool_bytes` to CUDA as the pool's maximum size. The driver has been observed to round the size up when growing the pool (32 MiB steps), so `reserved_bytes()` may exceed the configured value; the counter is what enforces the exact limit. With CUDA's default reuse policies enabled, the driver reuses queued frees across streams by inserting stream dependencies, though a request within the limit can still throw `rmm::out_of_memory` from CUDA (for example under fragmentation or host memory exhaustion).
 
 ### Allocation Rules
 
@@ -423,13 +423,13 @@ The resource also passes `max_pool_bytes` to CUDA as the pool's maximum size. Th
 | Where | Condition | Throws |
 |---|---|---|
 | Construction | Negative `numa_node` or zero `max_pool_bytes` (checked before any CUDA call) | `cucascade::logic_error` |
-| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, failed device access grant, failed switch to the private stream's device or private stream creation on it | `cucascade::cuda_error` whose message contains the CUDA status (for private stream creation, inside RMM's error text) and names the NUMA node, or the device for the private stream steps; a failed access grant names both the device and the node |
+| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, failed device access grant, failed switch or restore around the private stream's device, or private stream creation on it | `cucascade::cuda_error` whose message contains the CUDA status (for private stream creation, inside RMM's error text) and names the NUMA node (and the device for access-grant and private-stream steps) |
 | `allocate`, `allocate_sync` | Invalid alignment | `cucascade::logic_error` |
 | `allocate`, `allocate_sync` | Request that would raise `allocated_bytes()` above `max_pool_bytes` (checked before the driver call) | `rmm::out_of_memory` |
 | `allocate`, `allocate_sync` | CUDA status `cudaErrorMemoryAllocation` (the byte limit or host memory is exhausted) | `rmm::out_of_memory` |
 | `allocate`, `allocate_sync` | Any other CUDA failure | `rmm::bad_alloc` |
 | `reserved_bytes`, `used_bytes` | CUDA query failure | `cucascade::cuda_error` |
-| `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free or to synchronize the private stream | No exception. cuCascade logs an error and asserts in debug builds. |
+| `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free or to synchronize the private stream | No exception. cuCascade logs an error through the log sink and asserts in debug builds; `allocated_bytes()` is unchanged so the still-live allocation stays counted. |
 
 The exception type is chosen from the CUDA status code, never from the message. No CCCL or RMM-internal exception type such as `rmm::cuda_error` reaches callers. An out-of-memory error leaves the pool usable for later requests. Missing HostNuma support and a nonexistent node are not told apart by type, and there is no fallback to another allocator.
 
@@ -446,7 +446,7 @@ The exception type is chosen from the CUDA status code, never from the message. 
 - **Requested, not guaranteed:** placement on `numa_node`.
 - **Never promised:** registered with `cudaHostRegister`; managed; access from unconfigured devices; any particular `cudaPointerGetAttributes` type; zero-filled memory; IPC export.
 
-Every visible GPU is a configured device.
+Every GPU visible at construction is a configured device.
 
 ### Design Notes
 

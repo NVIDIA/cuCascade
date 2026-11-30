@@ -137,7 +137,7 @@ class pinned_host_pool_memory_resource_impl {
   [[nodiscard]] std::size_t max_pool_bytes() const noexcept { return _max_pool_bytes; }
 
   /**
-   * @brief Returns the bytes allocated to callers and not yet passed to a free.
+   * @brief Returns the bytes allocated to callers and not yet freed.
    *
    * @return The sum of the sizes of the live allocations; never more than `max_pool_bytes()`.
    */
@@ -177,7 +177,7 @@ class pinned_host_pool_memory_resource_impl {
   }
 
   /**
-   * @brief Declares that every visible GPU may access the pool's memory.
+   * @brief Declares that every GPU visible at construction may access the pool's memory.
    */
   friend constexpr void get_property(pinned_host_pool_memory_resource_impl const&,
                                      ::cuda::mr::device_accessible) noexcept

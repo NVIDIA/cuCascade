@@ -29,8 +29,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace cucascade {
 namespace memory {
@@ -213,21 +215,40 @@ void keep_freed_memory(cudaMemPool_t pool, int numa_node)
  */
 class device_zero_guard {
  public:
-  device_zero_guard()
+  explicit device_zero_guard(int numa_node) : _numa_node{numa_node}
   {
     if (auto const status = cudaGetDevice(&_previous_device); status != cudaSuccess) {
-      throw_cuda_error(status, "current device query before private stream creation on device 0");
+      throw_cuda_error(status,
+                       "current device query before private stream creation on device 0 for NUMA "
+                       "node " +
+                         std::to_string(_numa_node));
     }
     if (_previous_device != 0) {
       if (auto const status = cudaSetDevice(0); status != cudaSuccess) {
-        throw_cuda_error(status, "switch to device 0 for private stream creation");
+        throw_cuda_error(status,
+                         "switch to device 0 for private stream creation on NUMA node " +
+                           std::to_string(_numa_node));
+      }
+      _switched = true;
+    }
+  }
+
+  void restore()
+  {
+    if (_switched) {
+      _switched = false;
+      if (auto const status = cudaSetDevice(_previous_device); status != cudaSuccess) {
+        throw_cuda_error(status,
+                         "restore of device " + std::to_string(_previous_device) +
+                           " after private stream creation on NUMA node " +
+                           std::to_string(_numa_node));
       }
     }
   }
 
   ~device_zero_guard()
   {
-    if (_previous_device != 0) { report_failure(cudaSetDevice(_previous_device)); }
+    if (_switched) { report_failure(cudaSetDevice(_previous_device)); }
   }
 
   device_zero_guard(device_zero_guard const&)            = delete;
@@ -236,7 +257,9 @@ class device_zero_guard {
   device_zero_guard& operator=(device_zero_guard&&)      = delete;
 
  private:
+  int _numa_node{};
   int _previous_device{};
+  bool _switched{false};
 };
 
 /**
@@ -245,14 +268,18 @@ class device_zero_guard {
  *
  * RMM reports failures as `rmm::cuda_error`, which is translated to `cucascade::cuda_error`.
  */
-[[nodiscard]] rmm::cuda_stream make_private_stream()
+[[nodiscard]] rmm::cuda_stream make_private_stream(int numa_node)
 {
-  device_zero_guard const guard{};
+  device_zero_guard guard{numa_node};
+  std::optional<rmm::cuda_stream> stream;
   try {
-    return rmm::cuda_stream{rmm::cuda_stream::flags::non_blocking};
+    stream.emplace(rmm::cuda_stream::flags::non_blocking);
   } catch (rmm::cuda_error const& e) {
-    throw cucascade::cuda_error{failure_message("private stream creation on device 0", e.what())};
+    throw cucascade::cuda_error{failure_message(
+      "private stream creation on device 0 for NUMA node " + std::to_string(numa_node), e.what())};
   }
+  guard.restore();
+  return std::move(*stream);
 }
 
 [[nodiscard]] std::size_t read_attribute(cudaMemPool_t pool,
@@ -277,7 +304,7 @@ pinned_host_pool_memory_resource_impl::pinned_host_pool_memory_resource_impl(
   int numa_node, std::size_t max_pool_bytes)
   : _max_pool_bytes{max_pool_bytes},
     _pool{make_pool(numa_node, max_pool_bytes)},
-    _private_stream{make_private_stream()}
+    _private_stream{make_private_stream(numa_node)}
 {
 }
 
@@ -336,9 +363,12 @@ void pinned_host_pool_memory_resource_impl::deallocate(
   CUCASCADE_FUNC_RANGE();
   assert(is_valid_alignment(alignment));
   if (ptr == nullptr || bytes == 0) { return; }
-  // The caller gives up the memory even if the free fails, so the bytes are released either way.
-  report_failure(cudaFreeAsync(ptr, stream.get()));
-  release_bytes(bytes);
+  // A failed free leaves the allocation live in the pool, so keep its bytes counted.
+  if (auto const status = cudaFreeAsync(ptr, stream.get()); status == cudaSuccess) {
+    release_bytes(bytes);
+  } else {
+    report_failure(status);
+  }
 }
 
 void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, std::size_t alignment)
@@ -347,10 +377,18 @@ void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, st
   void* const ptr = allocate(private_stream(), bytes, alignment);
   if (ptr == nullptr) { return nullptr; }
   if (auto const status = cudaStreamSynchronize(_private_stream.value()); status != cudaSuccess) {
-    // Best-effort rollback: the caller learns of the failure from the exception below.
-    (void)cudaFreeAsync(ptr, _private_stream.value());
-    (void)cudaGetLastError();
-    release_bytes(bytes);
+    // Best-effort rollback: release the counter only if the free is enqueued and completes.
+    if (auto const free_status = cudaFreeAsync(ptr, _private_stream.value());
+        free_status == cudaSuccess) {
+      if (auto const sync_status = cudaStreamSynchronize(_private_stream.value());
+          sync_status == cudaSuccess) {
+        release_bytes(bytes);
+      } else {
+        (void)cudaGetLastError();
+      }
+    } else {
+      (void)cudaGetLastError();
+    }
     throw_allocation_failure(status, bytes);
   }
   return ptr;
@@ -362,9 +400,17 @@ void pinned_host_pool_memory_resource_impl::deallocate_sync(
   CUCASCADE_FUNC_RANGE();
   assert(is_valid_alignment(alignment));
   if (ptr == nullptr || bytes == 0) { return; }
-  report_failure(cudaFreeAsync(ptr, _private_stream.value()));
-  release_bytes(bytes);
-  report_failure(cudaStreamSynchronize(_private_stream.value()));
+  if (auto const free_status = cudaFreeAsync(ptr, _private_stream.value());
+      free_status == cudaSuccess) {
+    if (auto const sync_status = cudaStreamSynchronize(_private_stream.value());
+        sync_status == cudaSuccess) {
+      release_bytes(bytes);
+    } else {
+      report_failure(sync_status);
+    }
+  } else {
+    report_failure(free_status);
+  }
 }
 
 std::size_t pinned_host_pool_memory_resource_impl::reserved_bytes() const

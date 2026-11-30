@@ -19,6 +19,7 @@
 
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/error.hpp>
+#include <cucascade/log/logging.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
 
 #include <rmm/error.hpp>
@@ -40,6 +41,8 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -743,11 +746,13 @@ TEST_CASE("Live allocations together never exceed the limit", "[pinned_host_pool
   CHECK(pool.allocated_bytes() == limit);
   CHECK_THROWS_AS(pool.allocate(stream.ref(), 1, pool_alignment), rmm::out_of_memory);
 
-  // A submitted free makes its bytes available again at once.
+  // A submitted free drops allocated_bytes() at once and is reused in stream order on `stream`.
   pool.deallocate(stream.ref(), second, 8 * mib, pool_alignment);
   CHECK(pool.allocated_bytes() == 32 * mib);
   void* const fourth = pool.allocate(stream.ref(), 8 * mib, pool_alignment);
   CHECK(pool.allocated_bytes() == limit);
+  stream.sync();
+  require_round_trip(fourth, 8 * mib, stream.get());
 
   pool.deallocate(stream.ref(), fourth, 8 * mib, pool_alignment);
   pool.deallocate(stream.ref(), first, 24 * mib, pool_alignment);
@@ -756,6 +761,92 @@ TEST_CASE("Live allocations together never exceed the limit", "[pinned_host_pool
   CHECK(pool.allocated_bytes() == 0);
   CHECK(pool.used_bytes() == 0);
 }
+
+#ifdef NDEBUG
+namespace {
+
+/// Installs a temporary log sink for the lifetime of a test and restores the previous sink on exit.
+class scoped_log_capture {
+ public:
+  scoped_log_capture()
+    : _previous_sink{cucascade::log::get_current_sink()},
+      _previous_level{cucascade::log::get_min_level()}
+  {
+    cucascade::log::set_sink(cucascade::log::make_sink([this](cucascade::log::record const& rec) {
+                               std::lock_guard const lock{_mutex};
+                               _records.emplace_back(rec.lvl, std::string{rec.message});
+                             }),
+                             cucascade::log::level::error);
+  }
+
+  ~scoped_log_capture()
+  {
+    try {
+      cucascade::log::set_sink(_previous_sink, _previous_level);
+    } catch (...) {
+      (void)cucascade::log::clear_sink();
+    }
+  }
+
+  scoped_log_capture(scoped_log_capture const&)            = delete;
+  scoped_log_capture& operator=(scoped_log_capture const&) = delete;
+
+  [[nodiscard]] std::vector<std::pair<cucascade::log::level, std::string>> records() const
+  {
+    std::lock_guard const lock{_mutex};
+    return _records;
+  }
+
+ private:
+  mutable std::mutex _mutex;
+  std::vector<std::pair<cucascade::log::level, std::string>> _records;
+  std::shared_ptr<cucascade::log::sink> _previous_sink;
+  cucascade::log::level _previous_level;
+};
+
+}  // namespace
+
+// Debug builds assert inside `CUCASCADE_ASSERT_CUDA_SUCCESS` on a failed free; release builds log
+// an error and keep the still-live bytes counted so later allocations cannot exceed the limit.
+TEST_CASE("Failed free keeps bytes counted and logs an error", "[pinned_host_pool]")
+{
+  constexpr std::size_t limit = 40 * mib;
+  constexpr std::size_t block = 24 * mib;
+  pinned_host_pool_memory_resource pool{test_numa_node, limit};
+  scoped_log_capture capture;
+
+  void* const ptr = pool.allocate_sync(block);
+  REQUIRE(pool.allocated_bytes() == block);
+
+  // Put `bad_stream` into an invalidated capture state so `cudaFreeAsync` fails without freeing.
+  test_stream bad_stream;
+  REQUIRE(cudaStreamBeginCapture(bad_stream.get(), cudaStreamCaptureModeRelaxed) == cudaSuccess);
+  REQUIRE(cudaStreamSynchronize(bad_stream.get()) == cudaErrorStreamCaptureUnsupported);
+  (void)cudaGetLastError();
+
+  pool.deallocate(bad_stream.ref(), ptr, block, pool_alignment);
+
+  CHECK(cudaGetLastError() == cudaSuccess);
+  CHECK(pool.allocated_bytes() == block);
+  CHECK(pool.used_bytes() >= block);
+  // With 24 MiB still live under a 40 MiB limit, another 24 MiB request must still be rejected.
+  CHECK_THROWS_AS(pool.allocate_sync(block), rmm::out_of_memory);
+
+  auto const logged = capture.records();
+  REQUIRE(logged.size() == 1);
+  CHECK(logged.front().first == cucascade::log::level::error);
+  CHECK_THAT(logged.front().second,
+             Catch::Matchers::ContainsSubstring("cudaErrorStreamCaptureInvalidated"));
+
+  cudaGraph_t abandoned{};
+  (void)cudaStreamEndCapture(bad_stream.get(), &abandoned);
+  (void)cudaGetLastError();
+
+  pool.deallocate_sync(ptr, block);
+  CHECK(pool.allocated_bytes() == 0);
+  CHECK(pool.used_bytes() == 0);
+}
+#endif
 
 TEST_CASE("OOM is not sticky", "[pinned_host_pool]")
 {
@@ -937,6 +1028,114 @@ TEST_CASE("Shared host pool handles tolerate concurrent allocation churn",
   for (auto const& failure : failures) {
     if (failure) { std::rethrow_exception(failure); }
   }
+  CHECK(pool.allocated_bytes() == 0);
+  CHECK(pool.used_bytes() == 0);
+}
+
+TEST_CASE("Concurrent allocations contend cleanly at max_pool_bytes", "[pinned_host_pool][stress]")
+{
+  constexpr std::size_t limit        = 16 * mib;
+  constexpr std::size_t slice        = 4 * mib;
+  constexpr std::size_t thread_count = 8;
+  constexpr std::size_t iterations   = 80;
+
+  pinned_host_pool_memory_resource pool{test_numa_node, limit};
+  std::array<std::exception_ptr, thread_count> failures{};
+  std::atomic<std::size_t> arrived{0};
+  std::atomic<std::size_t> oom_count{0};
+  std::atomic<bool> timed_out{false};
+
+  {
+    std::vector<std::jthread> workers;
+    workers.reserve(thread_count);
+    for (std::size_t worker = 0; worker < thread_count; ++worker) {
+      workers.emplace_back(
+        [copy = pool, worker, &failures, &arrived, &oom_count, &timed_out]() mutable {
+          bool counted_arrival    = false;
+          auto const mark_arrived = [&]() noexcept {
+            if (!counted_arrival) {
+              counted_arrival = true;
+              arrived.fetch_add(1, std::memory_order_acq_rel);
+            }
+          };
+
+          try {
+            cuda::stream stream{cuda::device_ref{0}};
+
+            // Phase 1: all 8 threads request 4 MiB simultaneously against a 16 MiB limit, so 4
+            // succeed and 4 observe rmm::out_of_memory before anyone frees.
+            void* held = nullptr;
+            try {
+              held = copy.allocate_sync(slice);
+            } catch (rmm::out_of_memory const&) {
+              oom_count.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (copy.allocated_bytes() > limit) {
+              throw std::runtime_error{"allocated_bytes exceeded max_pool_bytes in burst"};
+            }
+            mark_arrived();
+
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+            while (arrived.load(std::memory_order_acquire) < thread_count) {
+              if (std::chrono::steady_clock::now() > deadline) {
+                timed_out.store(true, std::memory_order_release);
+                break;
+              }
+              std::this_thread::yield();
+            }
+            if (held != nullptr) {
+              bool const ok = host_fill_and_check(held, 4096);
+              copy.deallocate_sync(held, slice);
+              if (!ok) { throw std::runtime_error{"burst allocation corrupted"}; }
+            }
+
+            // Phase 2: free-running mixed sync/async churn at the byte limit.
+            for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
+              bool const synchronous = ((iteration + worker) % 2 == 0);
+              unsigned char* ptr     = nullptr;
+              try {
+                ptr = static_cast<unsigned char*>(synchronous
+                                                    ? copy.allocate_sync(slice)
+                                                    : copy.allocate(stream, slice, pool_alignment));
+              } catch (rmm::out_of_memory const&) {
+                oom_count.fetch_add(1, std::memory_order_relaxed);
+                continue;
+              }
+              if (copy.allocated_bytes() > limit) {
+                if (synchronous) {
+                  copy.deallocate_sync(ptr, slice);
+                } else {
+                  copy.deallocate(stream, ptr, slice, pool_alignment);
+                  stream.sync();
+                }
+                throw std::runtime_error{"allocated_bytes exceeded max_pool_bytes"};
+              }
+              if (!synchronous) { stream.sync(); }
+              auto const pattern = static_cast<unsigned char>((iteration + worker) & 0xFFu);
+              std::memset(ptr, pattern, 4096);
+              bool const intact = std::all_of(
+                ptr, ptr + 4096, [pattern](unsigned char value) { return value == pattern; });
+              if (synchronous) {
+                copy.deallocate_sync(ptr, slice);
+              } else {
+                copy.deallocate(stream, ptr, slice, pool_alignment);
+                stream.sync();
+              }
+              if (!intact) { throw std::runtime_error{"concurrent limit churn corrupted data"}; }
+            }
+          } catch (...) {
+            mark_arrived();
+            failures[worker] = std::current_exception();
+          }
+        });
+    }
+  }
+
+  for (auto const& failure : failures) {
+    if (failure) { std::rethrow_exception(failure); }
+  }
+  CHECK_FALSE(timed_out.load(std::memory_order_acquire));
+  CHECK(oom_count.load(std::memory_order_relaxed) >= thread_count - (limit / slice));
   CHECK(pool.allocated_bytes() == 0);
   CHECK(pool.used_bytes() == 0);
 }

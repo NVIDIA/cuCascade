@@ -48,10 +48,11 @@ namespace memory {
  * - `allocate` and `deallocate` are ordered on the caller's stream. `allocate_sync` and
  *   `deallocate_sync` use a private stream and wait for it.
  * - With valid alignment, a request that would raise `allocated_bytes()` above
- *   `max_pool_bytes()` throws `rmm::out_of_memory`. `allocated_bytes()` drops when a free is
- *   submitted, but the CUDA pool reuses the memory only after the free completes, so a request
- *   within the limit can still throw `rmm::out_of_memory` while frees are queued. CUDA manages
- *   pool growth using the same size, and `reserved_bytes()` may exceed it.
+ *   `max_pool_bytes()` throws `rmm::out_of_memory`. `allocated_bytes()` drops when a free
+ *   succeeds (`deallocate` enqueues it; `deallocate_sync` also waits for the private stream); a
+ *   failed free leaves the allocation live and counted. CUDA manages pool growth using the same
+ *   size, `reserved_bytes()` may exceed it, and a request within the limit can still throw
+ *   `rmm::out_of_memory` from CUDA (for example under fragmentation or host memory exhaustion).
  * - The host may use memory from `allocate(stream, ...)` only after the allocation on `stream`
  *   has completed, and memory from `allocate_sync` at once. `deallocate_sync` requires every use
  *   of the memory to have finished.
@@ -96,10 +97,10 @@ class pinned_host_pool_memory_resource
   [[nodiscard]] std::size_t max_pool_bytes() const noexcept { return get().max_pool_bytes(); }
 
   /**
-   * @brief Returns the bytes allocated to callers and not yet passed to a free.
+   * @brief Returns the bytes allocated to callers and not yet freed.
    *
    * Unlike `used_bytes()`, this counter is exact, never exceeds `max_pool_bytes()`, and changes
-   * when a call is made rather than when the stream reaches it.
+   * when a call succeeds rather than when a caller stream reaches it.
    *
    * @return The sum of the sizes of the live allocations, in bytes.
    */
