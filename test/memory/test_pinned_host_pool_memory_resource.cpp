@@ -47,20 +47,14 @@
 #include <type_traits>
 #include <vector>
 
-using cucascade::memory::pinned_host_pool_config;
 using cucascade::memory::pinned_host_pool_memory_resource;
 
 namespace {
 
-constexpr std::size_t pool_limit = 64ull << 20;
-constexpr std::size_t mib        = 1ull << 20;
-constexpr std::size_t pool_alignment =
-  cucascade::memory::detail::pinned_host_pool_memory_resource_impl::pool_alignment;
-
-[[nodiscard]] pinned_host_pool_config test_config()
-{
-  return pinned_host_pool_config{.numa_node = 0, .max_pool_bytes = pool_limit};
-}
+constexpr int test_numa_node         = 0;
+constexpr std::size_t pool_limit     = 64ull << 20;
+constexpr std::size_t mib            = 1ull << 20;
+constexpr std::size_t pool_alignment = pinned_host_pool_memory_resource::pool_alignment;
 
 /// Owns a non-blocking CUDA stream on the current device.
 class test_stream {
@@ -173,7 +167,7 @@ template <typename Function>
 
 TEST_CASE("HostNuma pool can be created", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
   void* const ptr = pool.allocate(stream.ref(), mib, pool_alignment);
   stream.sync();
@@ -186,7 +180,10 @@ TEST_CASE("GPU work can write pool memory directly", "[pinned_host_pool]")
 {
   // A copy to or from pool memory works even if the GPU was never granted access to the pool;
   // `cudaMemsetAsync` makes the GPU write the pool pages itself, so it fails without that access.
-  pinned_host_pool_memory_resource pool{test_config()};
+  // On GB10 with driver 580, Compute Sanitizer reports `CUDA API Error: HOST/HOST_NUMA pools are
+  // always read-write accessible on the HOST` once per pool from the constructor's
+  // `cudaMemPoolSetAccess` calls. The calls return success and grant the access this test needs.
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
   void* const ptr = pool.allocate(stream.ref(), mib, pool_alignment);
   REQUIRE(cudaMemsetAsync(ptr, 0x5A, mib, stream.get()) == cudaSuccess);
@@ -197,23 +194,21 @@ TEST_CASE("GPU work can write pool memory directly", "[pinned_host_pool]")
   stream.sync();
 }
 
-TEST_CASE("Invalid config throws logic_error", "[pinned_host_pool]")
+TEST_CASE("Invalid arguments throw logic_error", "[pinned_host_pool]")
 {
-  auto config = test_config();
-  SECTION("negative NUMA node") { config.numa_node = -1; }
-  SECTION("lowest NUMA node value") { config.numa_node = std::numeric_limits<int>::min(); }
-  SECTION("zero byte limit") { config.max_pool_bytes = 0; }
-  SECTION("default-constructed config") { config = pinned_host_pool_config{}; }
-  CHECK_THROWS_AS(pinned_host_pool_memory_resource{config}, cucascade::logic_error);
+  // -1 means "any node" elsewhere in cuCascade, so it must be rejected rather than misread here.
+  CHECK_THROWS_AS(pinned_host_pool_memory_resource(-1, pool_limit), cucascade::logic_error);
+  CHECK_THROWS_AS(pinned_host_pool_memory_resource(std::numeric_limits<int>::min(), pool_limit),
+                  cucascade::logic_error);
+  CHECK_THROWS_AS(pinned_host_pool_memory_resource(test_numa_node, 0), cucascade::logic_error);
 }
 
 TEST_CASE("Nonexistent NUMA node throws cuda_error", "[pinned_host_pool]")
 {
-  auto config      = test_config();
-  config.numa_node = 1 << 20;
+  constexpr int numa_node = 1 << 20;
   try {
-    pinned_host_pool_memory_resource pool{config};
-    FAIL("pool creation on NUMA node " << config.numa_node << " did not throw");
+    pinned_host_pool_memory_resource pool{numa_node, pool_limit};
+    FAIL("pool creation on NUMA node " << numa_node << " did not throw");
   } catch (cucascade::cuda_error const& e) {
     std::string const what{e.what()};
     CHECK_THAT(what, Catch::Matchers::ContainsSubstring("1048576"));
@@ -221,12 +216,17 @@ TEST_CASE("Nonexistent NUMA node throws cuda_error", "[pinned_host_pool]")
   }
 }
 
-// Hidden: needs a process that sees no GPU. The `cucascade_pinned_host_pool_without_devices` CTest
-// entry runs it with `CUDA_VISIBLE_DEVICES=-1`.
-TEST_CASE("CUDA initialization failure throws cuda_error", "[.][pinned_host_pool_no_device]")
+TEST_CASE("CUDA initialization failure throws cuda_error", "[pinned_host_pool]")
 {
+  // Needs a process that sees no GPU.
+  using namespace std::chrono_literals;
+  if (cucascade::test::run_in_child(
+        "CUCASCADE_PINNED_HOST_POOL_NO_DEVICE_CHILD", 60s, {{"CUDA_VISIBLE_DEVICES", "-1"}})) {
+    return;
+  }
+
   try {
-    pinned_host_pool_memory_resource pool{test_config()};
+    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
     FAIL("pool creation without a visible GPU did not throw");
   } catch (cucascade::cuda_error const& e) {
     std::string const what{e.what()};
@@ -238,15 +238,16 @@ TEST_CASE("CUDA initialization failure throws cuda_error", "[.][pinned_host_pool
 TEST_CASE("Copies share one pool; distinct pools are unequal", "[pinned_host_pool]")
 {
   test_stream stream;
-  std::optional<pinned_host_pool_memory_resource> original{std::in_place, test_config()};
+  std::optional<pinned_host_pool_memory_resource> original{
+    std::in_place, test_numa_node, pool_limit};
   pinned_host_pool_memory_resource copy{*original};
   CHECK(copy == *original);
 
-  pinned_host_pool_memory_resource const other{test_config()};
+  pinned_host_pool_memory_resource const other{test_numa_node, pool_limit};
   CHECK(other != *original);
   CHECK(other != copy);
 
-  pinned_host_pool_memory_resource assigned{test_config()};
+  pinned_host_pool_memory_resource assigned{test_numa_node, pool_limit};
   CHECK(assigned != copy);
   assigned = copy;
   CHECK(assigned == copy);
@@ -272,7 +273,7 @@ TEST_CASE("Satisfies resource_with and round-trips through any_resource", "[pinn
   static_assert(std::is_constructible_v<rmm::host_device_async_resource_ref,
                                         pinned_host_pool_memory_resource&>);
 
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   cuda::mr::any_resource<cuda::mr::device_accessible, cuda::mr::host_accessible> erased{pool};
   test_stream stream;
 
@@ -287,7 +288,7 @@ TEST_CASE("Satisfies resource_with and round-trips through any_resource", "[pinn
 
 TEST_CASE("Alignment is validated and pointers are pool-aligned", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
 
   for (std::size_t const alignment :
@@ -318,7 +319,7 @@ TEST_CASE("Alignment is validated and pointers are pool-aligned", "[pinned_host_
 
 TEST_CASE("Zero bytes and null deallocate", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
 
   static_assert(noexcept(pool.deallocate(stream.ref(), nullptr, 0, pool_alignment)));
@@ -337,7 +338,7 @@ TEST_CASE("Zero bytes and null deallocate", "[pinned_host_pool]")
 
 TEST_CASE("Zero bytes on a default stream return nullptr", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
 
   for (cudaStream_t const handle : {cudaStream_t{}, cudaStreamPerThread}) {
     INFO("stream handle " << static_cast<void const*>(handle));
@@ -393,7 +394,7 @@ TEST_CASE("Default streams work on a thread without a CUDA context", "[pinned_ho
     return;
   }
 
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   REQUIRE(cudaSetDevice(0) == cudaSuccess);
   REQUIRE(cudaFree(nullptr) == cudaSuccess);
   CUcontext const expected = current_context();
@@ -452,7 +453,7 @@ TEST_CASE("Default streams work on a thread without a CUDA context", "[pinned_ho
 
 TEST_CASE("Freed memory stays reserved", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
 
   SECTION("stream-ordered")
   {
@@ -500,7 +501,7 @@ TEST_CASE("Destroying the last handle with a free still queued", "[pinned_host_p
 {
   test_stream stream;
   stream_gate gate;
-  std::optional<pinned_host_pool_memory_resource> pool{std::in_place, test_config()};
+  std::optional<pinned_host_pool_memory_resource> pool{std::in_place, test_numa_node, pool_limit};
 
   void* const ptr = pool->allocate(stream.ref(), mib, pool_alignment);
   REQUIRE(cudaLaunchHostFunc(stream.get(), hold_stream, &gate) == cudaSuccess);
@@ -519,7 +520,7 @@ TEST_CASE("Every visible device can use the pool; sync calls from another device
   REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
   if (device_count < 2) { SKIP("needs at least two GPUs, found " << device_count); }
 
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   for (int device = 0; device < device_count; ++device) {
     INFO("device " << device);
     REQUIRE(cudaSetDevice(device) == cudaSuccess);
@@ -590,7 +591,7 @@ TEST_CASE("The pool does not create primary contexts on unused devices",
 
   REQUIRE(cudaSetDevice(0) == cudaSuccess);
   {
-    pinned_host_pool_memory_resource pool{test_config()};
+    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
     test_stream stream;
     void* const ptr = pool.allocate(stream.ref(), mib, pool_alignment);
     REQUIRE(cudaMemsetAsync(ptr, 0x5A, mib, stream.get()) == cudaSuccess);
@@ -609,7 +610,7 @@ TEST_CASE("The pool does not create primary contexts on unused devices",
 
 TEST_CASE("Live allocations have distinct pointers", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
 
   struct allocation {
@@ -666,7 +667,8 @@ constexpr std::size_t oom_step = 8 * mib;
     }
   }
   CHECK(threw);
-  CHECK(live.size() <= pool_limit / oom_step);
+  // The limit counts every live allocation, so exactly the steps that fit succeed.
+  CHECK(live.size() == pool_limit / oom_step);
   return live;
 }
 
@@ -686,7 +688,7 @@ void round_trip_and_free(pinned_host_pool_memory_resource& pool,
 
 TEST_CASE("Exceeding the limit throws rmm::out_of_memory", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
 
   SECTION("many requests that together exceed the limit")
@@ -712,8 +714,7 @@ TEST_CASE("One request above a limit that is not a growth-step multiple throws",
   // The driver grows the pool in steps (32 MiB has been seen), so a limit between two steps cannot
   // be enforced by the driver alone.
   constexpr std::size_t limit = 40 * mib;
-  pinned_host_pool_memory_resource pool{
-    pinned_host_pool_config{.numa_node = 0, .max_pool_bytes = limit}};
+  pinned_host_pool_memory_resource pool{test_numa_node, limit};
   test_stream stream;
 
   CHECK_THROWS_AS(pool.allocate(stream.ref(), limit + 1, pool_alignment), rmm::out_of_memory);
@@ -723,12 +724,47 @@ TEST_CASE("One request above a limit that is not a growth-step multiple throws",
   CHECK(pool.reserved_bytes() == 0);
 }
 
+TEST_CASE("Live allocations together never exceed the limit", "[pinned_host_pool]")
+{
+  // With a 40 MiB limit the driver alone has been seen to allow two live 24 MiB allocations.
+  constexpr std::size_t limit = 40 * mib;
+  pinned_host_pool_memory_resource pool{test_numa_node, limit};
+  test_stream stream;
+  static_assert(noexcept(pool.allocated_bytes()));
+
+  void* const first = pool.allocate(stream.ref(), 24 * mib, pool_alignment);
+  CHECK(pool.allocated_bytes() == 24 * mib);
+  CHECK_THROWS_AS(pool.allocate(stream.ref(), 24 * mib, pool_alignment), rmm::out_of_memory);
+  CHECK_THROWS_AS(pool.allocate_sync(24 * mib), rmm::out_of_memory);
+  CHECK(pool.allocated_bytes() == 24 * mib);
+
+  void* const second = pool.allocate(stream.ref(), 8 * mib, pool_alignment);
+  void* const third  = pool.allocate_sync(8 * mib);
+  CHECK(pool.allocated_bytes() == limit);
+  CHECK_THROWS_AS(pool.allocate(stream.ref(), 1, pool_alignment), rmm::out_of_memory);
+
+  // A submitted free makes its bytes available again at once.
+  pool.deallocate(stream.ref(), second, 8 * mib, pool_alignment);
+  CHECK(pool.allocated_bytes() == 32 * mib);
+  void* const fourth = pool.allocate(stream.ref(), 8 * mib, pool_alignment);
+  CHECK(pool.allocated_bytes() == limit);
+
+  pool.deallocate(stream.ref(), fourth, 8 * mib, pool_alignment);
+  pool.deallocate(stream.ref(), first, 24 * mib, pool_alignment);
+  stream.sync();
+  pool.deallocate_sync(third, 8 * mib);
+  CHECK(pool.allocated_bytes() == 0);
+  CHECK(pool.used_bytes() == 0);
+}
+
 TEST_CASE("OOM is not sticky", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
 
-  round_trip_and_free(pool, fill_until_out_of_memory(pool, stream.ref()), stream);
+  auto const live = fill_until_out_of_memory(pool, stream.ref());
+  REQUIRE(!live.empty());
+  round_trip_and_free(pool, live, stream);
   stream.sync();
 
   constexpr std::size_t bytes = 32 * mib;
@@ -742,7 +778,7 @@ TEST_CASE("OOM is not sticky", "[pinned_host_pool]")
 
 TEST_CASE("Counters move as documented", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
 
   static_assert(noexcept(pool.max_pool_bytes()));
@@ -763,7 +799,7 @@ TEST_CASE("Counters move as documented", "[pinned_host_pool]")
 
 TEST_CASE("Free on one stream, reallocate on another", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream first;
   test_stream second;
   constexpr std::size_t bytes = 4 * mib;
@@ -784,7 +820,7 @@ TEST_CASE("Free on one stream, reallocate on another", "[pinned_host_pool]")
 
 TEST_CASE("Ordered cross-stream allocate, use and free", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream allocating;
   test_stream using_stream;
   test_stream freeing;
@@ -792,21 +828,29 @@ TEST_CASE("Ordered cross-stream allocate, use and free", "[pinned_host_pool]")
   test_event used;
   constexpr std::size_t bytes = 2 * mib;
 
+  device_buffer device{bytes};
+
+  // Only the events order the three streams; the host waits once, at the end.
   void* const ptr = pool.allocate(allocating.ref(), bytes, pool_alignment);
   REQUIRE(cudaEventRecord(allocated.get(), allocating.get()) == cudaSuccess);
   REQUIRE(cudaStreamWaitEvent(using_stream.get(), allocated.get(), 0) == cudaSuccess);
-  REQUIRE(cudaEventSynchronize(allocated.get()) == cudaSuccess);
-  require_round_trip(ptr, bytes, using_stream.get());
+  REQUIRE(cudaMemsetAsync(ptr, 0x3C, bytes, using_stream.get()) == cudaSuccess);
+  REQUIRE(cudaMemcpyAsync(device.get(), ptr, bytes, cudaMemcpyDefault, using_stream.get()) ==
+          cudaSuccess);
   REQUIRE(cudaEventRecord(used.get(), using_stream.get()) == cudaSuccess);
   REQUIRE(cudaStreamWaitEvent(freeing.get(), used.get(), 0) == cudaSuccess);
   pool.deallocate(freeing.ref(), ptr, bytes, pool_alignment);
   freeing.sync();
+
+  std::vector<std::uint8_t> copied(bytes);
+  REQUIRE(cudaMemcpy(copied.data(), device.get(), bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(std::all_of(copied.begin(), copied.end(), [](std::uint8_t b) { return b == 0x3C; }));
   CHECK(pool.used_bytes() == 0);
 }
 
 TEST_CASE("allocate_sync memory is host-usable immediately", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   constexpr std::size_t bytes = 3 * mib;
 
   auto* const ptr = static_cast<std::uint8_t*>(pool.allocate_sync(bytes));
@@ -823,7 +867,7 @@ TEST_CASE("allocate_sync memory is host-usable immediately", "[pinned_host_pool]
 
 TEST_CASE("Mixed sync and stream-ordered pairs", "[pinned_host_pool]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream stream;
   constexpr std::size_t bytes = mib;
 
@@ -847,7 +891,7 @@ TEST_CASE("Mixed sync and stream-ordered pairs", "[pinned_host_pool]")
 TEST_CASE("Shared host pool handles tolerate concurrent allocation churn",
           "[pinned_host_pool][stress]")
 {
-  pinned_host_pool_memory_resource pool{test_config()};
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   constexpr std::size_t thread_count = 8;
   constexpr std::size_t iterations   = 200;
   std::array<std::exception_ptr, thread_count> failures{};
@@ -873,6 +917,9 @@ TEST_CASE("Shared host pool handles tolerate concurrent allocation churn",
             // Exercise the counters while other threads queue allocations and frees.
             (void)copy.used_bytes();
             (void)copy.reserved_bytes();
+            if (copy.allocated_bytes() > copy.max_pool_bytes()) {
+              throw std::runtime_error{"allocated_bytes exceeded max_pool_bytes"};
+            }
             if (synchronous) {
               copy.deallocate_sync(ptr, bytes);
             } else {
@@ -890,5 +937,6 @@ TEST_CASE("Shared host pool handles tolerate concurrent allocation churn",
   for (auto const& failure : failures) {
     if (failure) { std::rethrow_exception(failure); }
   }
+  CHECK(pool.allocated_bytes() == 0);
   CHECK(pool.used_bytes() == 0);
 }

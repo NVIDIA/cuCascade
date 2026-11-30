@@ -38,15 +38,13 @@ namespace detail {
 
 namespace {
 
-void validate(pinned_host_pool_config const& config)
+void validate(int numa_node, std::size_t max_pool_bytes)
 {
-  if (config.numa_node < 0) {
+  if (numa_node < 0) {
     CUCASCADE_FAIL("pinned_host_pool: numa_node must be 0 or more, got " +
-                   std::to_string(config.numa_node));
+                   std::to_string(numa_node));
   }
-  if (config.max_pool_bytes == 0) {
-    CUCASCADE_FAIL("pinned_host_pool: max_pool_bytes must not be 0");
-  }
+  if (max_pool_bytes == 0) { CUCASCADE_FAIL("pinned_host_pool: max_pool_bytes must not be 0"); }
 }
 
 /**
@@ -118,35 +116,37 @@ void report_failure(cudaError_t status) noexcept
 [[nodiscard]] constexpr bool is_valid_alignment(std::size_t alignment) noexcept
 {
   return std::has_single_bit(alignment) &&
-         alignment <= pinned_host_pool_memory_resource_impl::pool_alignment;
+         alignment <= pinned_host_pool_memory_resource::pool_alignment;
 }
 
 void require_valid_alignment(std::size_t alignment)
 {
   if (!is_valid_alignment(alignment)) {
     CUCASCADE_FAIL("pinned_host_pool: alignment must be a power of two from 1 to " +
-                   std::to_string(pinned_host_pool_memory_resource_impl::pool_alignment) +
-                   ", got " + std::to_string(alignment));
+                   std::to_string(pinned_host_pool_memory_resource::pool_alignment) + ", got " +
+                   std::to_string(alignment));
   }
 }
 
-[[nodiscard]] pool_handle create_pool(pinned_host_pool_config const& config)
+[[nodiscard]] pool_handle create_pool(int numa_node, std::size_t max_pool_bytes)
 {
   cudaMemPoolProps props{};
   props.allocType     = cudaMemAllocationTypePinned;
   props.handleTypes   = cudaMemHandleTypeNone;
   props.location.type = cudaMemLocationTypeHostNuma;
-  props.location.id   = config.numa_node;
-  props.maxSize       = config.max_pool_bytes;
+  props.location.id   = numa_node;
+  props.maxSize       = max_pool_bytes;
 
   cudaMemPool_t pool{};
   if (auto const status = cudaMemPoolCreate(&pool, &props); status != cudaSuccess) {
-    throw_cuda_error(status, "pool creation on NUMA node " + std::to_string(config.numa_node));
+    throw_cuda_error(status, "pool creation on NUMA node " + std::to_string(numa_node));
   }
   return pool_handle{pool};
 }
 
-/// Keeps freed memory reserved in the pool for reuse instead of returning it at each sync.
+/**
+ * @brief Keeps freed memory reserved in the pool for reuse instead of returning it at each sync.
+ */
 void keep_freed_memory(cudaMemPool_t pool, int numa_node)
 {
   std::uint64_t threshold = std::numeric_limits<std::uint64_t>::max();
@@ -183,21 +183,22 @@ void keep_freed_memory(cudaMemPool_t pool, int numa_node)
 }
 
 /**
- * @brief Validates `config` before anything is asked of CUDA, then creates and sets up the pool.
+ * @brief Validates the arguments before anything is asked of CUDA, then creates and sets up the
+ *        pool.
  *
  * The pool is owned from the moment it is created, so a failure in a later step destroys it.
  */
-[[nodiscard]] pool_handle make_pool(pinned_host_pool_config const& config)
+[[nodiscard]] pool_handle make_pool(int numa_node, std::size_t max_pool_bytes)
 {
-  validate(config);
-  auto pool = create_pool(config);
-  keep_freed_memory(pool.get(), config.numa_node);
-  auto const device_count = grant_device_access(pool.get(), config.numa_node);
+  validate(numa_node, max_pool_bytes);
+  auto pool = create_pool(numa_node, max_pool_bytes);
+  keep_freed_memory(pool.get(), numa_node);
+  auto const device_count = grant_device_access(pool.get(), numa_node);
   CUCASCADE_LOG_DEBUG(
     "pinned_host_pool: created on NUMA node {} with max_pool_bytes={}, accessible from {} visible "
     "devices",
-    config.numa_node,
-    config.max_pool_bytes,
+    numa_node,
+    max_pool_bytes,
     device_count);
   return pool;
 }
@@ -206,9 +207,9 @@ void keep_freed_memory(cudaMemPool_t pool, int numa_node)
  * @brief Makes device 0 the calling thread's current device for the guard's lifetime, then
  *        restores the previous device.
  *
- * Unlike a guard that only asserts, a failed switch throws, so work started under the guard never
- * runs on the caller's device by mistake. When device 0 is already current, the guard changes
- * nothing, which keeps a non-primary context the caller made current on device 0.
+ * A failed switch throws, so work started under the guard never runs on the caller's device by
+ * mistake. When device 0 is already current, the guard changes nothing, which keeps a non-primary
+ * context the caller made current on device 0.
  */
 class device_zero_guard {
  public:
@@ -273,11 +274,32 @@ void pool_deleter::operator()(cudaMemPool_t pool) const noexcept
 }
 
 pinned_host_pool_memory_resource_impl::pinned_host_pool_memory_resource_impl(
-  pinned_host_pool_config const& config)
-  : _max_pool_bytes{config.max_pool_bytes},
-    _pool{make_pool(config)},
+  int numa_node, std::size_t max_pool_bytes)
+  : _max_pool_bytes{max_pool_bytes},
+    _pool{make_pool(numa_node, max_pool_bytes)},
     _private_stream{make_private_stream()}
 {
+}
+
+void pinned_host_pool_memory_resource_impl::reserve_bytes(std::size_t bytes)
+{
+  auto allocated = _allocated_bytes.load(std::memory_order_relaxed);
+  do {
+    if (bytes > _max_pool_bytes - allocated) {
+      throw rmm::out_of_memory{
+        "pinned_host_pool: allocation of " + std::to_string(bytes) + " bytes with " +
+        std::to_string(allocated) +
+        " bytes allocated exceeds max_pool_bytes=" + std::to_string(_max_pool_bytes)};
+    }
+  } while (!_allocated_bytes.compare_exchange_weak(
+    allocated, allocated + bytes, std::memory_order_relaxed));
+}
+
+void pinned_host_pool_memory_resource_impl::release_bytes(std::size_t bytes) noexcept
+{
+  [[maybe_unused]] auto const previous =
+    _allocated_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  assert(previous >= bytes);
 }
 
 ::cuda::stream_ref pinned_host_pool_memory_resource_impl::private_stream() const noexcept
@@ -292,17 +314,16 @@ void* pinned_host_pool_memory_resource_impl::allocate(::cuda::stream_ref stream,
   CUCASCADE_FUNC_RANGE();
   require_valid_alignment(alignment);
   if (bytes == 0) { return nullptr; }
-  // The driver may round up the pool size. Enforce the exact limit on each request here.
-  if (bytes > _max_pool_bytes) {
-    throw rmm::out_of_memory{"pinned_host_pool: allocation of " + std::to_string(bytes) +
-                             " bytes exceeds max_pool_bytes=" + std::to_string(_max_pool_bytes)};
-  }
+  // The driver rounds up the pool size, so it cannot enforce the exact limit; the counter does.
+  reserve_bytes(bytes);
   void* ptr{};
   if (auto const status = cudaMallocFromPoolAsync(&ptr, bytes, _pool.get(), stream.get());
       status != cudaSuccess) {
+    release_bytes(bytes);
     throw_allocation_failure(status, bytes);
   }
-  assert(reinterpret_cast<std::uintptr_t>(ptr) % pool_alignment == 0);
+  assert(reinterpret_cast<std::uintptr_t>(ptr) % pinned_host_pool_memory_resource::pool_alignment ==
+         0);
   return ptr;
 }
 
@@ -315,7 +336,9 @@ void pinned_host_pool_memory_resource_impl::deallocate(
   CUCASCADE_FUNC_RANGE();
   assert(is_valid_alignment(alignment));
   if (ptr == nullptr || bytes == 0) { return; }
+  // The caller gives up the memory even if the free fails, so the bytes are released either way.
   report_failure(cudaFreeAsync(ptr, stream.get()));
+  release_bytes(bytes);
 }
 
 void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, std::size_t alignment)
@@ -327,6 +350,7 @@ void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, st
     // Best-effort rollback: the caller learns of the failure from the exception below.
     (void)cudaFreeAsync(ptr, _private_stream.value());
     (void)cudaGetLastError();
+    release_bytes(bytes);
     throw_allocation_failure(status, bytes);
   }
   return ptr;
@@ -339,6 +363,7 @@ void pinned_host_pool_memory_resource_impl::deallocate_sync(
   assert(is_valid_alignment(alignment));
   if (ptr == nullptr || bytes == 0) { return; }
   report_failure(cudaFreeAsync(ptr, _private_stream.value()));
+  release_bytes(bytes);
   report_failure(cudaStreamSynchronize(_private_stream.value()));
 }
 
@@ -354,10 +379,10 @@ std::size_t pinned_host_pool_memory_resource_impl::used_bytes() const
 
 }  // namespace detail
 
-pinned_host_pool_memory_resource::pinned_host_pool_memory_resource(
-  pinned_host_pool_config const& config)
-  : shared_base{
-      ::cuda::mr::make_shared_resource<detail::pinned_host_pool_memory_resource_impl>(config)}
+pinned_host_pool_memory_resource::pinned_host_pool_memory_resource(int numa_node,
+                                                                   std::size_t max_pool_bytes)
+  : shared_base{::cuda::mr::make_shared_resource<detail::pinned_host_pool_memory_resource_impl>(
+      numa_node, max_pool_bytes)}
 {
 }
 

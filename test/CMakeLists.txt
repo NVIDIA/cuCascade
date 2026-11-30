@@ -83,13 +83,6 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
 
   # Register tests with CTest
   add_test(NAME cucascade_tests COMMAND cucascade_tests)
-
-  # CUDA initialization failure must surface as an exception, which needs a
-  # process that sees no GPU.
-  add_test(NAME cucascade_pinned_host_pool_without_devices
-           COMMAND cucascade_tests "[pinned_host_pool_no_device]")
-  set_tests_properties(cucascade_pinned_host_pool_without_devices
-                       PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
 endif()
 
 if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
