@@ -232,7 +232,7 @@ void round_trip(
   require_pattern(pinned, bytes, seed);
 }
 
-/// Runs `round_trip` for `pinned` through a new device buffer of `bytes`.
+/** @brief Runs `round_trip` for `pinned` through a new device buffer of `bytes`. */
 void require_round_trip(void* pinned, std::size_t bytes, cudaStream_t stream, std::uint8_t seed = 0)
 {
   REQUIRE(pinned != nullptr);
@@ -798,18 +798,14 @@ TEST_CASE("Exceeding the limit throws rmm::out_of_memory", "[pinned_host_pool]")
   test_stream stream;
 
   SECTION("many requests that together exceed the limit")
-  {
-    round_trip_and_free(pool, fill_until_out_of_memory(pool, stream.ref()), stream);
-  }
+  { round_trip_and_free(pool, fill_until_out_of_memory(pool, stream.ref()), stream); }
   SECTION("one stream-ordered request above the limit")
   {
     CHECK_THROWS_AS(pool.allocate(stream.ref(), pool_limit + 1, pool_alignment),
                     rmm::out_of_memory);
   }
   SECTION("one synchronous request above the limit")
-  {
-    CHECK_THROWS_AS(pool.allocate_sync(pool_limit + 1), rmm::out_of_memory);
-  }
+  { CHECK_THROWS_AS(pool.allocate_sync(pool_limit + 1), rmm::out_of_memory); }
   stream.sync();
   CHECK(pool.used_bytes() == 0);
 }
@@ -1103,9 +1099,7 @@ class patterned_allocation {
   {
   }
   ~patterned_allocation()
-  {
-    _pool->deallocate(cuda::stream_ref{_stream}, _ptr, _bytes, pool_alignment);
-  }
+  { _pool->deallocate(cuda::stream_ref{_stream}, _ptr, _bytes, pool_alignment); }
   patterned_allocation(patterned_allocation const&)            = delete;
   patterned_allocation& operator=(patterned_allocation const&) = delete;
 
