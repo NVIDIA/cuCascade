@@ -127,7 +127,7 @@ fixed_size_host_memory_resource::allocate_multiple_blocks(std::size_t total_byte
       throw std::runtime_error("cannot make allocation with other reservation type");
     }
   }
-  auto const reservation_uuid = h_reservation_slot ? h_reservation_slot->uuid() : 0;
+  auto const reservation_uuid = h_reservation_slot ? h_reservation_slot->uuid() : no_reservation;
 
   auto buffers = allocate_multiple_blocks_internal(total_bytes, reservation_uuid);
   try {
@@ -152,7 +152,7 @@ std::vector<std::byte*> fixed_size_host_memory_resource::allocate_multiple_block
   std::size_t upstream_tracked_bytes = total_bytes;
   allocation_tracker* tracker        = nullptr;
   std::lock_guard<std::mutex> lock(_mutex);
-  if (reservation_uuid != 0) {
+  if (reservation_uuid != no_reservation) {
     auto iter = _active_reservations.find(reservation_uuid);
     if (iter == _active_reservations.end()) {
       throw std::runtime_error("reservation has been freed already");
@@ -449,7 +449,7 @@ void fixed_size_host_memory_resource::return_blocks(std::span<std::byte* const> 
   if (blocks.empty()) { return; }
   // A pointer dynamic_cast neither throws nor allocates.
   auto* arena = res != nullptr ? dynamic_cast<chunked_reserved_area*>(res->_arena.get()) : nullptr;
-  return_allocated_chunks(blocks, arena != nullptr ? arena->uuid() : 0);
+  return_allocated_chunks(blocks, arena != nullptr ? arena->uuid() : no_reservation);
 }
 
 void fixed_size_host_memory_resource::return_allocated_chunks(std::span<std::byte* const> chunks,
@@ -459,8 +459,8 @@ void fixed_size_host_memory_resource::return_allocated_chunks(std::span<std::byt
   std::lock_guard lock(_mutex);
   // Credit the reservation the chunks were allocated under if it is still registered; once it is
   // released, the chunks go back to the pool as unreserved.
-  auto const iter = reservation_uuid != 0 ? _active_reservations.find(reservation_uuid)
-                                          : _active_reservations.end();
+  auto const iter = reservation_uuid != no_reservation ? _active_reservations.find(reservation_uuid)
+                                                       : _active_reservations.end();
   if (iter != _active_reservations.end()) {
     auto& tracker         = iter->second;
     auto reservation_size = static_cast<int64_t>(tracker.arena->size());
