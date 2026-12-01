@@ -47,11 +47,15 @@ std::unique_ptr<memory_reservation_manager> make_manager()
 
 }  // namespace
 
-// A multiple_blocks_allocation keeps a pointer to the reservation it was made against. When that
-// reservation is released before the allocation is freed, a later reservation can be allocated at
-// the same address. Freeing the allocation must not credit the new reservation: its blocks have to
-// go back to the resource, so available memory returns to capacity once everything is released.
-TEST_CASE("Freeing an allocation after its reservation's address was reused returns its bytes",
+// An allocation can outlive the reservation it was made under, and a later reservation can be
+// allocated at the released one's address. The resource keeps reservations by uuid, which is never
+// reused, so whatever address the new reservation gets, the orphaned allocation must never reach
+// its accounting: freeing the allocation gives its blocks back to the resource, and growing it is
+// refused.
+
+// Freeing an allocation after its reservation was released, while another reservation is alive,
+// returns its bytes to the resource and leaves the other reservation's accounting alone.
+TEST_CASE("Freeing an allocation after its reservation was released returns its bytes",
           "[fixed_size_host][reservation]")
 {
   auto manager = make_manager();
@@ -65,28 +69,50 @@ TEST_CASE("Freeing an allocation after its reservation's address was reused retu
   auto const allocated_before = mr->get_total_allocated_bytes();
 
   // R1, an allocation under it, then R1 released while the allocation lives on
-  auto arena1             = mr->reserve(bytes);
-  auto const* first_arena = arena1.get();
-  auto r1                 = reservation::create(*space, std::move(arena1));
-  auto allocation         = mr->allocate_multiple_blocks(bytes, r1.get());
+  auto r1         = reservation::create(*space, mr->reserve(bytes));
+  auto allocation = mr->allocate_multiple_blocks(bytes, r1.get());
   r1.reset();
+  REQUIRE(mr->get_active_reservation_count() == 0);
+  REQUIRE(mr->get_total_allocated_bytes() == allocated_before + bytes);  // the allocation's blocks
 
-  // R2 at R1's address (the allocator normally hands the freed object back at once)
-  std::unique_ptr<reserved_arena> arena2;
-  for (int attempt = 0; attempt < 64 && arena2.get() != first_arena; ++attempt) {
-    arena2.reset();
-    arena2 = mr->reserve(bytes);
-  }
-  if (arena2.get() != first_arena) {
-    SKIP("a new reservation never reused the released one's address");
-  }
-  auto r2 = reservation::create(*space, std::move(arena2));
-
-  // the allocation freed while R2 holds R1's address, then R2 released
+  // R2, then the allocation freed while R2 is alive: its blocks go back, R2 is not credited
+  auto r2 = reservation::create(*space, mr->reserve(bytes));
   allocation.reset();
-  r2.reset();
+  REQUIRE(mr->get_active_reservation_count() == 1);
+  REQUIRE(mr->get_total_reserved_bytes() == bytes);                      // R2's, untouched
+  REQUIRE(mr->get_total_allocated_bytes() == allocated_before + bytes);  // R2's reservation alone
 
+  r2.reset();
   REQUIRE(mr->get_active_reservation_count() == 0);
   REQUIRE(mr->get_total_allocated_bytes() == allocated_before);
   REQUIRE(mr->get_available_memory() == available_before);
+}
+
+// Growing an allocation after its reservation was released is refused: it takes no blocks, and
+// another reservation's spare capacity is not charged.
+TEST_CASE("Growing an allocation after its reservation was released takes nothing",
+          "[fixed_size_host][reservation]")
+{
+  auto manager = make_manager();
+  auto* space  = manager->get_memory_space(Tier::HOST, 0);
+  REQUIRE(space != nullptr);
+  auto* mr = space->get_memory_resource_of<Tier::HOST>();
+  REQUIRE(mr != nullptr);
+  auto const block = mr->get_block_size();
+
+  // R1 of one block, fully allocated, then released while the allocation lives on
+  auto r1         = reservation::create(*space, mr->reserve(block));
+  auto allocation = mr->allocate_multiple_blocks(block, r1.get());
+  r1.reset();
+
+  // R2 with a block of spare capacity
+  auto r2                     = reservation::create(*space, mr->reserve(2 * block));
+  auto const blocks_before    = allocation->size();
+  auto const free_before      = mr->get_free_blocks();
+  auto const allocated_before = mr->get_total_allocated_bytes();
+
+  REQUIRE_FALSE(allocation->grow_by(block));
+  REQUIRE(allocation->size() == blocks_before);
+  REQUIRE(mr->get_free_blocks() == free_before);
+  REQUIRE(mr->get_total_allocated_bytes() == allocated_before);
 }
