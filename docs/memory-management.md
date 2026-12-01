@@ -28,6 +28,7 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Errors](#errors)
   - [Lifetime](#lifetime)
   - [Guarantees](#guarantees)
+  - [Concurrency and Placement Checks](#concurrency-and-placement-checks)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -447,6 +448,16 @@ The exception type is chosen from the CUDA status code, never from the message. 
 - **Never promised:** registered with `cudaHostRegister`; managed; access from unconfigured devices; any particular `cudaPointerGetAttributes` type; zero-filled memory; IPC export.
 
 Every GPU visible at construction is a configured device.
+
+### Concurrency and Placement Checks
+
+The `[pinned_host_pool]` tests in `test/memory/test_pinned_host_pool_memory_resource.cpp` check thread safety and NUMA placement through the public API only:
+
+- **Concurrency:** several threads, each with its own copy of the handle, run a fixed number of mixed-size allocations on their own stream, on one stream shared by all threads, and through `allocate_sync`. Allocations stay live across iterations, and each one's data is checked after a host -> device -> host trip and again before it is freed, so overlapping allocations are caught. Once every stream is drained, `allocated_bytes()` and `used_bytes()` are 0.
+- **Cold growth:** several threads make their first allocation at the same moment on an empty pool and hold it until all have allocated. Only correctness is checked, not speed.
+- **NUMA placement** (`[.numa-placement]`, hidden and run by hand): on a machine with two or more host NUMA nodes usable by the process (`has_memory` intersected with `has_cpu` and `Mems_allowed_list`), a pool is created on each node, every page of an allocation is written, and the kernel is asked through `move_pages` which node holds each page; all must be on the configured node. It skips when fewer than two such nodes exist, or when the kernel refuses `move_pages` (`EPERM` under a seccomp profile, `ENOSYS` without NUMA support). The helper in `test/utils/numa_test_utils.hpp` makes the raw system call, so the tests need no libnuma.
+
+Every wait the multi-threaded tests make themselves (the start gate, the stream waits, the failure-path stream drain, and the cold-growth rendezvous) gives up after a fixed timeout, and the start gate and the rendezvous release the other threads on every exit path (including incomplete thread creation), so a failed thread ends the test instead of hanging it. Waits inside CUDA and pool calls (`cudaFree`, `cudaStreamDestroy`, `deallocate_sync`) are owned by the runtime.
 
 ### Design Notes
 
