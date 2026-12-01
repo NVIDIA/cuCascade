@@ -19,35 +19,31 @@
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
 
-#include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
 
+#include <cuda.h>
 #include <cuda_runtime_api.h>
 
+#include <cudaTypedefs.h>
+
+#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <optional>
+#include <mutex>
+#include <numeric>
+#include <source_location>
 #include <string>
 #include <string_view>
-#include <utility>
+#include <vector>
 
 namespace cucascade {
 namespace memory {
 namespace detail {
 
 namespace {
-
-void validate(int numa_node, std::size_t max_pool_bytes)
-{
-  if (numa_node < 0) {
-    CUCASCADE_FAIL("pinned_host_pool: numa_node must be 0 or more, got " +
-                   std::to_string(numa_node));
-  }
-  if (max_pool_bytes == 0) { CUCASCADE_FAIL("pinned_host_pool: max_pool_bytes must not be 0"); }
-}
 
 /**
  * @brief Builds the message of every CUDA failure this file reports.
@@ -130,6 +126,59 @@ void require_valid_alignment(std::size_t alignment)
   }
 }
 
+/**
+ * @brief Returns the number of visible devices.
+ *
+ * @param context What the count is needed for, e.g., "pool setup on NUMA node 0".
+ */
+[[nodiscard]] int visible_device_count(std::string_view context)
+{
+  int device_count{};
+  if (auto const status = cudaGetDeviceCount(&device_count); status != cudaSuccess) {
+    throw_cuda_error(status, "device count query for " + std::string{context});
+  }
+  return device_count;
+}
+
+/**
+ * @brief Throws `cucascade::logic_error` unless `device` is in `[0, device_count)`.
+ */
+void require_visible_device(int device, int device_count)
+{
+  if (device < 0 || device >= device_count) {
+    CUCASCADE_FAIL("pinned_host_pool: device " + std::to_string(device) +
+                   " is not a visible device; expected an id from 0 to " +
+                   std::to_string(device_count - 1));
+  }
+}
+
+/**
+ * @brief Checks the requested device ids, then returns the devices that may access the pool,
+ *        sorted and without duplicates.
+ *
+ * @param requested `pinned_host_pool_options::accessing_devices`; empty means every visible
+ *        device.
+ * @param device_count The number of visible devices.
+ */
+[[nodiscard]] std::vector<int> resolve_accessing_devices(std::vector<int> requested,
+                                                         int device_count)
+{
+  // `cudaGetDeviceCount` fails rather than report no devices, so the result is never empty.
+  assert(device_count > 0);
+  if (requested.empty()) {
+    requested.resize(static_cast<std::size_t>(device_count));
+    std::iota(requested.begin(), requested.end(), 0);
+    return requested;
+  }
+  for (int const device : requested) {
+    require_visible_device(device, device_count);
+  }
+  std::ranges::sort(requested);
+  auto const duplicates = std::ranges::unique(requested);
+  requested.erase(duplicates.begin(), duplicates.end());
+  return requested;
+}
+
 [[nodiscard]] pool_handle create_pool(int numa_node, std::size_t max_pool_bytes)
 {
   cudaMemPoolProps props{};
@@ -159,127 +208,269 @@ void keep_freed_memory(cudaMemPool_t pool, int numa_node)
   }
 }
 
-/**
- * @brief Gives every visible device read-write access to the pool.
- *
- * @return The number of visible devices.
- */
-[[nodiscard]] int grant_device_access(cudaMemPool_t pool, int numa_node)
+[[nodiscard]] cudaMemLocation device_location(int device) noexcept
 {
-  int device_count{};
-  if (auto const status = cudaGetDeviceCount(&device_count); status != cudaSuccess) {
-    throw_cuda_error(status, "device count query on NUMA node " + std::to_string(numa_node));
+  cudaMemLocation location{};
+  location.type = cudaMemLocationTypeDevice;
+  location.id   = device;
+  return location;
+}
+
+[[nodiscard]] cudaMemAccessFlags read_access(cudaMemPool_t pool, int device)
+{
+  auto location = device_location(device);
+  cudaMemAccessFlags flags{};
+  if (auto const status = cudaMemPoolGetAccess(&flags, pool, &location); status != cudaSuccess) {
+    throw_cuda_error(status, "access query for device " + std::to_string(device));
   }
-  for (int device = 0; device < device_count; ++device) {
-    cudaMemAccessDesc desc{};
-    desc.location.type = cudaMemLocationTypeDevice;
-    desc.location.id   = device;
-    desc.flags         = cudaMemAccessFlagsProtReadWrite;
-    if (auto const status = cudaMemPoolSetAccess(pool, &desc, 1); status != cudaSuccess) {
-      throw_cuda_error(status,
-                       "access grant for device " + std::to_string(device) + " on NUMA node " +
-                         std::to_string(numa_node));
-    }
-  }
-  return device_count;
+  return flags;
 }
 
 /**
- * @brief Validates the arguments before anything is asked of CUDA, then creates and sets up the
- *        pool.
+ * @brief Gives each device in `accessing_devices` read-write access to the pool and revokes any
+ *        access the other visible devices have.
+ *
+ * Unlisted devices are queried first and revoked only if they have access, so an unlisted device is
+ * left untouched when it has none.
+ */
+void set_device_access(cudaMemPool_t pool,
+                       std::vector<int> const& accessing_devices,
+                       int device_count,
+                       int numa_node)
+{
+  for (int device = 0; device < device_count; ++device) {
+    bool const listed = std::ranges::binary_search(accessing_devices, device);
+    if (!listed && read_access(pool, device) == cudaMemAccessFlagsProtNone) { continue; }
+    cudaMemAccessDesc desc{};
+    desc.location = device_location(device);
+    desc.flags    = listed ? cudaMemAccessFlagsProtReadWrite : cudaMemAccessFlagsProtNone;
+    if (auto const status = cudaMemPoolSetAccess(pool, &desc, 1); status != cudaSuccess) {
+      throw_cuda_error(status,
+                       std::string{listed ? "access grant" : "access revocation"} + " for device " +
+                         std::to_string(device) + " on NUMA node " + std::to_string(numa_node));
+    }
+  }
+}
+
+/**
+ * @brief Returns the device ids separated by ", ".
+ */
+[[nodiscard]] std::string join(std::vector<int> const& devices)
+{
+  std::string joined;
+  for (int const device : devices) {
+    if (!joined.empty()) { joined.append(", "); }
+    joined.append(std::to_string(device));
+  }
+  return joined;
+}
+
+/**
+ * @brief Creates and sets up the pool.
  *
  * The pool is owned from the moment it is created, so a failure in a later step destroys it.
  */
-[[nodiscard]] pool_handle make_pool(int numa_node, std::size_t max_pool_bytes)
+[[nodiscard]] pool_handle make_pool(int numa_node,
+                                    std::size_t max_pool_bytes,
+                                    std::vector<int> const& accessing_devices,
+                                    int device_count)
 {
-  validate(numa_node, max_pool_bytes);
   auto pool = create_pool(numa_node, max_pool_bytes);
   keep_freed_memory(pool.get(), numa_node);
-  auto const device_count = grant_device_access(pool.get(), numa_node);
+  set_device_access(pool.get(), accessing_devices, device_count, numa_node);
   CUCASCADE_LOG_DEBUG(
-    "pinned_host_pool: created on NUMA node {} with max_pool_bytes={}, accessible from {} visible "
-    "devices",
+    "pinned_host_pool: created on NUMA node {} with max_pool_bytes={}, accessible from devices "
+    "[{}]",
     numa_node,
     max_pool_bytes,
-    device_count);
+    join(accessing_devices));
   return pool;
 }
 
 /**
- * @brief Makes device 0 the calling thread's current device for the guard's lifetime, then
- *        restores the previous device.
- *
- * A failed switch throws, so work started under the guard never runs on the caller's device by
- * mistake. When device 0 is already current, the guard changes nothing, which keeps a non-primary
- * context the caller made current on device 0.
+ * @brief The CUDA driver functions this file calls, reached through the runtime's driver entry
+ *        point so that the library needs no link to `libcuda`.
  */
-class device_zero_guard {
+struct driver_api {
+  PFN_cuGetErrorName_v6000 get_error_name;
+  PFN_cuGetErrorString_v6000 get_error_string;
+  PFN_cuDeviceGet_v2000 get_device;
+  PFN_cuDevicePrimaryCtxRetain_v7000 retain_primary_context;
+  PFN_cuCtxPushCurrent_v4000 push_current_context;
+  PFN_cuCtxPopCurrent_v4000 pop_current_context;
+  PFN_cuStreamCreate_v2000 create_stream;
+  PFN_cuStreamDestroy_v4000 destroy_stream;
+};
+
+template <typename Function>
+[[nodiscard]] Function driver_function(char const* name)
+{
+  void* function{};
+  cudaDriverEntryPointQueryResult result{};
+  if (auto const status =
+        cudaGetDriverEntryPointByVersion(name, &function, 12000, cudaEnableDefault, &result);
+      status != cudaSuccess) {
+    throw_cuda_error(status, std::string{"lookup of driver function "} + name);
+  }
+  if (result != cudaDriverEntryPointSuccess || function == nullptr) {
+    throw cucascade::cuda_error{
+      failure_message(std::string{"lookup of driver function "} + name, "not found")};
+  }
+  return reinterpret_cast<Function>(function);
+}
+
+/**
+ * @brief Returns the driver functions, looking them up on the first call.
+ *
+ * The pool's constructor makes the first call, so a lookup failure throws from the constructor and
+ * never from a `noexcept` member of a constructed pool.
+ */
+[[nodiscard]] driver_api const& driver()
+{
+  static driver_api const api{
+    .get_error_name   = driver_function<PFN_cuGetErrorName_v6000>("cuGetErrorName"),
+    .get_error_string = driver_function<PFN_cuGetErrorString_v6000>("cuGetErrorString"),
+    .get_device       = driver_function<PFN_cuDeviceGet_v2000>("cuDeviceGet"),
+    .retain_primary_context =
+      driver_function<PFN_cuDevicePrimaryCtxRetain_v7000>("cuDevicePrimaryCtxRetain"),
+    .push_current_context = driver_function<PFN_cuCtxPushCurrent_v4000>("cuCtxPushCurrent"),
+    .pop_current_context  = driver_function<PFN_cuCtxPopCurrent_v4000>("cuCtxPopCurrent"),
+    .create_stream        = driver_function<PFN_cuStreamCreate_v2000>("cuStreamCreate"),
+    .destroy_stream       = driver_function<PFN_cuStreamDestroy_v4000>("cuStreamDestroy")};
+  return api;
+}
+
+struct driver_error_strings {
+  char const* name{};
+  char const* description{};
+};
+
+[[nodiscard]] bool lookup_error_strings(CUresult status, driver_error_strings& out) noexcept
+{
+  return driver().get_error_name(status, &out.name) == CUDA_SUCCESS &&
+         driver().get_error_string(status, &out.description) == CUDA_SUCCESS;
+}
+
+/**
+ * @brief Returns "<status name>: <status description>" for a driver status.
+ */
+[[nodiscard]] std::string describe(CUresult status)
+{
+  driver_error_strings strings;
+  if (!lookup_error_strings(status, strings)) {
+    return "unknown CUDA driver status " + std::to_string(static_cast<int>(status));
+  }
+  return std::string{strings.name}.append(": ").append(strings.description);
+}
+
+/**
+ * @brief Logs a failed driver `status` from a `noexcept` path; debug builds also assert.
+ */
+void report_failure(CUresult status,
+                    std::source_location const& location = std::source_location::current()) noexcept
+{
+  if (status == CUDA_SUCCESS) { return; }
+  driver_error_strings strings;
+  if (!lookup_error_strings(status, strings)) {
+    strings.name        = "unknown CUDA driver status";
+    strings.description = "";
+  }
+  ::cucascade::log::detail::report_cuda_error(strings.name, strings.description, location);
+  assert(status == CUDA_SUCCESS);
+}
+
+/**
+ * @brief Makes `context` the calling thread's current context for the scope's lifetime, then
+ *        restores the thread's previous context, or its lack of one.
+ *
+ * Switching with `cudaSetDevice` and back would leave a thread that had no current context with the
+ * primary context of its previous device, creating that context if needed; this scope leaves such a
+ * thread without a context and does not touch `cudaGetDevice`.
+ */
+class context_scope {
  public:
-  explicit device_zero_guard(int numa_node) : _numa_node{numa_node}
+  explicit context_scope(CUcontext context) noexcept
+    : _status{driver().push_current_context(context)}
   {
-    if (auto const status = cudaGetDevice(&_previous_device); status != cudaSuccess) {
-      throw_cuda_error(status,
-                       "current device query before private stream creation on device 0 for NUMA "
-                       "node " +
-                         std::to_string(_numa_node));
-    }
-    if (_previous_device != 0) {
-      if (auto const status = cudaSetDevice(0); status != cudaSuccess) {
-        throw_cuda_error(status,
-                         "switch to device 0 for private stream creation on NUMA node " +
-                           std::to_string(_numa_node));
-      }
-      _switched = true;
+  }
+
+  ~context_scope()
+  {
+    if (_status == CUDA_SUCCESS) {
+      CUcontext popped{};
+      report_failure(driver().pop_current_context(&popped));
     }
   }
 
-  void restore()
-  {
-    if (_switched) {
-      _switched = false;
-      if (auto const status = cudaSetDevice(_previous_device); status != cudaSuccess) {
-        throw_cuda_error(status,
-                         "restore of device " + std::to_string(_previous_device) +
-                           " after private stream creation on NUMA node " +
-                           std::to_string(_numa_node));
-      }
-    }
-  }
+  context_scope(context_scope const&)            = delete;
+  context_scope& operator=(context_scope const&) = delete;
+  context_scope(context_scope&&)                 = delete;
+  context_scope& operator=(context_scope&&)      = delete;
 
-  ~device_zero_guard()
-  {
-    if (_switched) { report_failure(cudaSetDevice(_previous_device)); }
-  }
-
-  device_zero_guard(device_zero_guard const&)            = delete;
-  device_zero_guard& operator=(device_zero_guard const&) = delete;
-  device_zero_guard(device_zero_guard&&)                 = delete;
-  device_zero_guard& operator=(device_zero_guard&&)      = delete;
+  /**
+   * @brief Returns the status of making the context current; on failure the scope changed nothing.
+   */
+  [[nodiscard]] CUresult status() const noexcept { return _status; }
 
  private:
-  int _numa_node{};
-  int _previous_device{};
-  bool _switched{false};
+  CUresult _status;
+};
+
+struct primary_context_cache {
+  std::mutex mutex;
+  std::vector<CUcontext> by_device;
 };
 
 /**
- * @brief Creates the non-blocking private stream on device 0, leaving the caller's current device
- *        unchanged.
+ * @brief Retains the primary context of `device` once for the process and returns it.
  *
- * RMM reports failures as `rmm::cuda_error`, which is translated to `cucascade::cuda_error`.
+ * Retaining through the driver avoids `cudaSetDevice`, so neither the calling thread's current
+ * device nor its current context changes, and device 0 is untouched when `device != 0`.
  */
-[[nodiscard]] rmm::cuda_stream make_private_stream(int numa_node)
+[[nodiscard]] CUcontext retain_primary_context(int device)
 {
-  device_zero_guard guard{numa_node};
-  std::optional<rmm::cuda_stream> stream;
-  try {
-    stream.emplace(rmm::cuda_stream::flags::non_blocking);
-  } catch (rmm::cuda_error const& e) {
+  // Leaked so the retained handles and mutex stay valid until process exit; the primary context
+  // stays active after the last pool handle is destroyed, as documented.
+  static auto& cache = *new primary_context_cache{};
+  std::scoped_lock const lock{cache.mutex};
+  auto const index = static_cast<std::size_t>(device);
+  if (index >= cache.by_device.size()) { cache.by_device.resize(index + 1, nullptr); }
+  if (cache.by_device[index] != nullptr) { return cache.by_device[index]; }
+
+  CUdevice handle{};
+  if (auto const status = driver().get_device(&handle, device); status != CUDA_SUCCESS) {
     throw cucascade::cuda_error{failure_message(
-      "private stream creation on device 0 for NUMA node " + std::to_string(numa_node), e.what())};
+      "device lookup for private stream on device " + std::to_string(device), describe(status))};
   }
-  guard.restore();
-  return std::move(*stream);
+  CUcontext context{};
+  if (auto const status = driver().retain_primary_context(&context, handle);
+      status != CUDA_SUCCESS) {
+    throw cucascade::cuda_error{failure_message(
+      "primary context retention on device " + std::to_string(device), describe(status))};
+  }
+  cache.by_device[index] = context;
+  return context;
+}
+
+/**
+ * @brief Creates the non-blocking private stream in `context` on `device`, leaving the calling
+ *        thread's current context and device unchanged.
+ */
+[[nodiscard]] stream_handle make_private_stream(CUcontext context, int device)
+{
+  context_scope const scope{context};
+  if (scope.status() != CUDA_SUCCESS) {
+    throw cucascade::cuda_error{failure_message(
+      "context switch for private stream creation on device " + std::to_string(device),
+      describe(scope.status()))};
+  }
+  CUstream stream{};
+  if (auto const status = driver().create_stream(&stream, CU_STREAM_NON_BLOCKING);
+      status != CUDA_SUCCESS) {
+    throw cucascade::cuda_error{failure_message(
+      "private stream creation on device " + std::to_string(device), describe(status))};
+  }
+  return stream_handle{stream};
 }
 
 [[nodiscard]] std::size_t read_attribute(cudaMemPool_t pool,
@@ -300,11 +491,46 @@ void pool_deleter::operator()(cudaMemPool_t pool) const noexcept
   report_failure(cudaMemPoolDestroy(pool));
 }
 
+void stream_deleter::operator()(cudaStream_t stream) const noexcept
+{
+  report_failure(driver().destroy_stream(stream));
+}
+
+pinned_host_pool_memory_resource_impl::validated_tag
+pinned_host_pool_memory_resource_impl::validate_arguments(int numa_node,
+                                                          std::size_t max_pool_bytes,
+                                                          pinned_host_pool_options const& options)
+{
+  if (numa_node < 0) {
+    CUCASCADE_FAIL("pinned_host_pool: numa_node must be 0 or more, got " +
+                   std::to_string(numa_node));
+  }
+  if (max_pool_bytes == 0) { CUCASCADE_FAIL("pinned_host_pool: max_pool_bytes must not be 0"); }
+  for (int const device : options.accessing_devices) {
+    if (device < 0) {
+      CUCASCADE_FAIL("pinned_host_pool: device " + std::to_string(device) +
+                     " is not a visible device; expected a non-negative id");
+    }
+  }
+  return validated_tag{};
+}
+
 pinned_host_pool_memory_resource_impl::pinned_host_pool_memory_resource_impl(
-  int numa_node, std::size_t max_pool_bytes)
+  int numa_node, std::size_t max_pool_bytes, pinned_host_pool_options const& options)
+  : pinned_host_pool_memory_resource_impl{
+      validate_arguments(numa_node, max_pool_bytes, options), numa_node, max_pool_bytes, options}
+{
+}
+
+pinned_host_pool_memory_resource_impl::pinned_host_pool_memory_resource_impl(
+  validated_tag, int numa_node, std::size_t max_pool_bytes, pinned_host_pool_options const& options)
   : _max_pool_bytes{max_pool_bytes},
-    _pool{make_pool(numa_node, max_pool_bytes)},
-    _private_stream{make_private_stream(numa_node)}
+    _visible_device_count{
+      visible_device_count("pool setup on NUMA node " + std::to_string(numa_node))},
+    _accessing_devices{resolve_accessing_devices(options.accessing_devices, _visible_device_count)},
+    _pool{make_pool(numa_node, _max_pool_bytes, _accessing_devices, _visible_device_count)},
+    _private_context{retain_primary_context(_accessing_devices.front())},
+    _private_stream{make_private_stream(_private_context, _accessing_devices.front())}
 {
 }
 
@@ -331,7 +557,7 @@ void pinned_host_pool_memory_resource_impl::release_bytes(std::size_t bytes) noe
 
 ::cuda::stream_ref pinned_host_pool_memory_resource_impl::private_stream() const noexcept
 {
-  return ::cuda::stream_ref{_private_stream.value()};
+  return ::cuda::stream_ref{_private_stream.get()};
 }
 
 void* pinned_host_pool_memory_resource_impl::allocate(::cuda::stream_ref stream,
@@ -374,13 +600,21 @@ void pinned_host_pool_memory_resource_impl::deallocate(
 void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, std::size_t alignment)
 {
   CUCASCADE_FUNC_RANGE();
+  require_valid_alignment(alignment);
+  if (bytes == 0) { return nullptr; }
+  context_scope const scope{_private_context};
+  if (scope.status() != CUDA_SUCCESS) {
+    throw rmm::bad_alloc{
+      failure_message("switch to the private stream's context for an allocation of " +
+                        std::to_string(bytes) + " bytes",
+                      describe(scope.status()))};
+  }
   void* const ptr = allocate(private_stream(), bytes, alignment);
-  if (ptr == nullptr) { return nullptr; }
-  if (auto const status = cudaStreamSynchronize(_private_stream.value()); status != cudaSuccess) {
+  if (auto const status = cudaStreamSynchronize(_private_stream.get()); status != cudaSuccess) {
     // Best-effort rollback: release the counter only if the free is enqueued and completes.
-    if (auto const free_status = cudaFreeAsync(ptr, _private_stream.value());
+    if (auto const free_status = cudaFreeAsync(ptr, _private_stream.get());
         free_status == cudaSuccess) {
-      if (auto const sync_status = cudaStreamSynchronize(_private_stream.value());
+      if (auto const sync_status = cudaStreamSynchronize(_private_stream.get());
           sync_status == cudaSuccess) {
         release_bytes(bytes);
       } else {
@@ -400,9 +634,15 @@ void pinned_host_pool_memory_resource_impl::deallocate_sync(
   CUCASCADE_FUNC_RANGE();
   assert(is_valid_alignment(alignment));
   if (ptr == nullptr || bytes == 0) { return; }
-  if (auto const free_status = cudaFreeAsync(ptr, _private_stream.value());
+  // A failed free leaves the allocation live in the pool, so keep its bytes counted.
+  context_scope const scope{_private_context};
+  if (scope.status() != CUDA_SUCCESS) {
+    report_failure(scope.status());
+    return;
+  }
+  if (auto const free_status = cudaFreeAsync(ptr, _private_stream.get());
       free_status == cudaSuccess) {
-    if (auto const sync_status = cudaStreamSynchronize(_private_stream.value());
+    if (auto const sync_status = cudaStreamSynchronize(_private_stream.get());
         sync_status == cudaSuccess) {
       release_bytes(bytes);
     } else {
@@ -423,12 +663,18 @@ std::size_t pinned_host_pool_memory_resource_impl::used_bytes() const
   return read_attribute(_pool.get(), cudaMemPoolAttrUsedMemCurrent, "used_bytes");
 }
 
+bool pinned_host_pool_memory_resource_impl::is_accessible_from(int device) const
+{
+  require_visible_device(device, _visible_device_count);
+  return read_access(_pool.get(), device) == cudaMemAccessFlagsProtReadWrite;
+}
+
 }  // namespace detail
 
-pinned_host_pool_memory_resource::pinned_host_pool_memory_resource(int numa_node,
-                                                                   std::size_t max_pool_bytes)
+pinned_host_pool_memory_resource::pinned_host_pool_memory_resource(
+  int numa_node, std::size_t max_pool_bytes, pinned_host_pool_options const& options)
   : shared_base{::cuda::mr::make_shared_resource<detail::pinned_host_pool_memory_resource_impl>(
-      numa_node, max_pool_bytes)}
+      numa_node, max_pool_bytes, options)}
 {
 }
 

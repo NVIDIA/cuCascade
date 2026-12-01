@@ -23,9 +23,24 @@
 #include <cuda/memory_resource>
 
 #include <cstddef>
+#include <span>
+#include <vector>
 
 namespace cucascade {
 namespace memory {
+
+/**
+ * @brief Optional settings of a `pinned_host_pool_memory_resource`, fixed at construction.
+ */
+struct pinned_host_pool_options {
+  /**
+   * @brief The GPUs that may access the pool's memory; empty means every visible GPU.
+   *
+   * Each id must be in `[0, cudaGetDeviceCount())`. The list is treated as a set: order and
+   * duplicates do not matter. Every other visible GPU has its access to the pool revoked.
+   */
+  std::vector<int> accessing_devices{};
+};
 
 /**
  * @brief A pinned host memory resource backed by a CUDA HostNuma memory pool.
@@ -46,7 +61,9 @@ namespace memory {
  *   on invalid alignment in debug builds. With valid alignment, allocating 0 bytes returns
  *   `nullptr` and deallocating `nullptr` or 0 bytes is a no-op.
  * - `allocate` and `deallocate` are ordered on the caller's stream. `allocate_sync` and
- *   `deallocate_sync` use a private stream and wait for it.
+ *   `deallocate_sync` use a private stream on the lowest id in `accessing_devices()` and wait for
+ *   it. They make that stream's context current only for the call, so they leave the calling
+ *   thread's current device and context as they were, including having no context.
  * - With valid alignment, a request that would raise `allocated_bytes()` above
  *   `max_pool_bytes()` throws `rmm::out_of_memory`. `allocated_bytes()` drops when a free
  *   succeeds (`deallocate` enqueues it; `deallocate_sync` also waits for the private stream); a
@@ -58,10 +75,14 @@ namespace memory {
  *   of the memory to have finished.
  * - Callers must order each use after allocation and each free after allocation and all uses,
  *   including across streams.
- * - Every call uses the CUDA runtime. On a thread with no current CUDA context, a call that reaches
- *   CUDA makes the primary context of the thread's current device current (device 0 unless the
- *   thread called `cudaSetDevice`), as `cudaHostAlloc` does. This includes calls on the legacy
- *   default stream and `cudaStreamPerThread`.
+ * - Only the GPUs in `accessing_devices()` may access the memory. Streams are not checked against
+ *   that list: a kernel that touches the memory from another GPU is a caller bug that typically
+ *   ends in a CUDA error that leaves CUDA unusable in the whole process. Copies with
+ *   `cudaMemcpyAsync` work from any GPU.
+ * - `allocate` and `deallocate` use the CUDA runtime on the calling thread. On a thread with no
+ *   current CUDA context, such a call that reaches CUDA makes the primary context of the thread's
+ *   current device current (device 0 unless the thread called `cudaSetDevice`), as `cudaHostAlloc`
+ *   does. This includes calls on the legacy default stream and `cudaStreamPerThread`.
  * - `deallocate` must be passed the `bytes` given to the matching allocation, since
  *   `allocated_bytes()` is updated from it.
  * - Submit a free for every allocation before destroying the last handle; memory still allocated
@@ -82,12 +103,16 @@ class pinned_host_pool_memory_resource
    *        NUMA use node 0. Unlike `numa_region_pinned_host_memory_resource` and
    *        `host_memory_space_config::numa_id`, -1 ("any node") is not accepted.
    * @param max_pool_bytes The most bytes that may be allocated to callers at once; not 0.
-   * @throws cucascade::logic_error if `numa_node` is negative or `max_pool_bytes` is 0.
-   * @throws cucascade::cuda_error if CUDA cannot create the pool, give a visible device access to
-   *         it, or create the private stream, e.g., when no GPU is visible, the node does not
-   *         exist, or the driver lacks HostNuma pool support.
+   * @param options The optional settings.
+   * @throws cucascade::logic_error if `numa_node` is negative, `max_pool_bytes` is 0, or a device
+   *         id in `options.accessing_devices` is not a visible device.
+   * @throws cucascade::cuda_error if CUDA cannot create the pool, set a device's access to it, or
+   *         create the private stream on the lowest id in `accessing_devices()`, e.g., when no GPU
+   *         is visible, the node does not exist, or the driver lacks HostNuma pool support.
    */
-  explicit pinned_host_pool_memory_resource(int numa_node, std::size_t max_pool_bytes);
+  explicit pinned_host_pool_memory_resource(int numa_node,
+                                            std::size_t max_pool_bytes,
+                                            pinned_host_pool_options const& options = {});
 
   /**
    * @brief Returns the configured byte limit.
@@ -126,6 +151,31 @@ class pinned_host_pool_memory_resource
    * @throws cucascade::cuda_error if the CUDA query fails.
    */
   [[nodiscard]] std::size_t used_bytes() const { return get().used_bytes(); }
+
+  /**
+   * @brief Returns the GPUs that may access the pool's memory.
+   *
+   * @return `pinned_host_pool_options::accessing_devices` sorted and without duplicates, or every
+   *         visible device if it was empty. The view stays valid while any copy of this handle
+   *         lives.
+   */
+  [[nodiscard]] std::span<int const> accessing_devices() const noexcept
+  {
+    return get().accessing_devices();
+  }
+
+  /**
+   * @brief Asks CUDA whether `device` currently has read-write access to the pool's memory.
+   *
+   * @param device A visible device id.
+   * @return `true` if CUDA reports read-write access for `device`.
+   * @throws cucascade::logic_error if `device` is not in `[0, cudaGetDeviceCount())`.
+   * @throws cucascade::cuda_error if a CUDA query fails.
+   */
+  [[nodiscard]] bool is_accessible_from(int device) const
+  {
+    return get().is_accessible_from(device);
+  }
 };
 
 static_assert(::cuda::mr::resource_with<pinned_host_pool_memory_resource,
