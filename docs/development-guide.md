@@ -325,8 +325,9 @@ CTest additionally runs `cucascade_cuda_driver_loading_test` in several modes an
 ### GPU Pool Configuration
 
 The test runner (`test/unittest.cpp`, used by `cucascade_tests`, `cucascade_io_tests` and `cucascade_cudf_tests`) installs an RMM `cuda_async_memory_resource` pool as the current device resource:
-- Default: 2 GiB initial, 10 GiB max (capped at 90% of device memory)
-- Lower the maximum with an environment variable, e.g. `CUCASCADE_TEST_GPU_POOL_BYTES=4294967296` (4 GiB); values above the default are capped
+- Default: 2 GiB initial pool, 10 GiB release threshold (capped at 90% of device memory)
+- The release threshold is how much unused memory the pool retains across synchronization, not a cap on live allocations, which can exceed it
+- Lower the threshold with an environment variable, e.g. `CUCASCADE_TEST_GPU_POOL_BYTES=4294967296` (4 GiB); values above the default are capped, and the initial pool size is clamped to it
 - Skips the pool if no GPU is detected
 
 A `device_sync_listener` synchronizes the GPU after each test case to catch async errors.

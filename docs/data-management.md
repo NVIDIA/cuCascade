@@ -280,9 +280,13 @@ Access to batch data is only possible through one of two RAII accessor classes:
 // Acquire shared lock (blocks if exclusive lock held)
 read_only_data_batch ro = batch->to_read_only();
 
-// Access data
+// Order reads on reader_stream after the last writer, then read asynchronously
 const auto& data = ro.get_data()->cast<gpu_table_representation>();
-process(data.get_table_view());
+data.wait_for_writer(reader_stream);
+cudf::table copy{data.get_table_view(), reader_stream};
+
+// Make the next to_mutable() wait for the reads enqueued on reader_stream
+ro.record_reader_event(reader_stream);
 
 // Release: either let ro go out of scope, or explicitly return to idle
 auto idle_batch = cucascade::data_batch::to_idle(std::move(ro));
