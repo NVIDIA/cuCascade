@@ -40,7 +40,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
 
   /// @brief Why scoped_waiter::wait() returned.
   enum class wait_status {
-    IDLE,      ///< No notifier is active, so no notification can arrive
+    IDLE,      ///< No notifier is active while this waiter is at the head of the list
     NOTIFIED,  ///< A notifier posted while this waiter was at the head of the list
     SHUTDOWN   ///< The channel was shut down
   };
@@ -55,8 +55,9 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
    * race. A caller whose retry fails keeps its ticket (it stays head); a caller that is done
    * destroys the waiter, which removes the ticket and passes the baton to the next in line.
    *
-   * IDLE and SHUTDOWN are delivered to every waiter regardless of position: they mean no
-   * notification can be forthcoming, so queue order is moot.
+   * IDLE is likewise only returned at the head, so callers that fall back to a partial
+   * reservation on IDLE still do so in FIFO order. SHUTDOWN is delivered to every waiter
+   * regardless of position.
    */
   class scoped_waiter {
    public:
@@ -72,8 +73,9 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
     [[nodiscard]] bool is_head() const;
 
     /**
-     * @brief Block until this waiter is at the head of the list AND a notification arrived
-     * (NOTIFIED), or no notification can be forthcoming (IDLE / SHUTDOWN).
+     * @brief Block until this waiter is at the head of the list and either a notification
+     * arrived (NOTIFIED) or no notifier is active (IDLE), or until the channel shuts down
+     * (SHUTDOWN).
      */
     wait_status wait();
 

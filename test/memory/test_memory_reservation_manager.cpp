@@ -880,3 +880,40 @@ TEST_CASE("make_reservation does not let a new caller bypass a blocked caller",
   REQUIRE(newcomer_res != nullptr);
   CHECK(newcomer_res->size() == wait_block_size);
 }
+
+TEST_CASE("make_reservation keeps FIFO order when the last reservation is released",
+          "[memory_space][blocking_reservation][threading]")
+{
+  auto space = std::make_shared<probed_memory_space>(make_wait_host_config());
+  auto full  = space->make_reservation_or_null(wait_capacity);
+  REQUIRE(full != nullptr);
+
+  auto first = make_reservation_detached(space, wait_capacity);
+  REQUIRE(eventually([&] { return space->has_waiters(); }));
+  auto second = make_reservation_detached(space, wait_block_size);
+  CHECK(stays_blocked(first));
+  CHECK(stays_blocked(second));
+
+  full.reset();
+  REQUIRE(becomes_ready(first));
+  auto first_res = first.get().res;
+  REQUIRE(first_res != nullptr);
+  CHECK(first_res->size() == wait_capacity);
+  CHECK(stays_blocked(second));
+
+  first_res.reset();
+  REQUIRE(becomes_ready(second));
+  auto second_res = second.get().res;
+  REQUIRE(second_res != nullptr);
+  CHECK(second_res->size() == wait_block_size);
+}
+
+TEST_CASE("make_reservation_upto rounds host reservations up to a whole block", "[memory_space]")
+{
+  memory_space space{make_wait_host_config()};
+
+  auto res = space.make_reservation_upto(1);
+  REQUIRE(res != nullptr);
+  CHECK(res->size() == wait_block_size);
+  CHECK(space.get_available_memory() == wait_capacity - wait_block_size);
+}

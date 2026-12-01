@@ -142,7 +142,7 @@ TEST_CASE("notification_channel shutdown wakes every waiter", "[notification_cha
   }
 }
 
-TEST_CASE("notification_channel wakes every waiter when the last notifier is released",
+TEST_CASE("notification_channel reports idle to the head waiter only",
           "[notification_channel][threading]")
 {
   auto channel  = std::make_shared<notification_channel>();
@@ -157,7 +157,30 @@ TEST_CASE("notification_channel wakes every waiter when the last notifier is rel
 
   notifier.reset();
   REQUIRE(becomes_ready(first_status));
-  REQUIRE(becomes_ready(second_status));
   CHECK(first_status.get() == wait_status::IDLE);
+  CHECK(stays_blocked(second_status));
+
+  first.reset();
+  REQUIRE(becomes_ready(second_status));
+  CHECK(second_status.get() == wait_status::IDLE);
+}
+
+TEST_CASE("notification_channel withholds idle from a waiter behind the head",
+          "[notification_channel][threading]")
+{
+  auto channel  = std::make_shared<notification_channel>();
+  auto notifier = channel->get_notifier();
+
+  auto first  = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  auto second = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  notifier->post();
+  notifier.reset();
+
+  auto second_status = wait_detached(second);
+  CHECK(stays_blocked(second_status));
+  CHECK(first->is_head());
+
+  first.reset();
+  REQUIRE(becomes_ready(second_status));
   CHECK(second_status.get() == wait_status::IDLE);
 }

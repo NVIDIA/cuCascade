@@ -84,15 +84,14 @@ notification_channel::wait_status notification_channel::scoped_waiter::wait()
   std::unique_lock lock(ch._mutex);
   bool notified = false;
   ch._cv.wait(lock, [&] {
-    // IDLE / SHUTDOWN break every waiter out regardless of position (nothing further can be
-    // posted). Only the HEAD may consume a notification: consuming it from the middle of the
-    // queue is precisely the wake-up race the FIFO exists to remove.
-    if (!ch._is_running || ch._n_active_notifiers == 0) { return true; }
-    if (!ch._wait_queue.empty() && ch._wait_queue.front() == _ticket) {
-      notified = std::exchange(ch._has_been_notified, false);
-      return notified;
-    }
-    return false;
+    // SHUTDOWN breaks every waiter out regardless of position. IDLE and NOTIFIED both let the
+    // caller claim memory, so only the HEAD may observe them; anywhere else they would let a
+    // later waiter take memory ahead of an earlier one.
+    if (!ch._is_running) { return true; }
+    if (ch._wait_queue.empty() || ch._wait_queue.front() != _ticket) { return false; }
+    if (ch._n_active_notifiers == 0) { return true; }
+    notified = std::exchange(ch._has_been_notified, false);
+    return notified;
   });
   return !ch._is_running ? wait_status::SHUTDOWN
          : (notified)    ? wait_status::NOTIFIED

@@ -109,7 +109,9 @@ class memory_space {
   /**
    * @brief Reserve up to `size` bytes without blocking.
    *
-   * @return A reservation of at most `size` bytes, possibly empty.
+   * @return A reservation of at most `size` bytes, possibly empty. On the host tier `size` is
+   * first rounded up to a whole number of blocks, so the reservation can exceed `size` by less
+   * than one block.
    */
   std::unique_ptr<reservation> make_reservation_upto(size_t size);
 
