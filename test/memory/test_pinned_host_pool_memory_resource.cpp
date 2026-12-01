@@ -63,8 +63,8 @@ constexpr std::size_t mib            = 1ULL << 20;
 constexpr std::size_t pool_alignment = pinned_host_pool_memory_resource::pool_alignment;
 
 // The helpers below report failures by throwing instead of through Catch2 assertions, which are not
-// thread-safe, so the multi-threaded tests can call them from worker threads. They bound every wait
-// they make themselves so a failure cannot hang a test.
+// thread-safe, so the multi-threaded tests can call them from worker threads. CTest bounds the
+// entire concurrency run, including waits inside CUDA calls.
 
 /** @brief How long any single wait made by these helpers may take before the test fails. */
 constexpr auto wait_timeout = std::chrono::seconds{30};
@@ -171,7 +171,9 @@ void wait_for_stream(cudaStream_t stream)
 /** @brief Returns byte `i` of the test pattern derived from `seed`. */
 [[nodiscard]] constexpr std::uint8_t pattern_byte(std::size_t i, std::uint8_t seed) noexcept
 {
-  return static_cast<std::uint8_t>((i * std::size_t{131} + std::size_t{seed}) & std::size_t{0xFF});
+  auto const mixed = i ^ (i >> 8) ^ (i >> 16);
+  return static_cast<std::uint8_t>((mixed * std::size_t{131} + std::size_t{seed}) &
+                                   std::size_t{0xFF});
 }
 
 /** @brief Throws `std::runtime_error` unless `pinned` holds the pattern for `seed`. */
@@ -798,14 +800,18 @@ TEST_CASE("Exceeding the limit throws rmm::out_of_memory", "[pinned_host_pool]")
   test_stream stream;
 
   SECTION("many requests that together exceed the limit")
-  { round_trip_and_free(pool, fill_until_out_of_memory(pool, stream.ref()), stream); }
+  {
+    round_trip_and_free(pool, fill_until_out_of_memory(pool, stream.ref()), stream);
+  }
   SECTION("one stream-ordered request above the limit")
   {
     CHECK_THROWS_AS(pool.allocate(stream.ref(), pool_limit + 1, pool_alignment),
                     rmm::out_of_memory);
   }
   SECTION("one synchronous request above the limit")
-  { CHECK_THROWS_AS(pool.allocate_sync(pool_limit + 1), rmm::out_of_memory); }
+  {
+    CHECK_THROWS_AS(pool.allocate_sync(pool_limit + 1), rmm::out_of_memory);
+  }
   stream.sync();
   CHECK(pool.used_bytes() == 0);
 }
@@ -1080,6 +1086,43 @@ TEST_CASE("Mixed sync and stream-ordered pairs", "[pinned_host_pool]")
 
 namespace {
 
+/** @brief Checks that all allocations registered before use have disjoint address ranges. */
+class live_range_tracker {
+ public:
+  explicit live_range_tracker(std::size_t max_live) { _ranges.reserve(max_live); }
+
+  void insert(void const* ptr, std::size_t bytes)
+  {
+    auto const begin = reinterpret_cast<std::uintptr_t>(ptr);
+    auto const end   = begin + bytes;
+    std::scoped_lock const lock{_mutex};
+    if (std::any_of(_ranges.begin(), _ranges.end(), [begin, end](auto const& range) {
+          return begin < range.end && range.begin < end;
+        })) {
+      // The rejected pointer could alias a live allocation. Defer reclamation to process exit.
+      throw std::runtime_error{"live pool allocations overlap"};
+    }
+    _ranges.push_back({begin, end});
+  }
+
+  // Erase after the last use and before queuing the free. CUDA can return the address to
+  // another caller before deallocate returns.
+  void erase(void const* ptr) noexcept
+  {
+    auto const begin = reinterpret_cast<std::uintptr_t>(ptr);
+    std::scoped_lock const lock{_mutex};
+    std::erase_if(_ranges, [begin](auto const& range) { return range.begin == begin; });
+  }
+
+ private:
+  struct address_range {
+    std::uintptr_t begin;
+    std::uintptr_t end;
+  };
+  std::mutex _mutex;
+  std::vector<address_range> _ranges;
+};
+
 /**
  * @brief Owns one allocation from a pool that holds the test pattern for a seed.
  *
@@ -1088,18 +1131,24 @@ namespace {
 class patterned_allocation {
  public:
   patterned_allocation(pinned_host_pool_memory_resource& pool,
+                       live_range_tracker& ranges,
                        cudaStream_t stream,
                        std::size_t bytes,
                        std::uint8_t seed)
     : _pool{&pool},
+      _ranges{&ranges},
       _stream{stream},
       _bytes{bytes},
       _seed{seed},
       _ptr{pool.allocate(cuda::stream_ref{stream}, bytes, pool_alignment)}
   {
+    _ranges->insert(_ptr, _bytes);
   }
   ~patterned_allocation()
-  { _pool->deallocate(cuda::stream_ref{_stream}, _ptr, _bytes, pool_alignment); }
+  {
+    _ranges->erase(_ptr);
+    _pool->deallocate(cuda::stream_ref{_stream}, _ptr, _bytes, pool_alignment);
+  }
   patterned_allocation(patterned_allocation const&)            = delete;
   patterned_allocation& operator=(patterned_allocation const&) = delete;
 
@@ -1120,6 +1169,7 @@ class patterned_allocation {
 
  private:
   pinned_host_pool_memory_resource* _pool;
+  live_range_tracker* _ranges;
   cudaStream_t _stream;
   std::size_t _bytes;
   std::uint8_t _seed;
@@ -1136,12 +1186,10 @@ void verify_and_free(std::optional<patterned_allocation>& slot)
 }
 
 /**
- * @brief Coordinates a fixed-size team of worker threads with a start gate and optional
- *        single-use rendezvous.
+ * @brief Coordinates a fixed-size team of worker threads with a start gate and rendezvous.
  *
- * Every wait is bounded by `wait_timeout`, and both the start gate and the rendezvous release
- * waiting threads on every exit path, including incomplete thread creation or an exception on any
- * worker.
+ * The start gate and each rendezvous are bounded by `wait_timeout`. They release waiting
+ * threads if thread creation fails or a worker reports an exception.
  */
 class worker_team {
  public:
@@ -1182,16 +1230,17 @@ class worker_team {
     if (_first_failure) { std::rethrow_exception(_first_failure); }
   }
 
-  /** @brief Holds the calling worker until every worker arrives or any worker aborts. */
-  void rendezvous()
+  /** @brief Waits for every worker at this phase's counter. Returns false on team abort. */
+  [[nodiscard]] bool rendezvous(std::atomic<std::size_t>& arrived, char const* what) const
   {
-    _arrived.fetch_add(1, std::memory_order_acq_rel);
+    arrived.fetch_add(1, std::memory_order_acq_rel);
     wait_until(
-      [this] {
-        return _arrived.load(std::memory_order_acquire) == _thread_count ||
+      [this, &arrived] {
+        return arrived.load(std::memory_order_acquire) == _thread_count ||
                _aborted.load(std::memory_order_acquire);
       },
-      "waiting for every thread to allocate");
+      what);
+    return !_aborted.load(std::memory_order_acquire);
   }
 
  private:
@@ -1199,14 +1248,13 @@ class worker_team {
   std::atomic<bool> _gate_open{false};
   std::atomic<bool> _aborted{false};
   std::atomic<bool> _failed{false};
-  std::atomic<std::size_t> _arrived{0};
   std::exception_ptr _first_failure;
 };
 
 }  // namespace
 
 TEST_CASE("Concurrent mixed-size allocations on per-thread and shared streams",
-          "[pinned_host_pool]")
+          "[pinned_host_pool][pinned_host_pool_concurrency]")
 {
   constexpr std::size_t thread_count = 8;
   constexpr std::size_t iterations   = 200;
@@ -1214,14 +1262,14 @@ TEST_CASE("Concurrent mixed-size allocations on per-thread and shared streams",
   constexpr std::size_t max_bytes    = 512 * 1024;
   pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   test_stream const shared;
+  live_range_tracker ranges{thread_count * (slot_count + 1)};
 
   worker_team{thread_count}.run([&](std::size_t worker) {
     auto handle = pool;
     test_stream const own;
     device_buffer const device{max_bytes};
-    // Allocations stay live across iterations so other threads allocate while they are held; a
-    // pattern that changes while held means two live allocations overlapped. Declared after `own`
-    // so they are freed before it is destroyed.
+    // Keep allocations live across iterations to exercise overlap checks during allocation churn.
+    // Declared after `own` so they are freed before it is destroyed.
     std::array<std::optional<patterned_allocation>, slot_count> live;
 
     for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
@@ -1230,23 +1278,26 @@ TEST_CASE("Concurrent mixed-size allocations on per-thread and shared streams",
         static_cast<std::uint8_t>((worker * std::size_t{31} + iteration) & std::size_t{0xFF});
       if (iteration % 4 == 3) {
         // The sync calls share the pool's private stream with every other thread.
-        void* const ptr  = handle.allocate_sync(bytes);
-        bool can_free    = true;
-        auto const freed = cucascade::utils::on_scope_exit([&]() noexcept {
-          if (can_free) { handle.deallocate_sync(ptr, bytes); }
+        void* const ptr = handle.allocate_sync(bytes);
+        ranges.insert(ptr, bytes);
+        bool round_trip_complete = false;
+        auto const freed         = cucascade::utils::on_scope_exit([&]() noexcept {
+          ranges.erase(ptr);
+          if (round_trip_complete) {
+            handle.deallocate_sync(ptr, bytes);
+          } else {
+            // A failed event record or wait can leave a copy pending on `own`.
+            handle.deallocate(own.ref(), ptr, bytes, pool_alignment);
+          }
         });
-        try {
-          round_trip(ptr, bytes, device.get(), own.get(), seed);
-        } catch (wait_timeout_error const&) {
-          can_free = false;
-          throw;
-        }
+        round_trip(ptr, bytes, device.get(), own.get(), seed);
+        round_trip_complete = true;
         continue;
       }
       auto& slot = live[iteration % slot_count];
       verify_and_free(slot);
       cudaStream_t const stream = (iteration + worker) % 2 == 0 ? own.get() : shared.get();
-      slot.emplace(handle, stream, bytes, seed).round_trip_pattern(device.get());
+      slot.emplace(handle, ranges, stream, bytes, seed).round_trip_pattern(device.get());
       // Read the counters while other threads queue allocations and frees.
       (void)handle.used_bytes();
       (void)handle.reserved_bytes();
@@ -1265,7 +1316,8 @@ TEST_CASE("Concurrent mixed-size allocations on per-thread and shared streams",
   CHECK(pool.used_bytes() == 0);
 }
 
-TEST_CASE("Concurrent allocations contend cleanly at max_pool_bytes", "[pinned_host_pool][stress]")
+TEST_CASE("Concurrent allocations contend cleanly at max_pool_bytes",
+          "[pinned_host_pool][pinned_host_pool_concurrency][stress]")
 {
   constexpr std::size_t limit        = 16 * mib;
   constexpr std::size_t slice        = 4 * mib;
@@ -1373,12 +1425,16 @@ TEST_CASE("Concurrent allocations contend cleanly at max_pool_bytes", "[pinned_h
   CHECK(pool.used_bytes() == 0);
 }
 
-TEST_CASE("Concurrent first allocations grow an empty pool", "[pinned_host_pool]")
+TEST_CASE("Concurrent first allocations grow an empty pool",
+          "[pinned_host_pool][pinned_host_pool_concurrency]")
 {
   constexpr std::size_t thread_count = 8;
   pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   REQUIRE(pool.reserved_bytes() == 0);
+  live_range_tracker ranges{thread_count};
   worker_team team{thread_count};
+  std::atomic<std::size_t> ready{0};
+  std::atomic<std::size_t> allocated{0};
 
   team.run([&](std::size_t worker) {
     auto handle = pool;
@@ -1388,11 +1444,11 @@ TEST_CASE("Concurrent first allocations grow an empty pool", "[pinned_host_pool]
     test_stream const stream;
     device_buffer const device{bytes};
     std::optional<patterned_allocation> allocation;
-    allocation.emplace(handle, stream.get(), bytes, static_cast<std::uint8_t>(worker))
+    if (!team.rendezvous(ready, "waiting for each worker to finish setup")) { return; }
+    allocation.emplace(handle, ranges, stream.get(), bytes, static_cast<std::uint8_t>(worker))
       .round_trip_pattern(device.get());
 
-    // Every thread now holds its allocation, so an overlap would have changed a pattern.
-    team.rendezvous();
+    if (!team.rendezvous(allocated, "waiting for each worker to allocate")) { return; }
     allocation->require_intact();
     allocation.reset();
     wait_for_stream(stream.get());

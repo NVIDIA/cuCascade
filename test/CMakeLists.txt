@@ -82,7 +82,13 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
                                                 CUDA::cudart_static)
 
   # Register tests with CTest
-  add_test(NAME cucascade_tests COMMAND cucascade_tests)
+  add_test(NAME cucascade_tests COMMAND cucascade_tests
+                                        "~[pinned_host_pool_concurrency]")
+  # Bound the entire run, including worker joins and blocking CUDA calls.
+  add_test(NAME cucascade_pinned_host_pool_concurrency
+           COMMAND cucascade_tests "[pinned_host_pool_concurrency]")
+  set_tests_properties(cucascade_pinned_host_pool_concurrency
+                       PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 
 if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
