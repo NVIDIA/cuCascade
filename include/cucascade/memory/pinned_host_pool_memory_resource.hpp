@@ -62,8 +62,12 @@ struct pinned_host_pool_options {
  *   `nullptr` and deallocating `nullptr` or 0 bytes is a no-op.
  * - `allocate` and `deallocate` are ordered on the caller's stream. `allocate_sync` and
  *   `deallocate_sync` use a private stream on the lowest id in `accessing_devices()` and wait for
- *   it. They make that stream's context current only for the call, so they leave the calling
- *   thread's current device and context as they were, including having no context.
+ *   it. A pool constructed with a non-empty `pinned_host_pool_options::accessing_devices` makes
+ *   that stream's context current only for the call, so these calls leave the calling thread's
+ *   current device and context as they were, including having no context. A pool constructed
+ *   without listed devices uses the CUDA runtime on the calling thread like `allocate`: on a thread
+ *   with no current context, a successful call leaves the primary context of the thread's current
+ *   device (device 0 unless the thread called `cudaSetDevice`) current.
  * - With valid alignment, a request that would raise `allocated_bytes()` above
  *   `max_pool_bytes()` throws `rmm::out_of_memory`. `allocated_bytes()` drops when a free
  *   succeeds (`deallocate` enqueues it; `deallocate_sync` also waits for the private stream); a

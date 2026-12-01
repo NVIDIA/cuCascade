@@ -50,6 +50,20 @@ struct pool_deleter {
 using pool_handle = std::unique_ptr<std::remove_pointer_t<cudaMemPool_t>, pool_deleter>;
 
 /**
+ * @brief Releases one retain of a device's primary context; failures are logged, never thrown.
+ */
+struct primary_context_deleter {
+  CUdevice _device{};
+  void operator()(CUcontext context) const noexcept;
+};
+
+/**
+ * @brief Sole owner of one retain of a device's primary context.
+ */
+using primary_context_handle =
+  std::unique_ptr<std::remove_pointer_t<CUcontext>, primary_context_deleter>;
+
+/**
  * @brief Destroys a `cudaStream_t`; failures are logged, never thrown.
  */
 struct stream_deleter {
@@ -263,12 +277,26 @@ class pinned_host_pool_memory_resource_impl {
    */
   void release_bytes(std::size_t bytes) noexcept;
 
-  // Members are destroyed in reverse order: the private stream before the pool it allocates from.
+  /**
+   * @brief Allocates `bytes` from the pool on `stream`, whose bytes `reserve_bytes` has already
+   *        added to `allocated_bytes()`.
+   *
+   * Releases the reserved bytes if the allocation fails.
+   *
+   * @throws rmm::out_of_memory or rmm::bad_alloc on a CUDA failure.
+   */
+  [[nodiscard]] void* allocate_reserved(::cuda::stream_ref stream, std::size_t bytes);
+
+  // Members are destroyed in reverse order: the private stream, then the retained context it
+  // belongs to, then the pool it allocates from.
   std::size_t const _max_pool_bytes;
   int const _visible_device_count;
+  // Whether the synchronous calls make the private context current only for the call, which is so
+  // only when the caller listed devices in `pinned_host_pool_options::accessing_devices`.
+  bool const _scoped_sync_calls;
   std::vector<int> const _accessing_devices;
   pool_handle const _pool;
-  CUcontext const _private_context;  // The primary context `_private_stream` belongs to.
+  primary_context_handle const _private_context;  // `_private_stream`'s primary context.
   stream_handle const _private_stream;
   std::atomic<std::size_t> _allocated_bytes{0};
 };

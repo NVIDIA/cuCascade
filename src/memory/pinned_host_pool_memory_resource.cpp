@@ -32,8 +32,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <numeric>
+#include <optional>
 #include <source_location>
 #include <string>
 #include <string_view>
@@ -296,6 +296,7 @@ struct driver_api {
   PFN_cuGetErrorString_v6000 get_error_string;
   PFN_cuDeviceGet_v2000 get_device;
   PFN_cuDevicePrimaryCtxRetain_v7000 retain_primary_context;
+  PFN_cuDevicePrimaryCtxRelease_v11000 release_primary_context;
   PFN_cuCtxPushCurrent_v4000 push_current_context;
   PFN_cuCtxPopCurrent_v4000 pop_current_context;
   PFN_cuStreamCreate_v2000 create_stream;
@@ -333,6 +334,8 @@ template <typename Function>
     .get_device       = driver_function<PFN_cuDeviceGet_v2000>("cuDeviceGet"),
     .retain_primary_context =
       driver_function<PFN_cuDevicePrimaryCtxRetain_v7000>("cuDevicePrimaryCtxRetain"),
+    .release_primary_context =
+      driver_function<PFN_cuDevicePrimaryCtxRelease_v11000>("cuDevicePrimaryCtxRelease"),
     .push_current_context = driver_function<PFN_cuCtxPushCurrent_v4000>("cuCtxPushCurrent"),
     .pop_current_context  = driver_function<PFN_cuCtxPopCurrent_v4000>("cuCtxPopCurrent"),
     .create_stream        = driver_function<PFN_cuStreamCreate_v2000>("cuStreamCreate"),
@@ -416,27 +419,11 @@ class context_scope {
   CUresult _status;
 };
 
-struct primary_context_cache {
-  std::mutex mutex;
-  std::vector<CUcontext> by_device;
-};
-
 /**
- * @brief Retains the primary context of `device` once for the process and returns it.
- *
- * Retaining through the driver avoids `cudaSetDevice`, so neither the calling thread's current
- * device nor its current context changes, and device 0 is untouched when `device != 0`.
+ * @brief Retains the primary context of `device` for the caller to release.
  */
-[[nodiscard]] CUcontext retain_primary_context(int device)
+[[nodiscard]] primary_context_handle retain_primary_context(int device)
 {
-  // Leaked so the retained handles and mutex stay valid until process exit; the primary context
-  // stays active after the last pool handle is destroyed, as documented.
-  static auto& cache = *new primary_context_cache{};
-  std::scoped_lock const lock{cache.mutex};
-  auto const index = static_cast<std::size_t>(device);
-  if (index >= cache.by_device.size()) { cache.by_device.resize(index + 1, nullptr); }
-  if (cache.by_device[index] != nullptr) { return cache.by_device[index]; }
-
   CUdevice handle{};
   if (auto const status = driver().get_device(&handle, device); status != CUDA_SUCCESS) {
     throw cucascade::cuda_error{failure_message(
@@ -448,8 +435,7 @@ struct primary_context_cache {
     throw cucascade::cuda_error{failure_message(
       "primary context retention on device " + std::to_string(device), describe(status))};
   }
-  cache.by_device[index] = context;
-  return context;
+  return primary_context_handle{context, primary_context_deleter{handle}};
 }
 
 /**
@@ -491,6 +477,11 @@ void pool_deleter::operator()(cudaMemPool_t pool) const noexcept
   report_failure(cudaMemPoolDestroy(pool));
 }
 
+void primary_context_deleter::operator()([[maybe_unused]] CUcontext context) const noexcept
+{
+  report_failure(driver().release_primary_context(_device));
+}
+
 void stream_deleter::operator()(cudaStream_t stream) const noexcept
 {
   report_failure(driver().destroy_stream(stream));
@@ -527,10 +518,11 @@ pinned_host_pool_memory_resource_impl::pinned_host_pool_memory_resource_impl(
   : _max_pool_bytes{max_pool_bytes},
     _visible_device_count{
       visible_device_count("pool setup on NUMA node " + std::to_string(numa_node))},
+    _scoped_sync_calls{!options.accessing_devices.empty()},
     _accessing_devices{resolve_accessing_devices(options.accessing_devices, _visible_device_count)},
     _pool{make_pool(numa_node, _max_pool_bytes, _accessing_devices, _visible_device_count)},
     _private_context{retain_primary_context(_accessing_devices.front())},
-    _private_stream{make_private_stream(_private_context, _accessing_devices.front())}
+    _private_stream{make_private_stream(_private_context.get(), _accessing_devices.front())}
 {
 }
 
@@ -569,6 +561,12 @@ void* pinned_host_pool_memory_resource_impl::allocate(::cuda::stream_ref stream,
   if (bytes == 0) { return nullptr; }
   // The driver rounds up the pool size, so it cannot enforce the exact limit; the counter does.
   reserve_bytes(bytes);
+  return allocate_reserved(stream, bytes);
+}
+
+void* pinned_host_pool_memory_resource_impl::allocate_reserved(::cuda::stream_ref stream,
+                                                               std::size_t bytes)
+{
   void* ptr{};
   if (auto const status = cudaMallocFromPoolAsync(&ptr, bytes, _pool.get(), stream.get());
       status != cudaSuccess) {
@@ -602,14 +600,28 @@ void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, st
   CUCASCADE_FUNC_RANGE();
   require_valid_alignment(alignment);
   if (bytes == 0) { return nullptr; }
-  context_scope const scope{_private_context};
-  if (scope.status() != CUDA_SUCCESS) {
-    throw rmm::bad_alloc{
-      failure_message("switch to the private stream's context for an allocation of " +
-                        std::to_string(bytes) + " bytes",
-                      describe(scope.status()))};
+  // Reserve before switching context so an over-limit request throws out_of_memory without any
+  // CUDA call.
+  reserve_bytes(bytes);
+  // Only a pool constructed with listed devices switches context. It makes the private stream's
+  // context current for this call and restores the thread's previous context afterwards, so a
+  // thread that had no context still has none.
+  // A pool without listed devices does not switch, and the runtime calls below act on the thread
+  // as it is. If the thread has no current context, the runtime makes its current device's primary
+  // context current (device 0 unless `cudaSetDevice` was called) and leaves it current after the
+  // call returns. The header documents this behavior, so embedders may rely on it.
+  std::optional<context_scope> scope;
+  if (_scoped_sync_calls) {
+    scope.emplace(_private_context.get());
+    if (auto const status = scope->status(); status != CUDA_SUCCESS) {
+      release_bytes(bytes);
+      throw rmm::bad_alloc{
+        failure_message("switch to the private stream's context for an allocation of " +
+                          std::to_string(bytes) + " bytes",
+                        describe(status))};
+    }
   }
-  void* const ptr = allocate(private_stream(), bytes, alignment);
+  void* const ptr = allocate_reserved(private_stream(), bytes);
   if (auto const status = cudaStreamSynchronize(_private_stream.get()); status != cudaSuccess) {
     // Best-effort rollback: release the counter only if the free is enqueued and completes.
     if (auto const free_status = cudaFreeAsync(ptr, _private_stream.get());
@@ -635,10 +647,13 @@ void pinned_host_pool_memory_resource_impl::deallocate_sync(
   assert(is_valid_alignment(alignment));
   if (ptr == nullptr || bytes == 0) { return; }
   // A failed free leaves the allocation live in the pool, so keep its bytes counted.
-  context_scope const scope{_private_context};
-  if (scope.status() != CUDA_SUCCESS) {
-    report_failure(scope.status());
-    return;
+  std::optional<context_scope> scope;
+  if (_scoped_sync_calls) {
+    scope.emplace(_private_context.get());
+    if (scope->status() != CUDA_SUCCESS) {
+      report_failure(scope->status());
+      return;
+    }
   }
   if (auto const free_status = cudaFreeAsync(ptr, _private_stream.get());
       free_status == cudaSuccess) {

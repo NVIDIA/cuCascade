@@ -406,7 +406,7 @@ pinned_host_pool_memory_resource narrow{0, 1ull << 30, {.accessing_devices = {2,
 - Construction gives each device in `accessing_devices` read-write access to the pool and revokes access from every other visible GPU that has it.
 - `accessing_devices()` returns the resolved list: sorted, without duplicates, and every visible device when the option was empty.
 - `is_accessible_from(device)` reads the access flag CUDA reports for `device`. An id outside `[0, cudaGetDeviceCount())` throws `cucascade::logic_error`.
-- The private stream used by `allocate_sync` and `deallocate_sync` is created on the lowest id in `accessing_devices()`, so constructing, using or destroying the pool with the synchronous calls neither uses nor creates a context on device 0 when it is not listed (see [Allocation Rules](#allocation-rules)).
+- The private stream used by `allocate_sync` and `deallocate_sync` is created on the lowest id in `accessing_devices()`. A pool constructed with listed devices switches to that stream's context only for each synchronous call, so constructing, using or destroying it neither uses nor creates a context on device 0 when it is not listed (see [Allocation Rules](#allocation-rules)).
 - Streams on unlisted devices are not checked per call. A kernel touching the memory from an unlisted GPU is a caller bug; expect a CUDA error that ends CUDA for the whole process (typically `cudaErrorIllegalAddress` at the next synchronization). Copies with `cudaMemcpyAsync` are unaffected by the list. This describes observed behavior and is not promised.
 
 ### Byte Limit
@@ -418,7 +418,7 @@ The resource also passes `max_pool_bytes` to CUDA as the pool's maximum size. Th
 ### Allocation Rules
 
 - `allocate(stream, bytes, alignment)` and `deallocate(stream, ptr, bytes, alignment)` run on the caller's stream.
-- `allocate_sync(bytes, alignment)` and `deallocate_sync(ptr, bytes, alignment)` run on a private non-blocking stream and synchronize it before returning. They push the private stream's context for the call and pop it afterwards, so the calling thread's current device and context, or its lack of one, are left as they were.
+- `allocate_sync(bytes, alignment)` and `deallocate_sync(ptr, bytes, alignment)` run on a private non-blocking stream and synchronize it before returning. A pool constructed with a non-empty `accessing_devices` pushes the private stream's context for the call and pops it afterwards, so the calling thread's current device and context, or its lack of one, are left as they were. A pool constructed without listed devices makes no such switch and uses the CUDA runtime on the calling thread, like `allocate`: on a thread with no current CUDA context, a successful call leaves the primary context of the thread's current device (device 0 unless the thread called `cudaSetDevice`) current.
 - `alignment` must be a power of two from 1 to `pool_alignment` (256). Allocation throws `cucascade::logic_error` for invalid alignment. Returned pointers are at least 256-byte aligned.
 - With valid alignment, allocating 0 bytes returns `nullptr` and deallocating `nullptr` or 0 bytes is a no-op. Both shortcuts skip the pool operation.
 - `deallocate` and `deallocate_sync` are `noexcept`. An invalid alignment there is a debug assertion and is otherwise ignored.
@@ -456,7 +456,7 @@ The exception type is chosen from the CUDA status code, never from the message. 
 
 - Submit a free for every allocation before destroying the last handle. Frees may still be queued on a stream. CUDA defers reclaiming the pool until all outstanding allocations have been freed.
 - An allocation still outstanding when the last handle is destroyed can no longer be freed through the resource, so the pool's memory stays held by the process until it exits.
-- Creating the private stream initializes the primary context of its device (the lowest id in `accessing_devices()`), and that context stays alive after the last handle is destroyed.
+- Creating the private stream initializes the primary context of its device (the lowest id in `accessing_devices()`). Each pool holds its own retain of that context and releases it when the last handle is destroyed; the context stays alive afterwards only if something else, such as the CUDA runtime, still retains it. A pool built after `cudaDeviceReset` retains a fresh context. A pool that was alive across a reset is no longer usable, because the reset destroyed its CUDA pool and stream.
 - Do not keep handles in static storage, and do not destroy a handle after the CUDA runtime has shut down.
 
 ### Guarantees
