@@ -127,7 +127,7 @@ auto res = manager.request_reservation(
 
 Most strategies probe every candidate with the non-blocking `make_reservation_or_null()` first. If none can reserve right away, or if the strategy is strongly ordered (`specific_memory_space`, `any_memory_space_in_tier_with_preference`), the manager calls the blocking `memory_space::make_reservation()` on the first candidate (later candidates are reached only if an earlier one is shut down). It waits on that space's `notification_channel` until a reservation in the same space is released; a reservation released in a different memory space does not wake it.
 
-`any_memory_space_to_downgrade` and `any_memory_space_to_upgrade` are currently stubs that return no candidates, so `request_reservation()` with either of them never returns. Likewise, after `shutdown()` a request that cannot be satisfied immediately never returns: `memory_space::make_reservation()` returns `nullptr` instead of waiting, and `request_reservation()` then waits on a condition variable that is never signalled.
+`request_reservation()` returns `nullptr` when the strategy yields no candidate (an unknown `specific_memory_space` id, a tier without memory spaces, or the `any_memory_space_to_downgrade` and `any_memory_space_to_upgrade` stubs, which return no candidates) or when every candidate shuts down before it can satisfy the request.
 
 ### Reserved Arenas
 
