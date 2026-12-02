@@ -84,7 +84,9 @@ class largest_request_recorder {
                   void* ptr,
                   std::size_t bytes,
                   std::size_t alignment = alignof(std::max_align_t)) noexcept
-  { _upstream.deallocate(stream, ptr, bytes, alignment); }
+  {
+    _upstream.deallocate(stream, ptr, bytes, alignment);
+  }
 
   void* allocate_sync(std::size_t bytes, std::size_t alignment = alignof(std::max_align_t))
   {
@@ -95,10 +97,14 @@ class largest_request_recorder {
   void deallocate_sync(void* ptr,
                        std::size_t bytes,
                        std::size_t alignment = alignof(std::max_align_t)) noexcept
-  { _upstream.deallocate_sync(ptr, bytes, alignment); }
+  {
+    _upstream.deallocate_sync(ptr, bytes, alignment);
+  }
 
   bool operator==(largest_request_recorder const& other) const noexcept
-  { return _upstream == other._upstream && _largest_request == other._largest_request; }
+  {
+    return _upstream == other._upstream && _largest_request == other._largest_request;
+  }
 
   friend void get_property(largest_request_recorder const&, ::cuda::mr::device_accessible) noexcept
   {
@@ -126,7 +132,9 @@ class scoped_cudf_pinned_threshold {
  public:
   explicit scoped_cudf_pinned_threshold(std::size_t threshold)
     : _previous(cudf::get_allocate_host_as_pinned_threshold())
-  { cudf::set_allocate_host_as_pinned_threshold(threshold); }
+  {
+    cudf::set_allocate_host_as_pinned_threshold(threshold);
+  }
 
   scoped_cudf_pinned_threshold(scoped_cudf_pinned_threshold const&)            = delete;
   scoped_cudf_pinned_threshold& operator=(scoped_cudf_pinned_threshold const&) = delete;
