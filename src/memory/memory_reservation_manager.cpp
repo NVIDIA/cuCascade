@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <variant>
 
@@ -141,27 +140,28 @@ memory_reservation_manager::memory_reservation_manager(std::vector<memory_space_
   build_lookup_tables();
 }
 
-memory_reservation_manager::~memory_reservation_manager() { shutdown(); }
+memory_reservation_manager::~memory_reservation_manager()
+{
+  shutdown();
+  // A DISK space's io context may stage through one of this manager's HOST
+  // pools (a uring context from make_uring_ioctx_factory(*this) does): drop the
+  // DISK spaces, and with them their references to such contexts, before the
+  // HOST spaces go.
+  for (auto& space : _memory_spaces) {
+    if (space->get_tier() == Tier::DISK) { space.reset(); }
+  }
+}
 
 std::unique_ptr<reservation> memory_reservation_manager::request_reservation(
   const reservation_request_strategy& request, size_t size)
 {
-  // Fast path: try to make a reservation immediately
+  // All blocking happens in memory_space::make_reservation, which
+  // select_memory_space_and_make_reservation calls for every candidate. Getting no reservation
+  // therefore means there is no candidate or every candidate shut down.
   if (auto res = select_memory_space_and_make_reservation(request, size); res.has_value()) {
     return std::move(res.value());
   }
-
-  // If none available, block until any memory_space can satisfy the request
-  std::unique_lock<std::mutex> lock(_wait_mutex);
-  for (;;) {
-    if (auto res = select_memory_space_and_make_reservation(request, size); res.has_value()) {
-      // Release the wait lock before returning the reservation
-      lock.unlock();
-      return std::move(res.value());
-    }
-    // Wait until notified that memory may be available again
-    _wait_cv.wait(lock);
-  }
+  return nullptr;
 }
 
 const memory_space* memory_reservation_manager::get_memory_space(Tier tier, int32_t device_id) const
