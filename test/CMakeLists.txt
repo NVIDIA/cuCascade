@@ -89,6 +89,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
   # IO test executable - links the cudf-free cucascade-io datasource layer.
   add_executable(
     cucascade_io_tests
+    exec/test_thread_util.cpp
     io/test_datasource_registry.cpp
     io/test_dispatch_failure_hook.cpp
     io/test_io_utils.cpp
@@ -201,7 +202,7 @@ endif()
 add_executable(
   cucascade_topology_discovery_tests
   memory/test_topology_discovery.cpp memory/test_net_topology.cpp
-  unittest_topology_discovery.cpp)
+  memory/test_cpu_constraints.cpp unittest_topology_discovery.cpp)
 set_target_properties(cucascade_topology_discovery_tests
                       PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
 
@@ -304,3 +305,13 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
     cucascade_topology_discovery_static_has_no_cuda_driver_dependency
     cucascade_topology_discovery_link_probe)
 endif()
+
+# Check that the install consumer script refuses work directories that would
+# make it delete the wrong tree.
+add_test(
+  NAME cucascade_install_consumer_refuses_unsafe_paths
+  COMMAND
+    ${CMAKE_COMMAND}
+    "-DRUN_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/install_consumer/run.cmake"
+    "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/install_consumer_paths" -P
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_install_consumer_paths.cmake")

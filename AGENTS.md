@@ -116,8 +116,8 @@ Tooling and environments come from pixi (`pixi.toml`); lint tool versions are pi
 
 ## Tests
 
-- Test binaries install an RMM pool on the GPU; set `CUCASCADE_TEST_GPU_POOL_BYTES` to shrink it
-  when the GPU is shared or binaries run concurrently.
+- Test binaries install an RMM pool on the GPU; set `CUCASCADE_TEST_GPU_POOL_BYTES` to lower its
+  initial size and release threshold when the GPU is shared or binaries run concurrently.
 - Tests that change environment variables or need fresh CUDA/NVML state run in a child process
   (`test/utils/child_test_runner.hpp`).
 - Tests must fail rather than hang: bound every wait with a timeout and release latches on all
