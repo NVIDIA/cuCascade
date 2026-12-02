@@ -304,3 +304,13 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
     cucascade_topology_discovery_static_has_no_cuda_driver_dependency
     cucascade_topology_discovery_link_probe)
 endif()
+
+# Check that the install consumer script refuses work directories that would
+# make it delete the wrong tree.
+add_test(
+  NAME cucascade_install_consumer_refuses_unsafe_paths
+  COMMAND
+    ${CMAKE_COMMAND}
+    "-DRUN_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/install_consumer/run.cmake"
+    "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/install_consumer_paths" -P
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_install_consumer_paths.cmake")
