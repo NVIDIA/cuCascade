@@ -145,11 +145,9 @@ memory_reservation_manager::~memory_reservation_manager() { shutdown(); }
 std::unique_ptr<reservation> memory_reservation_manager::request_reservation(
   const reservation_request_strategy& request, size_t size)
 {
-  // All blocking happens inside memory_space::make_reservation, which parks on the space's
-  // per-space FIFO wait list and which select_memory_space_and_make_reservation already calls
-  // for every candidate. Reaching this point without a reservation therefore means no
-  // candidate space exists for the request, or every candidate is shutting down — report that
-  // as nullptr, mirroring make_reservation's shutdown contract.
+  // All blocking happens in memory_space::make_reservation, which
+  // select_memory_space_and_make_reservation calls for every candidate. Getting no reservation
+  // therefore means there is no candidate or every candidate shut down.
   if (auto res = select_memory_space_and_make_reservation(request, size); res.has_value()) {
     return std::move(res.value());
   }

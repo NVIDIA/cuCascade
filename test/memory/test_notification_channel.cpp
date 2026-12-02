@@ -40,81 +40,62 @@ std::future<wait_status> wait_detached(std::shared_ptr<notification_channel::sco
 
 }  // namespace
 
-TEST_CASE("notification_channel registers waiters in FIFO order", "[notification_channel]")
-{
-  auto channel = std::make_shared<notification_channel>();
-  CHECK_FALSE(channel->has_waiters());
-  {
-    notification_channel::scoped_waiter first{*channel};
-    CHECK(channel->has_waiters());
-    CHECK(first.is_head());
-    {
-      notification_channel::scoped_waiter second{*channel};
-      CHECK(first.is_head());
-      CHECK_FALSE(second.is_head());
-    }
-    CHECK(first.is_head());
-  }
-  CHECK_FALSE(channel->has_waiters());
-
-  notification_channel::scoped_waiter first{*channel};
-  auto second = std::make_unique<notification_channel::scoped_waiter>(*channel);
-  auto third  = std::make_unique<notification_channel::scoped_waiter>(*channel);
-  // A departing non-head waiter leaves the order of the others intact.
-  second.reset();
-  CHECK(first.is_head());
-  CHECK_FALSE(third->is_head());
-}
-
-TEST_CASE("notification_channel delivers a notification to the head waiter only",
+TEST_CASE("notification_channel wakes every waiter on a notification",
           "[notification_channel][threading]")
 {
-  auto channel = std::make_shared<notification_channel>();
+  constexpr int num_waiters = 4;
+  auto channel              = std::make_shared<notification_channel>();
   // An active notifier keeps wait() from returning IDLE.
   auto notifier = channel->get_notifier();
 
-  auto first         = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  auto second        = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  auto second_status = wait_detached(second);
-  auto first_status  = wait_detached(first);
-  CHECK(stays_blocked(first_status));
-  CHECK(stays_blocked(second_status));
+  std::vector<std::future<wait_status>> statuses;
+  for (int i = 0; i < num_waiters; ++i) {
+    statuses.push_back(
+      wait_detached(std::make_shared<notification_channel::scoped_waiter>(*channel)));
+  }
+  for (auto& status : statuses) {
+    CHECK(stays_blocked(status));
+  }
 
   notifier->post();
-  REQUIRE(becomes_ready(first_status));
-  CHECK(first_status.get() == wait_status::NOTIFIED);
-  // The head consumed the notification and is still registered, so the second waiter sleeps.
-  CHECK(stays_blocked(second_status));
-
-  // Destroying the head passes the turn to the next waiter.
-  first.reset();
-  REQUIRE(becomes_ready(second_status));
-  CHECK(second_status.get() == wait_status::NOTIFIED);
-  CHECK(second->is_head());
+  for (auto& status : statuses) {
+    REQUIRE(becomes_ready(status));
+    CHECK(status.get() == wait_status::NOTIFIED);
+  }
 }
 
-TEST_CASE("notification_channel keeps a notification for the head waiter",
+TEST_CASE("notification_channel keeps a notification posted before wait()",
           "[notification_channel][threading]")
 {
   auto channel  = std::make_shared<notification_channel>();
   auto notifier = channel->get_notifier();
 
-  auto first         = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  auto second        = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  auto second_status = wait_detached(second);
-  CHECK(stays_blocked(second_status));
-
-  // Only a waiter behind the head is blocked when the notification arrives.
+  auto first  = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  auto second = std::make_shared<notification_channel::scoped_waiter>(*channel);
   notifier->post();
-  CHECK(stays_blocked(second_status));
 
   auto first_status = wait_detached(first);
   REQUIRE(becomes_ready(first_status));
   CHECK(first_status.get() == wait_status::NOTIFIED);
 
-  first.reset();
+  // The first waiter observing the notification does not hide it from the second.
+  auto second_status = wait_detached(second);
   REQUIRE(becomes_ready(second_status));
   CHECK(second_status.get() == wait_status::NOTIFIED);
+
+  // Each notification is observed once per waiter.
+  CHECK(stays_blocked(wait_detached(first)));
+}
+
+TEST_CASE("notification_channel ignores notifications posted before the waiter",
+          "[notification_channel][threading]")
+{
+  auto channel  = std::make_shared<notification_channel>();
+  auto notifier = channel->get_notifier();
+  notifier->post();
+
+  auto waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  CHECK(stays_blocked(wait_detached(waiter)));
 }
 
 TEST_CASE("notification_channel shutdown wakes every waiter", "[notification_channel][threading]")
@@ -123,13 +104,10 @@ TEST_CASE("notification_channel shutdown wakes every waiter", "[notification_cha
   auto channel              = std::make_shared<notification_channel>();
   auto notifier             = channel->get_notifier();
 
-  // The waiters stay registered after wait() returns, so a waiter that wakes does not pass
-  // the turn on to the others.
-  std::vector<std::shared_ptr<notification_channel::scoped_waiter>> waiters;
   std::vector<std::future<wait_status>> statuses;
   for (int i = 0; i < num_waiters; ++i) {
-    waiters.push_back(std::make_shared<notification_channel::scoped_waiter>(*channel));
-    statuses.push_back(wait_detached(waiters.back()));
+    statuses.push_back(
+      wait_detached(std::make_shared<notification_channel::scoped_waiter>(*channel)));
   }
   for (auto& status : statuses) {
     CHECK(stays_blocked(status));
@@ -142,45 +120,24 @@ TEST_CASE("notification_channel shutdown wakes every waiter", "[notification_cha
   }
 }
 
-TEST_CASE("notification_channel reports idle to the head waiter only",
-          "[notification_channel][threading]")
+TEST_CASE("notification_channel reports idle to every waiter", "[notification_channel][threading]")
 {
-  auto channel  = std::make_shared<notification_channel>();
-  auto notifier = channel->get_notifier();
+  constexpr int num_waiters = 4;
+  auto channel              = std::make_shared<notification_channel>();
+  auto notifier             = channel->get_notifier();
 
-  auto first         = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  auto second        = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  auto first_status  = wait_detached(first);
-  auto second_status = wait_detached(second);
-  CHECK(stays_blocked(first_status));
-  CHECK(stays_blocked(second_status));
+  std::vector<std::future<wait_status>> statuses;
+  for (int i = 0; i < num_waiters; ++i) {
+    statuses.push_back(
+      wait_detached(std::make_shared<notification_channel::scoped_waiter>(*channel)));
+  }
+  for (auto& status : statuses) {
+    CHECK(stays_blocked(status));
+  }
 
   notifier.reset();
-  REQUIRE(becomes_ready(first_status));
-  CHECK(first_status.get() == wait_status::IDLE);
-  CHECK(stays_blocked(second_status));
-
-  first.reset();
-  REQUIRE(becomes_ready(second_status));
-  CHECK(second_status.get() == wait_status::IDLE);
-}
-
-TEST_CASE("notification_channel withholds idle from a waiter behind the head",
-          "[notification_channel][threading]")
-{
-  auto channel  = std::make_shared<notification_channel>();
-  auto notifier = channel->get_notifier();
-
-  auto first  = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  auto second = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  notifier->post();
-  notifier.reset();
-
-  auto second_status = wait_detached(second);
-  CHECK(stays_blocked(second_status));
-  CHECK(first->is_head());
-
-  first.reset();
-  REQUIRE(becomes_ready(second_status));
-  CHECK(second_status.get() == wait_status::IDLE);
+  for (auto& status : statuses) {
+    REQUIRE(becomes_ready(status));
+    CHECK(status.get() == wait_status::IDLE);
+  }
 }

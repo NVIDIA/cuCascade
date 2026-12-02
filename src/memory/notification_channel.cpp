@@ -17,8 +17,6 @@
 
 #include <cucascade/memory/notification_channel.hpp>
 
-#include <algorithm>
-
 namespace cucascade {
 namespace memory {
 
@@ -50,49 +48,19 @@ notification_channel::scoped_waiter::scoped_waiter(notification_channel& channel
   : _channel(channel.shared_from_this())
 {
   std::lock_guard lock(_channel->_mutex);
-  _ticket = _channel->_next_ticket++;
-  _channel->_wait_queue.push_back(_ticket);
-}
-
-notification_channel::scoped_waiter::~scoped_waiter()
-{
-  auto& ch = *_channel;
-  {
-    std::lock_guard lock(ch._mutex);
-    auto it = std::find(ch._wait_queue.begin(), ch._wait_queue.end(), _ticket);
-    if (it != ch._wait_queue.end()) { ch._wait_queue.erase(it); }
-    if (ch._wait_queue.empty()) { return; }
-    // Pass the baton: this waiter usually leaves because its reservation was just granted, so
-    // the space's state changed and the new head must re-check it — a release that arrived
-    // during our retry was coalesced into the single notified flag we may have consumed. A
-    // fabricated notification costs the new head one cheap failed retry at worst; NOT waking it
-    // costs a stall until the next release.
-    ch._has_been_notified = true;
-  }
-  ch._cv.notify_all();
-}
-
-bool notification_channel::scoped_waiter::is_head() const
-{
-  std::lock_guard lock(_channel->_mutex);
-  return !_channel->_wait_queue.empty() && _channel->_wait_queue.front() == _ticket;
+  _seen_notifications = _channel->_n_notifications;
 }
 
 notification_channel::wait_status notification_channel::scoped_waiter::wait()
 {
   auto& ch = *_channel;
   std::unique_lock lock(ch._mutex);
-  bool notified = false;
   ch._cv.wait(lock, [&] {
-    // SHUTDOWN breaks every waiter out regardless of position. IDLE and NOTIFIED both let the
-    // caller claim memory, so only the HEAD may observe them; anywhere else they would let a
-    // later waiter take memory ahead of an earlier one.
-    if (!ch._is_running) { return true; }
-    if (ch._wait_queue.empty() || ch._wait_queue.front() != _ticket) { return false; }
-    if (ch._n_active_notifiers == 0) { return true; }
-    notified = std::exchange(ch._has_been_notified, false);
-    return notified;
+    return ch._n_notifications != _seen_notifications || ch._n_active_notifiers == 0 ||
+           !ch._is_running;
   });
+  bool const notified =
+    std::exchange(_seen_notifications, ch._n_notifications) != ch._n_notifications;
   return !ch._is_running ? wait_status::SHUTDOWN
          : (notified)    ? wait_status::NOTIFIED
                          : wait_status::IDLE;
@@ -104,12 +72,6 @@ notification_channel::wait_status notification_channel::scoped_waiter::wait()
 
 notification_channel::~notification_channel() { shutdown(); }
 
-bool notification_channel::has_waiters() const
-{
-  std::lock_guard lock(_mutex);
-  return !_wait_queue.empty();
-}
-
 std::unique_ptr<notification_channel::event_notifier> notification_channel::get_notifier()
 {
   return std::make_unique<event_notifier>(*this);
@@ -119,18 +81,13 @@ void notification_channel::shutdown()
 {
   std::lock_guard lock(_mutex);
   _is_running = false;
-  // Every parked waiter must observe the shutdown, not just one.
   _cv.notify_all();
 }
 
 void notification_channel::notify()
 {
   std::lock_guard lock(_mutex);
-  _has_been_notified = true;
-  // notify_all so the HEAD waiter definitely wakes: with one shared CV a notify_one can land on
-  // a non-head waiter, which re-checks its position and goes back to sleep while the head never
-  // learns memory was released. Waiter counts per space are small, so the extra wake-ups are
-  // noise.
+  ++_n_notifications;
   _cv.notify_all();
 }
 

@@ -80,16 +80,4 @@ template <typename T>
   return future.wait_for(expect_blocked_timeout) == std::future_status::timeout;
 }
 
-/// Poll `predicate` until it holds or expect_ready_timeout elapses; returns its final value.
-template <typename Predicate>
-[[nodiscard]] bool eventually(Predicate predicate)
-{
-  auto const deadline = std::chrono::steady_clock::now() + expect_ready_timeout;
-  while (!predicate()) {
-    if (std::chrono::steady_clock::now() >= deadline) { return predicate(); }
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
-  return true;
-}
-
 }  // namespace cucascade::test

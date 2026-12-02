@@ -203,8 +203,7 @@ class memory_reservation_manager {
    * Strategies without strong ordering first try every candidate without blocking. If that
    * fails, or the strategy has strong ordering, the request blocks in
    * memory_space::make_reservation on each candidate in turn, moving to the next candidate only
-   * when the current one shuts down. Each memory space serves its blocked callers in FIFO order,
-   * but the non-blocking first pass can still take memory ahead of them.
+   * when the current one shuts down.
    *
    * @param request Strategy that selects the candidate memory spaces
    * @param size Number of bytes to reserve

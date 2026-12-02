@@ -118,14 +118,11 @@ class memory_space {
   /**
    * @brief Reserve `size` bytes, blocking until they are available.
    *
-   * Blocked callers are served in FIFO order, and a new caller does not bypass callers that are
-   * already waiting.
+   * Every release on this space wakes all blocked callers, and each retries its own request.
    *
    * @return The reservation, or nullptr if the space shuts down while the caller waits. If the
    * space runs out of outstanding reservations whose release could free memory, the caller gets
    * make_reservation_upto(size) instead, which may be smaller than `size`.
-   * @note A caller that already holds a reservation on this space can deadlock: it queues behind
-   * waiters that may need the memory it holds.
    */
   std::unique_ptr<reservation> make_reservation(size_t size);
   [[nodiscard]] ::cuda::stream_ref acquire_stream() const;

@@ -19,7 +19,6 @@
 
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -40,59 +39,39 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
 
   /// @brief Why scoped_waiter::wait() returned.
   enum class wait_status {
-    IDLE,      ///< No notifier is active while this waiter is at the head of the list
-    NOTIFIED,  ///< A notifier posted while this waiter was at the head of the list
+    IDLE,      ///< No notifier is active
+    NOTIFIED,  ///< A notifier posted since the waiter was created or last returned NOTIFIED
     SHUTDOWN   ///< The channel was shut down
   };
 
   /**
-   * @brief RAII registration in the channel's FIFO wait list.
+   * @brief A blocking caller's view of the channel for the duration of one wait.
    *
-   * A blocking caller registers ONCE for the whole wait (taking a ticket under the channel
-   * lock) and then calls wait() as many times as its retry loop needs. wait() only returns
-   * NOTIFIED to the waiter at the HEAD of the list, so a release notification is offered to
-   * the longest-waiting caller first — never to whichever waiter happens to win the wake-up
-   * race. A caller whose retry fails keeps its ticket (it stays head); a caller that is done
-   * destroys the waiter, which removes the ticket and passes the baton to the next in line.
-   *
-   * IDLE is likewise only returned at the head, so callers that fall back to a partial
-   * reservation on IDLE still do so in FIFO order. SHUTDOWN is delivered to every waiter
-   * regardless of position.
+   * Create the waiter before checking the condition being waited for, and call wait() each time
+   * the check fails. A notification posted after the waiter was created is never lost, even when
+   * it arrives between a failed check and the next wait(), and every waiter observes it.
    */
   class scoped_waiter {
    public:
     explicit scoped_waiter(notification_channel& channel);
-    ~scoped_waiter();
 
     scoped_waiter(const scoped_waiter&)            = delete;
     scoped_waiter& operator=(const scoped_waiter&) = delete;
     scoped_waiter(scoped_waiter&&)                 = delete;
     scoped_waiter& operator=(scoped_waiter&&)      = delete;
 
-    /// @brief True when no earlier-registered waiter is still unserved.
-    [[nodiscard]] bool is_head() const;
-
     /**
-     * @brief Block until this waiter is at the head of the list and either a notification
-     * arrived (NOTIFIED) or no notifier is active (IDLE), or until the channel shuts down
-     * (SHUTDOWN).
+     * @brief Block until a notifier posts (NOTIFIED), no notifier is active (IDLE), or the
+     * channel shuts down (SHUTDOWN).
      */
     wait_status wait();
 
    private:
     std::shared_ptr<notification_channel> _channel;
-    std::uint64_t _ticket;
+    std::uint64_t _seen_notifications;
   };
 
   ~notification_channel();
-
-  /**
-   * @brief True when at least one scoped_waiter is registered.
-   *
-   * Used by blocking callers to keep a fresh arrival from barging past parked waiters via a
-   * non-blocking fast path: when waiters exist, join the FIFO instead.
-   */
-  [[nodiscard]] bool has_waiters() const;
 
   std::unique_ptr<event_notifier> get_notifier();
 
@@ -108,12 +87,9 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
 
   mutable std::mutex _mutex;
   std::condition_variable _cv;
-  bool _has_been_notified{false};
+  std::uint64_t _n_notifications{0};
   std::size_t _n_active_notifiers{0};
   bool _is_running{true};
-  /// Live waiter tickets in arrival order; front() is the only waiter NOTIFIED may go to.
-  std::deque<std::uint64_t> _wait_queue;
-  std::uint64_t _next_ticket{0};
 };
 
 using event_notifier = notification_channel::event_notifier;
