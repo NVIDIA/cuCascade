@@ -7,13 +7,14 @@ cache). Each library is built as `<name>_shared` and `<name>_static`, with stric
 
 | Library | Sources | Depends on |
 | --- | --- | --- |
-| `cucascade_cudf` (`CUCASCADE_BUILD_CUDF`) | `src/cudf`, `include/cucascade/cudf` | io (if enabled), core, libcudf |
+| `cucascade_cudf` (`CUCASCADE_BUILD_CUDF`) | `src/cudf`, `include/cucascade/cudf` | io, core, libcudf |
 | `cucascade_io` (`CUCASCADE_BUILD_IO`) | `src/{io,exec}`, `include/cucascade/{io,exec}` | core, liburing, OpenSSL |
 | `cucascade` (core) | `src/{memory,data,cuda}`, `include/cucascade/{memory,data,cuda,utils,log}`, `include/cucascade/*.hpp` | topology, RMM, CUDA runtime |
 | `cucascade_topology_discovery` | `src/memory/topology_discovery.cpp`, `src/log` | NVML; never a link-time `libcuda` dependency |
 
 Keep cudf types and headers out of core and io. The disk tier stores an opaque `int32_t` type id
-that the cudf converters translate.
+that the cudf converters translate. DISK spaces read and write their files through an `io::ioctx`
+(`make_disk_io_context`), so a cudf build requires `CUCASCADE_BUILD_IO`.
 
 ## Commands
 
@@ -116,8 +117,8 @@ Tooling and environments come from pixi (`pixi.toml`); lint tool versions are pi
 
 ## Tests
 
-- Test binaries install an RMM pool on the GPU; set `CUCASCADE_TEST_GPU_POOL_BYTES` to shrink it
-  when the GPU is shared or binaries run concurrently.
+- Test binaries install an RMM pool on the GPU; set `CUCASCADE_TEST_GPU_POOL_BYTES` to lower its
+  initial size and release threshold when the GPU is shared or binaries run concurrently.
 - Tests that change environment variables or need fresh CUDA/NVML state run in a child process
   (`test/utils/child_test_runner.hpp`).
 - Tests must fail rather than hang: bound every wait with a timeout and release latches on all

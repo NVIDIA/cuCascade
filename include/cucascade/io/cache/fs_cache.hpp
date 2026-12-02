@@ -141,6 +141,8 @@ struct prefetch_request {
   /// Preferred NUMA node for the staging buffers, derived from the requesting
   /// GPU's topology.  -1 means "no preference" (allocate from any arena).
   int preferred_numa{-1};
+  /// Eviction priority the request gives the chunks it names (see @c cached_chunk).
+  std::uint8_t eviction_priority{0};
   /// Eviction started by a failed nonblocking prepare. A later blocking retry
   /// waits for this pass rather than requesting the same shortfall twice.
   std::shared_ptr<std::latch> pending_eviction;
@@ -429,6 +431,14 @@ class fs_cache {
     _before_chunk_materialise = std::move(hook);
   }
 
+  /// Test-only hook run inside @ref prepare after the request has attached buffers to its chunks
+  /// and before it checks that every chunk has one, with no cache lock held, so it may reclaim.
+  /// Configure only while no prepare can run.
+  void set_before_prepare_publish_for_testing(std::function<void()> hook)
+  {
+    _before_prepare_publish = std::move(hook);
+  }
+
   /// Test-only hook run inside @ref reclaim for each chunk the sweep is about to
   /// claim: after the chunk passed the sweep's filters (for a NUMA-scoped
   /// reclaim, including the node hint read before the claim) and before
@@ -538,12 +548,65 @@ class fs_cache {
   /// means every retired generation has been reclaimed.
   [[nodiscard]] std::size_t retired_generation_count() const noexcept;
 
+  /// Drop everything cached for @p object_path because the object was written.
+  ///
+  /// Every live generation of the path is retired the way a superseding
+  /// generation retires it: it leaves the map, its idle chunks are reclaimed,
+  /// and it is never handed out again -- later reads miss and go to the
+  /// backend, a later prefetch builds a fresh generation.  Owners that still
+  /// hold it (cache handles, in-flight prefetch / demand IO, cached-copy
+  /// retirements) keep it and its pinned chunks alive until they let go, so
+  /// no reader loses a buffer under it.  A no-op on a path with no generation
+  /// or once the cache is shutting down.
+  void invalidate(std::string_view object_path) noexcept;
+
+  /**
+   * @brief An @ref invalidate of one path that runs later, when a write that
+   *        is still in flight settles.
+   *
+   * Holding one keeps the cache alive: its destructor waits for every pending
+   * invalidation the way it waits for in-flight IO, so @ref fire may run on a
+   * reactor thread after @c ioctx::shutdown_cache has begun.  Move-only;
+   * destroying an unfired one fires it.
+   */
+  class pending_invalidation {
+   public:
+    pending_invalidation() noexcept = default;
+    pending_invalidation(pending_invalidation&& other) noexcept;
+    pending_invalidation& operator=(pending_invalidation&& other) noexcept;
+    pending_invalidation(pending_invalidation const&)            = delete;
+    pending_invalidation& operator=(pending_invalidation const&) = delete;
+    ~pending_invalidation() { fire(); }
+
+    /// Invalidate the path (unless the cache is shutting down) and release the
+    /// cache.  Idempotent.
+    void fire() noexcept;
+
+    /// True until fired; false for one taken from a shutting-down cache.
+    explicit operator bool() const noexcept { return _cache != nullptr; }
+
+   private:
+    friend class fs_cache;
+    pending_invalidation(fs_cache* cache,
+                         std::string object_path,
+                         exec::completion_controller::slot slot) noexcept;
+
+    fs_cache* _cache{nullptr};
+    std::string _object_path;
+    exec::completion_controller::slot _slot;
+  };
+
+  /// A @ref pending_invalidation of @p object_path, or an empty one when the
+  /// cache is already shutting down (nothing left to invalidate).
+  [[nodiscard]] pending_invalidation invalidate_later(std::string object_path) noexcept;
+
  private:
   struct cached_copy_retirement;
 
   [[nodiscard]] cache_handle initiate_prefetching_request(const io_object& obj,
                                                           std::span<const byte_range> ranges,
-                                                          std::optional<int> gpu_id = {});
+                                                          std::optional<int> gpu_id      = {},
+                                                          std::uint8_t eviction_priority = 0);
 
   /// Attach staging buffers to @p handle's request, so a following @ref prefetch
   /// has chunks it can claim: a chunk without a buffer cannot be taken for
@@ -604,6 +667,14 @@ class fs_cache {
                                 cucascade::cuda::device_copy_batch const& copies,
                                 std::shared_ptr<cached_copy_retirement> retirement) noexcept;
 
+  /// Settle every retirement on @c _event_retirements whose event has completed
+  /// (or failed).  Any waiter may settle any of them, so a waiter whose own
+  /// request is held by a busy stream never keeps a ready one waiting.
+  void poll_event_retirements() noexcept;
+
+  /// Wait, polling, until @p retirement has settled (see the waiter pool).
+  void wait_for_retirement(cached_copy_retirement& retirement) noexcept;
+
   /// Pop every request still sitting in @p queue and retire its producer on
   /// @c producer_stage::abandoned, so a shutdown never leaves a request parked
   /// in a transient stage with waiters asleep on it.
@@ -632,6 +703,7 @@ class fs_cache {
 
   std::function<void()> _before_prefetch_claim;
   std::function<void()> _before_request_enqueue;
+  std::function<void()> _before_prepare_publish;
   std::function<void()> _before_chunk_materialise;
   std::function<void(cached_chunk const&)> _before_reclaim_claim;
   const config _cfg;
@@ -718,6 +790,12 @@ class fs_cache {
   /// future can settle even when no later cache operation arrives to drain it.
   /// Declared before the waiters so their threads stop before its destructor.
   exec::cuda_event_completion_poll _completion_poll;
+  /// Cache-hit retirements tracked by their own event (per-thread default
+  /// stream; see retire_pins_after_stream), polled by every waiter.  Room for an
+  /// entry is reserved before its copies are enqueued, so adding it never throws.
+  std::mutex _event_retirements_mutex;
+  std::vector<std::shared_ptr<cached_copy_retirement>> _event_retirements;
+  std::size_t _event_retirements_reserved{0};
   exec::static_thread_pool _completion_waiters{2, "cache_complete"};
 };
 

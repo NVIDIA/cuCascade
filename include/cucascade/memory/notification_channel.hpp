@@ -18,6 +18,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -36,14 +37,45 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
     std::shared_ptr<notification_channel> _channel;
   };
 
-  enum class wait_status { IDLE, NOTIFIED, SHUTDOWN };
+  /// @brief Why scoped_waiter::wait() returned.
+  enum class wait_status {
+    IDLE,      ///< No notifier is active
+    NOTIFIED,  ///< A notifier posted since the waiter was created or last returned NOTIFIED
+    SHUTDOWN   ///< The channel was shut down
+  };
+
+  /**
+   * @brief A blocking caller's view of the channel for the duration of one wait.
+   *
+   * Create the waiter before checking the condition being waited for, and call wait() each time
+   * the check fails. A notification posted after the waiter was created is never lost, even when
+   * it arrives between a failed check and the next wait(), and every waiter observes it.
+   */
+  class scoped_waiter {
+   public:
+    explicit scoped_waiter(notification_channel& channel);
+
+    scoped_waiter(const scoped_waiter&)            = delete;
+    scoped_waiter& operator=(const scoped_waiter&) = delete;
+    scoped_waiter(scoped_waiter&&)                 = delete;
+    scoped_waiter& operator=(scoped_waiter&&)      = delete;
+
+    /**
+     * @brief Block until a notifier posts (NOTIFIED), no notifier is active (IDLE), or the
+     * channel shuts down (SHUTDOWN).
+     */
+    wait_status wait();
+
+   private:
+    std::shared_ptr<notification_channel> _channel;
+    std::uint64_t _seen_notifications;
+  };
 
   ~notification_channel();
 
-  wait_status wait();
-
   std::unique_ptr<event_notifier> get_notifier();
 
+  /// @brief Stop the channel; every current and future wait() returns SHUTDOWN.
   void shutdown();
 
  private:
@@ -55,7 +87,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
 
   mutable std::mutex _mutex;
   std::condition_variable _cv;
-  bool _has_been_notified{false};
+  std::uint64_t _n_notifications{0};
   std::size_t _n_active_notifiers{0};
   bool _is_running{true};
 };
