@@ -72,6 +72,10 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   static constexpr std::size_t default_initial_number_pools =
     4;  ///< Default number of pools to pre-allocate
 
+  /// The reservation uuid of blocks allocated under no reservation.  Never a reservation's own:
+  /// chunked_reserved_area::create_uid() starts at 1.
+  static constexpr std::size_t no_reservation_uuid = 0;
+
   struct chunked_reserved_area : public reserved_arena {
     explicit chunked_reserved_area(fixed_size_host_memory_resource& mr,
                                    std::size_t bytes,
@@ -111,7 +115,7 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
     static std::unique_ptr<multiple_blocks_allocation> empty()
     {
       return std::unique_ptr<multiple_blocks_allocation>(
-        new multiple_blocks_allocation(nullptr, nullptr));
+        new multiple_blocks_allocation(nullptr, no_reservation_uuid));
     }
 
     /**
@@ -136,15 +140,15 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
         if (!arena)
           throw std::invalid_argument("need host reservation for allocation multiple blocks");
       }
-      std::unique_ptr<multiple_blocks_allocation> allocation(
-        new multiple_blocks_allocation(std::addressof(m), arena));
+      std::unique_ptr<multiple_blocks_allocation> allocation(new multiple_blocks_allocation(
+        std::addressof(m), arena != nullptr ? arena->uuid() : no_reservation_uuid));
       allocation->_blocks = std::move(b);  // cannot throw
       return allocation;
     }
 
     ~multiple_blocks_allocation()
     {
-      if (_mr && !_blocks.empty()) { _mr->return_allocated_chunks(_blocks, _reseved_memory); }
+      if (_mr && !_blocks.empty()) { _mr->return_allocated_chunks(_blocks, _reserved_uuid); }
     }
 
     // Disable copy to prevent double deallocation
@@ -177,13 +181,13 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
     {
       std::vector<std::byte*> blocks;
       try {
-        blocks = _mr->allocate_multiple_blocks_internal(additional_bytes, _reseved_memory);
+        blocks = _mr->allocate_multiple_blocks_internal(additional_bytes, _reserved_uuid);
         _blocks.insert(_blocks.end(), blocks.begin(), blocks.end());
         return true;
       } catch (const std::exception&) {
         // A failed insert leaves _blocks unchanged: give back what this call took, with its
         // byte and reservation accounting (nothing to give back if the allocation threw).
-        if (!blocks.empty()) { _mr->return_allocated_chunks(blocks, _reseved_memory); }
+        if (!blocks.empty()) { _mr->return_allocated_chunks(blocks, _reserved_uuid); }
         return false;
       }
     }
@@ -198,21 +202,24 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
       if (needed_blocks >= _blocks.size()) return;
       // Return the tail in place, then drop it; neither step allocates.
       _mr->return_allocated_chunks(std::span<std::byte* const>(_blocks).subspan(needed_blocks),
-                                   _reseved_memory);
+                                   _reserved_uuid);
       _blocks.resize(needed_blocks);
     }
 
    private:
     multiple_blocks_allocation(fixed_size_host_memory_resource* m,
-                               chunked_reserved_area* res) noexcept
-      : _mr(m), _block_size(m ? m->get_block_size() : 0), _reseved_memory(res)
+                               std::size_t reservation_uuid) noexcept
+      : _mr(m), _block_size(m ? m->get_block_size() : 0), _reserved_uuid(reservation_uuid)
     {
     }
 
     std::vector<std::byte*> _blocks;
     fixed_size_host_memory_resource* _mr;
     std::size_t _block_size;
-    chunked_reserved_area* _reseved_memory;
+    // The reservation it was allocated under, by uuid (no_reservation_uuid for none).  The
+    // reservation may be released before this allocation, and its address reused by a new one: a
+    // uuid is never reused.
+    std::size_t _reserved_uuid;
   };
 
   using fixed_multiple_blocks_allocation = std::unique_ptr<multiple_blocks_allocation>;
@@ -463,10 +470,12 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    * Allocation-free: the free list already has room for every block (see @c _free_blocks).
    *
    * @param chunks blocks allocated from this resource
-   * @param res the reservation they were allocated under, or null
+   * @param reservation_uuid uuid of the reservation they were allocated under, or
+   * no_reservation_uuid. A reservation released since then is no longer registered: the blocks go
+   * back as unreserved.
    */
   void return_allocated_chunks(std::span<std::byte* const> chunks,
-                               chunked_reserved_area* res) noexcept;
+                               std::size_t reservation_uuid) noexcept;
 
   /**
    * @brief Allocate multiple blocks to satisfy a large allocation request.
@@ -476,17 +485,17 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    * return_allocated_chunks() under the same reservation.
    *
    * @param total_bytes Total size in bytes to allocate across multiple blocks
-   * @param h_reservation_slot Optional reservation to allocate from
+   * @param reservation_uuid uuid of the reservation to allocate from, or no_reservation_uuid
    * @return The allocated blocks
    * @throws rmm::out_of_memory if the request does not fit in the resource's capacity or the
    *         pool cannot supply the blocks
-   * @throws std::runtime_error if @p h_reservation_slot is not a live reservation
+   * @throws std::runtime_error if @p reservation_uuid is not a live reservation
    * @throws std::bad_alloc if the bookkeeping cannot grow.  Whatever the upstream resource
    *         throws when a pool expansion fails propagates unchanged (e.g. rmm::bad_alloc).
    *         On any throw the blocks and accounting this call took are given back.
    */
   [[nodiscard]] std::vector<std::byte*> allocate_multiple_blocks_internal(
-    std::size_t total_bytes, chunked_reserved_area* h_reservation_slot);
+    std::size_t total_bytes, std::size_t reservation_uuid);
 
   memory_space_id _space_id;
   std::size_t _memory_limit;
@@ -504,12 +513,14 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   utils::atomic_peak_tracker<size_t> _peak_allocated_bytes{0};
 
   struct allocation_tracker {
-    explicit allocation_tracker(std::size_t uid) : uuid(uid) {}
+    explicit allocation_tracker(chunked_reserved_area* a) : arena(a) {}
 
-    const std::size_t uuid;
+    chunked_reserved_area* const arena;  ///< alive while it is registered
     std::atomic<int64_t> allocated_bytes{0};
   };
-  std::unordered_map<chunked_reserved_area*, allocation_tracker> _active_reservations;
+  /// Live reservations by uuid.  Not by address: a released reservation's address can be reused by
+  /// a new one.
+  std::unordered_map<std::size_t, allocation_tracker> _active_reservations;
 };
 
 using fixed_multiple_blocks_allocation =
