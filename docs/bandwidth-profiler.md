@@ -7,7 +7,7 @@
 
 Given a list of `memory_space*`, measure pairwise transfer throughput between them so engines can use the resulting bandwidth matrix for routing decisions (where to place / downgrade / upgrade data).
 
-Measurements flow through the **existing converter registry and each disk space's `idisk_io_backend`** — results reflect the actual transfer paths engines will pay at runtime, including user-registered converters.
+Measurements flow through the **existing converter registry and each DISK space's io context** (`memory_space::get_io_context()`) — results reflect the actual transfer paths engines will pay at runtime, including user-registered converters.
 
 ## Scope
 
@@ -26,7 +26,7 @@ Use the `representation_converter_registry` for every transfer. The registry is 
 **Why:** Engines route based on what converters will actually do at runtime. Raw `cudaMemcpyAsync` / `cuFileRead` numbers would diverge from production overhead (packing, metadata handling, backend selection).
 
 ### D-02. Disk backend selection
-`measure_bandwidth` takes no backend parameter. Each DISK `memory_space` holds a `std::shared_ptr<idisk_io_backend>`: the one passed to the `memory_space(const disk_memory_space_config&, std::shared_ptr<idisk_io_backend>)` constructor, or the pipeline backend with the config-only constructor. The built-in disk converters resolve the backend from the disk space at conversion time. Profiler results are scoped to the backend of each disk space; profiles taken with different backends are not interchangeable. To compare backends, profile a disk space built with each.
+The profiler takes no backend parameter: every DISK `memory_space` carries the `io::ioctx` that serves its files (uring, cuFile/GDS, or the process-shared default adopted on first use — see `include/cucascade/cudf/disk_io_context.hpp`). Profiler results are scoped to those contexts — a uring profile is not interchangeable with a GDS profile. Callers wanting both profile twice with differently configured disk spaces.
 
 ### D-03. Chunked-allocator detection — `chunked_resource_info` mixin
 The interface lives at `include/cucascade/memory/chunked_resource_info.hpp`:
@@ -138,6 +138,7 @@ namespace data {
 ```
 
 - No caching, no internal state. Call it at init, hand the result to engines.
+- DISK spaces use their own io context (`memory_space::get_io_context()`); no backend argument is needed.
 - Throws `std::invalid_argument` if `spaces` contains no GPU space. Null entries in `spaces` are ignored.
 - For each pair and test size, the first GPU space in `spaces` builds a single-column INT32 cudf table of the test size, which the registry converts into the source space. Building the source is not timed.
 - Errors in individual pairs (missing converter, OOM, transfer failure) mark that pair as `converter_available = false`, record the exception message in `unavailable_reason`, clear `per_size` and skip its remaining sizes; they do not abort the whole profile.

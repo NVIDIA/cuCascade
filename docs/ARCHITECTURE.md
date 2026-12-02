@@ -55,7 +55,7 @@ graph TB
         DB[data_batch]
         RC[representation_converter_registry]
         DISK_REP[disk_data_representation]
-        IOB[idisk_io_backend]
+        IOB["io::ioctx"]
     end
 
     subgraph "cuDF Layer (optional)"
@@ -167,7 +167,7 @@ A `memory_space` represents a single memory location (e.g., one GPU, one NUMA no
 - A tier-specific **allocator** (the actual memory resource)
 - A **reservation allocator** that tracks and enforces reservations
 - A **stream pool** for CUDA stream management (GPU spaces only)
-- A **disk I/O backend** (`idisk_io_backend`) that reads and writes its files (DISK spaces only)
+- An **io context** (`io::ioctx`) that reads and writes its files (DISK spaces only; see `include/cucascade/cudf/disk_io_context.hpp`)
 - A **notification channel** for signaling when memory is freed
 - **Downgrade thresholds** controlling when data should be moved to a slower tier
 
@@ -282,10 +282,10 @@ The core registry starts empty. **Built-in converters** are part of the optional
 | GPU table | GPU table | Same device: `clone()`. Cross-device: per-buffer `cudaMemcpyPeerAsync`, staged through pinned host memory when `probe_peer_dma_works()` does not verify the direction |
 | Host (direct) | Host (direct) | Block-by-block `std::memcpy` (cross-NUMA) |
 | Host (packed) | Host (packed) | Block-by-block `std::memcpy` (cross-NUMA) |
-| Host (direct) | Disk | Writes each column buffer through the DISK space's `idisk_io_backend` at 4 KiB-aligned file offsets |
-| Disk | Host (direct) | Reads column buffers into host blocks through the `idisk_io_backend` |
-| GPU table | Disk | Passes the device buffers to `idisk_io_backend::write_batch()` with no intermediate `host_data_representation`; the default `pipeline` backend stages them through its own pinned host buffers |
-| Disk | GPU table | Reads column buffers into newly allocated device buffers through the `idisk_io_backend` |
+| Host (direct) | Disk | Writes each column buffer through the DISK space's io context at 4 KiB-aligned file offsets |
+| Disk | Host (direct) | Reads column buffers into host blocks through the io context |
+| GPU table | Disk | Writes the device buffers with one vectored request on the io context, with no intermediate `host_data_representation`; the uring context stages them through its own pinned host memory, the cuFile context hands them to cuFile (GPUDirect Storage) |
+| Disk | GPU table | Reads column buffers into newly allocated device buffers through the io context |
 
 Disk files hold only the column data; the column metadata stays in memory in the `disk_data_representation`, which deletes its file on destruction.
 
@@ -387,7 +387,6 @@ Key synchronization primitives:
 | **3-Class System** | `data_batch` with read-only and mutable class variants which provide locking and accessors |
 | **Observer** | `notification_channel` / `event_notifier` for memory release signaling |
 | **Type-Indexed Registry** | `representation_converter_registry` keyed by `(source_type, target_type)` |
-| **Named Registry** | `io_backend_registry` maps backend names to `idisk_io_backend` factories |
 | **Variant** | `memory_space_config` for tier-specific configuration, `reserving_adaptor_type` for allocators |
 
 ---
@@ -427,8 +426,6 @@ Key synchronization primitives:
 | `include/cucascade/data/data_repository_manager.hpp` | Multi-pipeline repository coordination |
 | `include/cucascade/data/representation_converter.hpp` | Type-indexed converter registry |
 | `include/cucascade/data/disk_data_representation.hpp` | Disk-resident table; deletes its file on destruction |
-| `include/cucascade/data/disk_io_backend.hpp` | `idisk_io_backend` interface for disk reads and writes |
-| `include/cucascade/data/io_backend_registry.hpp` | Named registry of disk I/O backend factories (built-in: `pipeline`) |
 | `include/cucascade/data/disk_file_format.hpp` | Disk file alignment constant |
 | `include/cucascade/utils/atomics.hpp` | `atomic_peak_tracker`, `atomic_bounded_counter` |
 | `include/cucascade/utils/overloaded.hpp` | Variant visitor helper |
@@ -442,3 +439,4 @@ Key synchronization primitives:
 | `include/cucascade/cudf/host_table.hpp` | `host_table_allocation` for direct-copy host representations |
 | `include/cucascade/cudf/host_table_packed.hpp` | `host_table_packed_allocation` for packed (cudf::pack) host representations |
 | `include/cucascade/cudf/builtin_converters.hpp` | `register_builtin_converters()` for GPU, host, and disk converters |
+| `include/cucascade/cudf/disk_io_context.hpp` | Builds the io contexts DISK spaces use (`make_disk_io_context()`) and the process-shared defaults they adopt (`resolve_disk_io_context()`) |

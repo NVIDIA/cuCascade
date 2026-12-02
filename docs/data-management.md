@@ -213,12 +213,12 @@ public:
 - The destructor deletes the backing file (best effort, errors are discarded)
 - `clone()` always throws `cucascade::logic_error`; materialize the data to another tier through a
   converter instead
-- File I/O goes through the `idisk_io_backend` held by the DISK `memory_space`
-  (`memory_space::get_io_backend()`), which is the pipeline backend unless another backend is
-  passed to the `memory_space` constructor. Separately, `io_backend_registry`
-  (`include/cucascade/data/io_backend_registry.hpp`) lets applications create backends by name.
-  It starts empty (call `register_builtin_io_backends()` to add `"pipeline"`, its default name),
-  and `memory_space` does not consult it
+- File I/O goes through the io context (`io::ioctx`) of the DISK `memory_space`
+  (`memory_space::get_io_context()`): the one given in `disk_memory_space_config::io_context` or
+  set with `set_io_context()`, otherwise a process-shared default the DISK converters adopt on
+  first use -- the cuFile (GPUDirect Storage) context when the space allows GDS and its mount
+  supports it, else the uring one (`resolve_disk_io_context()`,
+  `include/cucascade/cudf/disk_io_context.hpp`)
 
 ---
 
@@ -415,10 +415,10 @@ The core registry ships empty. `register_builtin_converters(registry)`, declared
 | `host_data_packed_representation` | `gpu_table_representation` | `cudaMemcpyAsync` (H2D) from host blocks -> `cudf::unpack()` -> copy into a new `cudf::table` |
 | `host_data_packed_representation` | `host_data_packed_representation` | Block-by-block `std::memcpy` + metadata copy (cross-NUMA copy) |
 | `gpu_table_representation` | `gpu_table_representation` | Same device: `clone()`. Cross device: per-buffer `cudaMemcpyPeerAsync`, or a copy staged through pinned host blocks when peer DMA does not work |
-| `host_data_representation` | `disk_data_representation` | Writes each column buffer from the host blocks to a new file through the disk space's I/O backend |
+| `host_data_representation` | `disk_data_representation` | Writes each column buffer from the host blocks to a new file through the disk space's io context |
 | `disk_data_representation` | `host_data_representation` | Reads each column buffer from the file into newly allocated pinned host blocks |
-| `gpu_table_representation` | `disk_data_representation` | Writes all GPU column buffers to a new file with one `write_batch()` call on the I/O backend |
-| `disk_data_representation` | `gpu_table_representation` | Allocates device buffers and fills each one with a device read on the disk space's I/O backend (the default pipeline backend stages the data through pinned host buffers), then reconstructs the `cudf::column` tree |
+| `gpu_table_representation` | `disk_data_representation` | Writes all GPU column buffers to a new file with one vectored request on the disk space's io context |
+| `disk_data_representation` | `gpu_table_representation` | Allocates device buffers and fills them with one vectored request on the disk space's io context (the uring context stages the data through its own pinned host memory), then reconstructs the `cudf::column` tree |
 
 ### Conversion Flow
 
@@ -775,8 +775,7 @@ Application
 | `include/cucascade/data/disk_data_representation.hpp` | `disk_data_representation` (disk tier, owns and deletes its file) |
 | `include/cucascade/memory/disk_table.hpp` | `disk_table_allocation` for disk representations |
 | `include/cucascade/data/disk_file_format.hpp` | `DISK_FILE_ALIGNMENT` for column data in disk files |
-| `include/cucascade/data/disk_io_backend.hpp` | `idisk_io_backend` interface and `io_batch_entry` |
-| `include/cucascade/data/io_backend_registry.hpp` | `io_backend_registry` (named disk I/O backend factories, default `"pipeline"`) |
+| `include/cucascade/cudf/disk_io_context.hpp` | `make_disk_io_context()` and `resolve_disk_io_context()`: the io contexts DISK spaces read and write through |
 | `include/cucascade/memory/column_metadata.hpp` | `column_metadata` shared by host and disk representations |
 | `include/cucascade/cudf/gpu_data_representation.hpp` | `gpu_table_representation` wrapping `cudf::table` |
 | `include/cucascade/cudf/host_data_representation.hpp` | `host_data_representation` (direct buffer copy) and `host_data_packed_representation` (cudf::pack) |
