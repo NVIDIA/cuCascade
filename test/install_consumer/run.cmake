@@ -27,9 +27,14 @@ if(NOT VARIANTS)
 endif()
 
 # Resolves symlinks in path, including in the existing ancestors of a path that
-# doesn't exist yet, so the checks below compare physical locations.
+# doesn't exist yet, so the checks below compare physical locations. Absolute
+# paths with ';', '[' or ']' are rejected, as CMake list handling mangles them.
 function(_resolve_path out path)
   cmake_path(ABSOLUTE_PATH path)
+  if(path MATCHES "[];[]")
+    message(FATAL_ERROR "Paths containing ';', '[' or ']' are not supported: "
+                        "${path}")
+  endif()
   cmake_path(GET path ROOT_PATH _resolved)
   cmake_path(GET path RELATIVE_PART _rest)
   string(REPLACE "/" ";" _components "${_rest}")
