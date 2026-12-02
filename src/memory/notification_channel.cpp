@@ -41,23 +41,36 @@ void notification_channel::acquire_notifier()
 }
 
 //===----------------------------------------------------------------------===//
+// notification_channel::scoped_waiter
+//===----------------------------------------------------------------------===//
+
+notification_channel::scoped_waiter::scoped_waiter(notification_channel& channel)
+  : _channel(channel.shared_from_this())
+{
+  std::lock_guard lock(_channel->_mutex);
+  _seen_notifications = _channel->_n_notifications;
+}
+
+notification_channel::wait_status notification_channel::scoped_waiter::wait()
+{
+  auto& ch = *_channel;
+  std::unique_lock lock(ch._mutex);
+  ch._cv.wait(lock, [&] {
+    return ch._n_notifications != _seen_notifications || ch._n_active_notifiers == 0 ||
+           !ch._is_running;
+  });
+  bool const notified =
+    std::exchange(_seen_notifications, ch._n_notifications) != ch._n_notifications;
+  return !ch._is_running ? wait_status::SHUTDOWN
+         : (notified)    ? wait_status::NOTIFIED
+                         : wait_status::IDLE;
+}
+
+//===----------------------------------------------------------------------===//
 // notification_channel
 //===----------------------------------------------------------------------===//
 
 notification_channel::~notification_channel() { shutdown(); }
-
-notification_channel::wait_status notification_channel::wait()
-{
-  std::unique_lock lock(_mutex);
-  bool notified = false;
-  _cv.wait(lock, [&, self = shared_from_this()] {
-    notified = std::exchange(_has_been_notified, false);
-    return notified || (_n_active_notifiers == 0) || not _is_running;
-  });
-  return !_is_running ? wait_status::SHUTDOWN
-         : (notified) ? wait_status::NOTIFIED
-                      : wait_status::IDLE;
-}
 
 std::unique_ptr<notification_channel::event_notifier> notification_channel::get_notifier()
 {
@@ -68,14 +81,14 @@ void notification_channel::shutdown()
 {
   std::lock_guard lock(_mutex);
   _is_running = false;
-  _cv.notify_one();
+  _cv.notify_all();
 }
 
 void notification_channel::notify()
 {
   std::lock_guard lock(_mutex);
-  _has_been_notified = true;
-  _cv.notify_one();
+  ++_n_notifications;
+  _cv.notify_all();
 }
 
 void notification_channel::release_notifier()
