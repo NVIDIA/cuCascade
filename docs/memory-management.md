@@ -28,6 +28,7 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Errors](#errors)
   - [Lifetime](#lifetime)
   - [Guarantees](#guarantees)
+  - [Use as cudf's Pinned Provider](#use-as-cudfs-pinned-provider)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -456,6 +457,19 @@ The exception type is chosen from the CUDA status code, never from the message. 
 - **Never promised:** registered with `cudaHostRegister`; managed; access from unconfigured devices; any particular `cudaPointerGetAttributes` type; zero-filled memory; IPC export.
 
 Every GPU visible at construction is a configured device.
+
+### Use as cudf's Pinned Provider
+
+The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it.
+
+```cpp
+pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/4ull << 30};
+auto const previous = cudf::set_pinned_memory_resource(pool);
+// ... cudf work ...
+cudf::set_pinned_memory_resource(previous);  // before `pool` is destroyed
+```
+
+Unlike `small_pinned_host_memory_resource`, which sends requests above 8 KiB to `cudaHostAlloc`, the pool serves cudf's pinned requests of every size.
 
 ### Design Notes
 
