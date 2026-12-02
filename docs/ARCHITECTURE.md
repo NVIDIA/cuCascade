@@ -153,10 +153,10 @@ auto host_res = manager.request_reservation(
 | `any_memory_space_in_tier_with_preference(tier, device)` | Preferred device first; if it exists, blocks on it rather than falling back (other devices are tried only if it is shut down) |
 | `specific_memory_space(tier, device)` | Exact memory space, no fallback |
 | `any_memory_space_in_tiers(tiers)` | Try tiers in preference order |
-| `any_memory_space_to_downgrade(src, target_tier)` | Stub: returns no candidates, so a request never returns |
-| `any_memory_space_to_upgrade(src, target_tier)` | Stub: returns no candidates, so a request never returns |
+| `any_memory_space_to_downgrade(src, target_tier)` | Stub: returns no candidates, so a request returns `nullptr` |
+| `any_memory_space_to_upgrade(src, target_tier)` | Stub: returns no candidates, so a request returns `nullptr` |
 
-If no candidate space can satisfy a request immediately, `memory_space::make_reservation()` blocks on that space's `notification_channel` until a reservation on it is released. If no reservations remain outstanding on that space, it stops waiting and returns `make_reservation_upto(size)`.
+If no candidate space can satisfy a request immediately, `memory_space::make_reservation()` blocks on that space's `notification_channel` until a reservation on it is released. If no reservations remain outstanding on that space, it stops waiting and returns `make_reservation_upto(size)`. `request_reservation()` returns `nullptr` when the strategy yields no candidate or every candidate shuts down.
 
 ### Memory Spaces
 

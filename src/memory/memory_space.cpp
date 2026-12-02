@@ -271,8 +271,11 @@ std::unique_ptr<reservation> memory_space::make_reservation(size_t size)
   auto const& message =
     nvtx3::registered_string_in<libcucascade_domain>::get<wait_reservation_message>();
   nvtx_range const wait_range{message, nvtx3::payload{static_cast<std::uint64_t>(size)}};
+  // Retry once the waiter exists, so a release after the first attempt is not missed.
+  notification_channel::scoped_waiter waiter(*_notification_channel);
+  res = make_reservation_or_null(size);
   while (!res) {
-    auto status = _notification_channel->wait();
+    auto status = waiter.wait();
     if (status == notification_channel::wait_status::SHUTDOWN) { return nullptr; }
     if (status == notification_channel::wait_status::IDLE) { return make_reservation_upto(size); }
     res = make_reservation_or_null(size);
