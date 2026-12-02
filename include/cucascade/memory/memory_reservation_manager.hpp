@@ -210,7 +210,7 @@ class memory_reservation_manager {
    * @return The reservation, or nullptr if the strategy yields no candidate (e.g. an unknown
    * specific_memory_space id, a tier without memory spaces, any_memory_space_to_downgrade or
    * any_memory_space_to_upgrade) or every candidate shuts down before it can satisfy the request.
-   * @note A reservation granted after waiting may be smaller than `size`; see
+   * @note A reservation from the blocking path may be smaller than `size` (possibly empty); see
    * memory_space::make_reservation.
    */
   std::unique_ptr<reservation> request_reservation(const reservation_request_strategy& request,

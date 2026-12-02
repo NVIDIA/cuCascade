@@ -404,26 +404,31 @@ The gap between trigger (85%) and stop (65%) creates a **hysteresis band** that 
 The `notification_channel` enables efficient waiting for memory to become available:
 
 ```
-reservation_aware_resource_adaptor          memory_reservation_manager
+reservation_aware_resource_adaptor          memory_space::make_reservation()
          |                                            |
          | reserve() creates arena with               |
-         | event_notifier attached                     |
-         |                                            |
-         | ... time passes ...                        | request_reservation()
-         |                                            | blocks on condition_variable
+         | event_notifier attached                    |
+         |                                            | create scoped_waiter
+         | ... time passes ...                        | reservation attempt fails
+         |                                            | scoped_waiter::wait()
          | reservation released                       |
          | -> arena destructor                        |
-         | -> event_notifier::~event_notifier()       |
-         | -> notification_channel::notify()           |
-         |                                  --------> | condition_variable wakes up
+         | -> event_notifier::post()                  |
+         | -> notification_channel::notify()          |
+         |                                  --------> | every waiter wakes up
          |                                            | retries reservation request
 ```
 
+`memory_reservation_manager::request_reservation()` blocks in `memory_space::make_reservation()`
+of each candidate space; it returns `nullptr` when the strategy yields no candidate or every
+candidate shuts down.
+
 Key types:
-- `notification_channel` -- shared channel with mutex/CV, supports `wait()` and `shutdown()`
-- `event_notifier` -- lightweight handle that calls `notify()` on the channel when destroyed
+- `notification_channel` -- shared channel with mutex/CV; `notify()` wakes every waiter, `shutdown()` stops the channel
+- `notification_channel::scoped_waiter` -- a blocking caller's handle: create it before checking for memory, then call `wait()` after each failed check
+- `event_notifier` -- lightweight handle that posts a notification on the channel
 - `notify_on_exit` -- RAII wrapper that invokes the notifier in its destructor
-- `wait_status` -- `IDLE` (spurious), `NOTIFIED` (reservation freed), `SHUTDOWN` (system stopping)
+- `wait_status` -- `IDLE` (no outstanding reservation can notify), `NOTIFIED` (reservation freed), `SHUTDOWN` (system stopping)
 
 ---
 
