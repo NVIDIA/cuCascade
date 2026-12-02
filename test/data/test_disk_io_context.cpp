@@ -67,6 +67,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -187,6 +188,7 @@ bool run_in_child_process(char const* name, char const* marker)
   bool const finished = child.wait_for(std::chrono::seconds{300});
   if (!finished) { child.stop(); }
   INFO(child.output());
+  INFO(test::describe_exit_status(child.status()));
   REQUIRE(finished);
   REQUIRE(WIFEXITED(child.status()));
   REQUIRE(WEXITSTATUS(child.status()) == 0);
@@ -753,6 +755,25 @@ TEST_CASE("disk_data_representation deletes its batch file", "[disk][io][lifetim
 // =============================================================================
 // Process exit
 // =============================================================================
+
+TEST_CASE("a child's failure names how it ended", "[disk][io][exit]")
+{
+  auto const wait_status_of = [](auto&& child_body) {
+    pid_t const pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+      child_body();
+      ::_exit(127);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    return status;
+  };
+  // SIGKILL: no handler can catch it and it dumps no core.
+  CHECK(test::describe_exit_status(wait_status_of([] { ::raise(SIGKILL); })) ==
+        "killed by signal 9 (" + std::string{::strsignal(SIGKILL)} + ")");
+  CHECK(test::describe_exit_status(wait_status_of([] { ::_exit(3); })) == "exited with status 3");
+}
 
 TEST_CASE("disk spaces kept in globals survive process exit", "[disk][io][lifetime][exit]")
 {

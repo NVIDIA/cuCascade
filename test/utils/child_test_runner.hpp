@@ -29,6 +29,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -248,6 +249,18 @@ class child_test_runner {
   child_owner _child;
 };
 
+/// How a reaped child ended, from its raw waitpid() status, for failure messages: a child that
+/// dies by a signal (e.g. during static destruction, after its own checks passed) prints nothing.
+inline std::string describe_exit_status(int status)
+{
+  if (WIFEXITED(status)) { return "exited with status " + std::to_string(WEXITSTATUS(status)); }
+  if (WIFSIGNALED(status)) {
+    return "killed by signal " + std::to_string(WTERMSIG(status)) + " (" +
+           ::strsignal(WTERMSIG(status)) + ")";
+  }
+  return "wait status " + std::to_string(status);
+}
+
 /// Runs the current test case in a child that sees @p marker set to "1".
 /// In the parent it waits for the child, asserts that it passed and returns
 /// true so the caller returns; in the child (marker already "1") it returns
@@ -262,6 +275,7 @@ inline bool run_in_child(char const* marker, std::chrono::milliseconds timeout)
   bool const finished = child.wait_for(timeout);
   if (!finished) { child.stop(); }
   INFO(child.output());
+  INFO(describe_exit_status(child.status()));
   REQUIRE(finished);
   REQUIRE(WIFEXITED(child.status()));
   REQUIRE(WEXITSTATUS(child.status()) == 0);
