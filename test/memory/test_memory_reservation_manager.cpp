@@ -838,6 +838,36 @@ TEST_CASE("make_reservation wakes a blocked caller that fits behind one that doe
   CHECK(large_res->size() == wait_capacity);
 }
 
+TEST_CASE("request_reservation grants available memory to a caller that already holds some",
+          "[memory_space][blocking_reservation][threading]")
+{
+  auto manager = make_host_only_manager();
+  specific_memory_space const host{Tier::HOST, 0};
+
+  // A holds one block while B blocks waiting for all of them.
+  auto a_first = request_detached(manager, host, wait_block_size);
+  REQUIRE(becomes_ready(a_first));
+  auto a_first_res = a_first.get().res;
+  REQUIRE(a_first_res != nullptr);
+  auto b = request_detached(manager, host, wait_capacity);
+  CHECK(stays_blocked(b));
+
+  // A asks for one more block while seven are free: it must not wait for B.
+  auto a_second = request_detached(manager, host, wait_block_size);
+  REQUIRE(becomes_ready(a_second));
+  auto a_second_res = a_second.get().res;
+  REQUIRE(a_second_res != nullptr);
+  CHECK(a_second_res->size() == wait_block_size);
+  CHECK(stays_blocked(b));
+
+  a_first_res.reset();
+  a_second_res.reset();
+  REQUIRE(becomes_ready(b));
+  auto b_res = b.get().res;
+  REQUIRE(b_res != nullptr);
+  CHECK(b_res->size() == wait_capacity);
+}
+
 TEST_CASE("make_reservation_upto rounds host reservations up to a whole block", "[memory_space]")
 {
   memory_space space{make_wait_host_config()};
