@@ -124,9 +124,7 @@ cuCascade/
 │   │   ├── data_repository_manager.hpp
 │   │   ├── representation_converter.hpp
 │   │   ├── disk_data_representation.hpp
-│   │   ├── disk_file_format.hpp
-│   │   ├── disk_io_backend.hpp
-│   │   └── io_backend_registry.hpp
+│   │   └── disk_file_format.hpp
 │   ├── cuda/                    # CUDA stream/event wrappers, batched device copies
 │   ├── utils/                   # atomics, overloaded, cleanup and error helpers
 │   ├── cudf/                    # cudf-coupled layer: GPU/host representations, built-in converters,

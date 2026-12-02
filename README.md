@@ -179,7 +179,6 @@ cuCascade/
 │   │   ├── data_repository.hpp    # Data storage abstraction
 │   │   ├── data_repository_manager.hpp
 │   │   ├── disk_data_representation.hpp  # Disk-tier representation
-│   │   ├── disk_io_backend.hpp    # Pluggable disk I/O backend interface
 │   │   └── representation_converter.hpp  # Converter registry
 │   ├── memory/                    # Memory management headers (core; key headers)
 │   │   ├── common.hpp             # Tier enum, memory_space_id, utilities

@@ -80,25 +80,24 @@ because that resulted in improper results.
 
 ### Disk Converter Benchmarks
 
-Located in `benchmark_disk_converter.cpp`. These convert through a DISK memory space mounted at
-`/tmp`. Write benchmarks fdatasync the file and drop its page cache inside the timed loop, so the
-flush is included in the timing. The `*Pipeline` read benchmarks drop the cache before each read;
-`BM_ConvertDiskToGpu` and `BM_ConvertDiskToHost` do not.
+Located in `benchmark_disk_converter.cpp`. These convert through DISK memory spaces mounted at
+`$CUCASCADE_BENCH_DISK_DIR` (default `/tmp`). Each benchmark runs once per DISK space, chosen by its
+`disk` argument: `disk:0` has no io context of its own and adopts the process-shared default
+(cuFile on a GPUDirect Storage mount, else uring); `disk:1` forces the cuFile io context (GDS when
+available, cuFile compatibility mode otherwise), and its runs are skipped where no cuFile context
+can start. Write benchmarks fdatasync the file and drop its page cache inside the timed loop, so
+the flush is included in the timing; read benchmarks drop the cache before each read.
 
 - **BM_ConvertGpuToDisk**, **BM_ConvertDiskToGpu**, **BM_ConvertHostToDisk**,
   **BM_ConvertDiskToHost**: numeric-column size sweeps between GPU/HOST and DISK
 - **BM_ConvertGpuToDiskStringColumns**, **BM_ConvertGpuToDiskListColumns**,
   **BM_ConvertGpuToDiskStructColumns**: GPU to DISK with nested and variable-width columns
-- **BM_ConvertGpuToDiskPipeline**, **BM_ConvertDiskToGpuPipeline**: numeric-column size sweeps
-  between GPU and DISK
-- **BM_{Write,Read}{Numeric,String,List,Struct}Pipeline**: write and read per column type
+- **BM_{Write,Read}{Numeric,String,List,Struct}**: write and read per column type
 
-Despite the name, the `*Pipeline` benchmarks use the same I/O backend as the others (the one
-configured for the DISK memory space).
-
-Sizes larger than 75% of free GPU memory are skipped. The `gdsio_write_GiBs` and `gdsio_read_GiBs`
-counters are fixed baselines measured with gdsio on another machine and recorded in the source file,
-not measurements of the current machine.
+Sizes larger than 75% of free GPU memory are skipped. The `ref_gdsio_compat_write_GiBs` and
+`ref_gdsio_compat_read_GiBs` counters are fixed baselines measured with gdsio (cuFile in
+compatibility mode) on another machine and recorded in the source file, not measurements of the
+current machine.
 
 ### GPU to GPU Converter Benchmarks
 

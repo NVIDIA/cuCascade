@@ -86,7 +86,7 @@ Each memory space holds:
 - **Default allocator** (`cuda::mr::any_resource<cuda::mr::device_accessible>`) -- the underlying memory resource
 - **Reservation allocator** (variant of GPU/HOST/DISK types) -- wraps the default allocator with reservation tracking
 - **Stream pool** (`rmm::cuda_stream_pool`, GPU spaces only) -- pre-allocated CUDA streams for async operations
-- **I/O backend** (`shared_ptr<idisk_io_backend>`, DISK spaces only) -- reads and writes the tier's files
+- **io context** (`shared_ptr<io::ioctx>`, DISK spaces only) -- reads and writes the tier's files
 - **Notification channel** (`shared_ptr<notification_channel>`) -- signals when reservations are freed
 - **Thresholds** -- capacity, reservation limit, downgrade trigger, downgrade stop
 
@@ -98,7 +98,7 @@ Key methods:
 | `make_reservation_or_null(size)` | Create reservation or return null if unavailable |
 | `make_reservation_upto(size)` | Create reservation for as much as available (up to `size`) |
 | `acquire_stream()` | Get a CUDA stream from the pool (GPU only; throws otherwise) |
-| `get_io_backend()` | The DISK space's `idisk_io_backend` (DISK only; throws otherwise) |
+| `get_io_context()` / `set_io_context(ctx)` | The DISK space's io context (null until set or adopted) / replace it (DISK only; throws otherwise) |
 | `should_downgrade_memory()` | True if the bytes in use (`capacity - get_available_memory()`) are at least the downgrade trigger threshold |
 | `should_stop_downgrading_memory()` | True if the bytes in use are at most the downgrade stop threshold |
 | `get_available_memory()` | Remaining allocatable memory |
@@ -375,10 +375,11 @@ The disk tier uses `disk_access_limiter` for **reservation tracking only** -- it
 - `disk_reserved_arena` stores a mount path (base filename) for the reservation
 - No `grow_by()` or `shrink_to_fit()` support (reservations are fixed-size)
 - Uses `null_device_memory_resource` as the "allocator" (returns `nullptr`)
-- File I/O goes through the DISK `memory_space`'s `idisk_io_backend` (`get_io_backend()`). Spaces
-  created by `memory_reservation_manager` always use the pipeline backend; a different backend can
-  be chosen only by constructing a `memory_space` directly with
-  `memory_space(disk_memory_space_config, shared_ptr<idisk_io_backend>)`. The built-in
+- File I/O goes through the DISK `memory_space`'s io context (`get_io_context()`): the one passed
+  in `disk_memory_space_config::io_context` (or to
+  `reservation_manager_configurator::set_disk_mounting_point()`), else a process-shared default
+  adopted on first use -- cuFile when the space allows GDS and its mount supports it, else uring
+  (`resolve_disk_io_context()` in `include/cucascade/cudf/disk_io_context.hpp`). The built-in
   GPU/HOST <-> DISK converters use it to write and read files under the space's mount path.
 
 ---
@@ -494,5 +495,5 @@ auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::
 | `include/cucascade/cudf/host_table.hpp` | `host_table_allocation` for direct-copy host representations |
 | `include/cucascade/cudf/host_table_packed.hpp` | `host_table_packed_allocation` for packed (cudf::pack) host representations |
 | `include/cucascade/memory/null_device_memory_resource.hpp` | No-op resource for disk tier |
-| `include/cucascade/data/disk_io_backend.hpp` | `idisk_io_backend` interface used by DISK memory spaces |
+| `include/cucascade/cudf/disk_io_context.hpp` | Builds and shares the io contexts DISK memory spaces use |
 | `include/cucascade/utils/atomics.hpp` | `atomic_peak_tracker`, `atomic_bounded_counter` |
