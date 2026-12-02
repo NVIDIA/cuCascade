@@ -17,6 +17,7 @@
  */
 
 #include <cucascade/cuda/device_copy_batch.hpp>
+#include <cucascade/cuda/event.hpp>
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/exec/try.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
@@ -34,6 +35,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -51,6 +53,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -101,6 +104,10 @@ struct cache_generation {
   size_t file_size{0};
   size_t chunk_size{1};
   std::atomic<bool> retired{false};
+  /// Retired by @c fs_cache::invalidate (its object was written): unlike a
+  /// generation superseded by a new version, it is never handed out again,
+  /// even to a request for the same key.
+  std::atomic<bool> invalidated{false};
 };
 
 namespace {
@@ -196,6 +203,8 @@ reclaim_outcome reclaim_chunk_buffers(
       assert(restored && "only this claimant can move the chunk out of evicting");
       continue;
     }
+    // Still `evicting`, so no refill can have attached a buffer yet.
+    c->clear_eviction_priority();
     claimed.push_back(c);  // capacity reserved at creation: one per slot
   }
   std::ranges::sort(claimed, {}, node_of);
@@ -246,6 +255,9 @@ struct fs_cache::cached_copy_retirement {
   std::latch published{1};
   std::atomic<bool> finished{false};
   bool pins_released{false};
+  /// Set (before @ref signal_published) when the copies were retired by their
+  /// own event rather than a stream lane; see retire_pins_after_stream.
+  std::unique_ptr<cucascade::cuda::cuda_event> copies_done;
 
   ~cached_copy_retirement() { release_pins(); }
 
@@ -263,9 +275,10 @@ struct fs_cache::cached_copy_retirement {
     if (!published.try_wait()) { published.count_down(); }
   }
 
+  /// Wait for a lane-retired request (see fs_cache::wait_for_retirement for
+  /// one retired by its own event).
   void wait_and_finish(exec::cuda_event_completion_poll& poll) noexcept
   {
-    published.wait();
     while (!finished.load(std::memory_order_acquire)) {
       switch (poll.wait_for_progress()) {
         case exec::cuda_event_completion_poll::progress::made: break;
@@ -475,6 +488,11 @@ fs_cache::fs_cache(cucascade::memory::memory_reservation_manager& reservation_ma
   _chunk_size          = _pool->chunk_size();
   auto const max_bytes = chunk_state::max_chunk_bytes();
   if (_chunk_size == 0) { throw std::invalid_argument("fs_cache: chunk size must be non-zero"); }
+  // Also false for NaN.
+  if (!(_cfg.eviction_batch_fraction > 0.0 && _cfg.eviction_batch_fraction <= 1.0)) {
+    throw std::invalid_argument(std::format(
+      "fs_cache: eviction_batch_fraction must be in (0, 1], got {}", _cfg.eviction_batch_fraction));
+  }
   if (_chunk_size > max_bytes) {
     throw std::invalid_argument(
       std::format("fs_cache: chunk size {} exceeds the {}-byte maximum", _chunk_size, max_bytes));
@@ -598,7 +616,11 @@ std::shared_ptr<cache_generation> fs_cache::get_or_create_generation(const io_ob
     auto& family = _generations_by_path[obj.object_path()];
     std::erase_if(family, [](auto const& weak) { return weak.expired(); });
     for (auto const& weak : family) {
-      if (auto alive = weak.lock(); alive && alive->key == key) { return alive; }
+      // An invalidated generation holds bytes from before a write: never reuse it.
+      if (auto alive = weak.lock();
+          alive && alive->key == key && !alive->invalidated.load(std::memory_order_acquire)) {
+        return alive;
+      }
     }
 
     created              = std::shared_ptr<cache_generation>(new cache_generation(),
@@ -652,6 +674,97 @@ std::size_t fs_cache::generation_count(std::string_view object_path) const noexc
     std::ranges::count_if(it->second, [](auto const& weak) { return !weak.expired(); }));
 }
 
+void fs_cache::invalidate(std::string_view object_path) noexcept
+{
+  if (_shutting_down.load(std::memory_order_acquire)) { return; }
+  try {
+    {
+      // Most writes target paths the cache never saw (spill files, outputs).
+      std::shared_lock lk(_map_mtx);
+      if (!_generations_by_path.contains(object_path)) { return; }
+    }
+    // Retiring a generation is allocation-free and comes first: once a write
+    // returns, no generation of the path is handed out again, whatever happens
+    // below.  Only collecting them for the eager reclaim of their idle chunks
+    // allocates; if that fails, a retired generation's chunks are reclaimed when
+    // its last owner lets go of it instead.
+    std::vector<std::shared_ptr<cache_generation>> retired;
+    {
+      std::unique_lock ulk(_map_mtx);
+      auto const it = _generations_by_path.find(object_path);
+      if (it == _generations_by_path.end()) { return; }
+      bool collect = true;
+      try {
+        retired.reserve(it->second.size());
+      } catch (...) {
+        collect = false;
+      }
+      for (auto const& weak : it->second) {
+        auto generation = weak.lock();
+        if (!generation || generation->invalidated.load(std::memory_order_acquire)) { continue; }
+        // Same retirement a superseding generation performs
+        // (get_or_create_generation), plus the flag that keeps the generation
+        // from being handed out again.
+        generation->invalidated.store(true, std::memory_order_release);
+        generation->retired.store(true, std::memory_order_release);
+        if (auto map_it = _file_cache.find(generation->key);
+            map_it != _file_cache.end() && map_it->second == generation) {
+          _file_cache.erase(map_it);
+        }
+        if (collect) { retired.push_back(std::move(generation)); }  // capacity reserved
+      }
+    }
+    for (auto const& generation : retired) {
+      reclaim_idle_chunks(*generation);
+    }
+  } catch (...) {
+    // Only taking the map lock can fail here (std::system_error).
+    CUCASCADE_LOG_ERROR("[fs_cache] invalidate failed for '{}'", object_path);
+  }
+}
+
+fs_cache::pending_invalidation::pending_invalidation(
+  fs_cache* cache, std::string object_path, exec::completion_controller::slot slot) noexcept
+  : _cache(cache), _object_path(std::move(object_path)), _slot(std::move(slot))
+{
+}
+
+fs_cache::pending_invalidation::pending_invalidation(pending_invalidation&& other) noexcept
+  : _cache(std::exchange(other._cache, nullptr)),
+    _object_path(std::move(other._object_path)),
+    _slot(std::move(other._slot))
+{
+}
+
+fs_cache::pending_invalidation& fs_cache::pending_invalidation::operator=(
+  pending_invalidation&& other) noexcept
+{
+  if (this != &other) {
+    fire();
+    _cache       = std::exchange(other._cache, nullptr);
+    _object_path = std::move(other._object_path);
+    _slot        = std::move(other._slot);
+  }
+  return *this;
+}
+
+void fs_cache::pending_invalidation::fire() noexcept
+{
+  auto* const cache = std::exchange(_cache, nullptr);
+  if (cache == nullptr) { return; }
+  cache->invalidate(_object_path);
+  // Releasing the slot last lets a destructor waiting in drain_inflight_io()
+  // proceed only once the invalidation is done with the cache.
+  _slot = {};
+}
+
+fs_cache::pending_invalidation fs_cache::invalidate_later(std::string object_path) noexcept
+{
+  auto slot = acquire_inflight_io();
+  if (!slot) { return {}; }
+  return pending_invalidation{this, std::move(object_path), std::move(slot)};
+}
+
 std::size_t fs_cache::retired_generation_count() const noexcept
 {
   std::shared_lock lk(_map_mtx);
@@ -669,7 +782,8 @@ std::size_t fs_cache::retired_generation_count() const noexcept
 
 cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
                                                     std::span<const byte_range> ranges,
-                                                    std::optional<int> gpu_id)
+                                                    std::optional<int> gpu_id,
+                                                    std::uint8_t eviction_priority)
 {
   if (!_armed) { return cache_handle(); }
 
@@ -789,8 +903,14 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
   }
   chunks_to_fetch.resize(count);
   desired.resize(count);
-  req.required_fills = std::make_shared<const std::vector<chunk_fill>>(std::move(desired));
-  req.chunks         = subscribed;
+  // Raise (never lower) the eviction priority of every chunk this request names. A reclaim that
+  // races this clears it; prepare raises it again when it attaches the refill's buffers.
+  for (auto* c : chunks_to_fetch) {
+    c->raise_eviction_priority(eviction_priority);
+  }
+  req.eviction_priority = eviction_priority;
+  req.required_fills    = std::make_shared<const std::vector<chunk_fill>>(std::move(desired));
+  req.chunks            = subscribed;
   // Resolve the preferred NUMA node for staging buffers from the target GPU's
   // topology; -1 (no preference) when no GPU hint or the GPU is out of scope.
   if (gpu_id && _topology_index) { req.preferred_numa = _topology_index->numa_node_of(*gpu_id); }
@@ -826,6 +946,14 @@ prepare_result fs_cache::prepare_request(prefetch_request& req, bool wait_for_ev
 
   std::ignore        = _completion_poll.drain_all();
   auto const& chunks = *req.chunks;
+  // A reclaim since this request raised its chunks cleared their priority. Raise them again on
+  // every path that leaves the request retryable, so a refill of a range this request named, by
+  // this request or by another, keeps the priority even if this request is never retried.
+  auto const restore_eviction_priority = [&] {
+    for (auto* c : chunks) {
+      c->raise_eviction_priority(req.eviction_priority);
+    }
+  };
 
   auto n_chunks_needed = static_cast<std::size_t>(std::ranges::count_if(
     chunks, [](cached_chunk* c) { return c->state.get_state() == chunk_state::empty; }));
@@ -847,6 +975,7 @@ prepare_result fs_cache::prepare_request(prefetch_request& req, bool wait_for_ev
           req.pending_eviction = std::move(processed);
         }
       }
+      restore_eviction_priority();
       return prepare_result::allocation_failed;
     }
 
@@ -872,6 +1001,7 @@ prepare_result fs_cache::prepare_request(prefetch_request& req, bool wait_for_ev
     buffers        = _pool->allocate_bulk(n_chunks_needed, numa_allocated);
     if (buffers.size() != n_chunks_needed) {
       if (!buffers.empty()) { _pool->deallocate_bulk(std::move(buffers), numa_allocated); }
+      restore_eviction_priority();
       return prepare_result::allocation_failed;
     }
   }
@@ -915,6 +1045,10 @@ prepare_result fs_cache::prepare_request(prefetch_request& req, bool wait_for_ev
   // short request anyway would promise buffers it does not have -- the
   // prefetch would claim nothing, settle `ready`, and the consumer would pay
   // for every chunk as a miss.
+  if (_before_prepare_publish) { _before_prepare_publish(); }
+  // Before the check: a request that comes out short has still attached buffers, and the chunks
+  // it lost to a reclaim are empty and will be refilled.
+  restore_eviction_priority();
   if (!all_chunks_have_buffers(chunks)) { return prepare_result::allocation_failed; }
 
   // Only now is there something to publish, so only now does the producer enter
@@ -1215,6 +1349,8 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   io_priority priority)
 {
   if (requests.empty()) { return exec::make_semi_future<std::size_t>(0); }
+  // One per-device legacy retirement lane, even in a PTDS-built library.
+  if (stream.get() == nullptr) { stream = ::cuda::stream_ref{cudaStreamLegacy}; }
 
   bool const cache_while_reading = _io_ctx->supports_host_to_device_read();
   auto const device_id           = rmm::get_current_cuda_device();
@@ -1334,7 +1470,7 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
         retirement->coordinator = coordinator;
 
         exec::invocable<void()> completion_task{
-          [this, retirement]() noexcept { retirement->wait_and_finish(_completion_poll); }};
+          [this, retirement]() noexcept { wait_for_retirement(*retirement); }};
         _completion_waiters.schedule(std::move(completion_task));
       }
     }
@@ -1372,10 +1508,107 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   return exec::make_semi_future<std::size_t>(logical_bytes);
 }
 
+void fs_cache::poll_event_retirements() noexcept
+{
+  // One at a time, settled outside the lock: settling resolves the read's
+  // future, whose continuations may issue more reads.
+  for (;;) {
+    std::shared_ptr<cached_copy_retirement> ready;
+    cudaError_t status = cudaSuccess;
+    {
+      std::lock_guard lock(_event_retirements_mutex);
+      for (auto& entry : _event_retirements) {
+        status = entry->copies_done->query_raw_status();
+        if (status == cudaErrorNotReady) continue;
+        ready = std::move(entry);
+        entry = std::move(_event_retirements.back());
+        _event_retirements.pop_back();
+        break;
+      }
+    }
+    if (ready == nullptr) return;
+    if (status != cudaSuccess) std::ignore = cudaGetLastError();
+    ready->finish(status);
+  }
+}
+
+void fs_cache::wait_for_retirement(cached_copy_retirement& retirement) noexcept
+{
+  retirement.published.wait();
+  if (retirement.copies_done == nullptr) {
+    retirement.wait_and_finish(_completion_poll);
+    return;
+  }
+  // Poll rather than block on this request's event: a held stream would keep
+  // this waiter, and with it every request queued behind it, from settling
+  // reads whose copies are done.
+  constexpr auto poll_interval = std::chrono::microseconds{50};
+  while (!retirement.finished.load(std::memory_order_acquire)) {
+    poll_event_retirements();
+    if (retirement.finished.load(std::memory_order_acquire)) return;
+    std::ignore = _completion_poll.drain_all();
+    std::this_thread::sleep_for(poll_interval);
+  }
+}
+
 void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
                                         cucascade::cuda::device_copy_batch const& copies,
                                         std::shared_ptr<cached_copy_retirement> retirement) noexcept
 {
+  if (stream.get() == cudaStreamPerThread) {
+    // The per-thread default stream has the same handle on every thread but is
+    // a different stream on each, so it cannot share a FIFO retirement lane
+    // keyed by handle: one thread's completion would retire another thread's
+    // copies.  Retire this request by its own event, recorded here on the
+    // submitting thread, after its copies.  The event exists before any copy is
+    // enqueued, so nothing can fail between enqueuing and recording but the
+    // record itself.
+    std::unique_ptr<cucascade::cuda::cuda_event> done;
+    try {
+      done = std::make_unique<cucascade::cuda::cuda_event>(cudaEventDisableTiming);
+      std::lock_guard lock(_event_retirements_mutex);
+      _event_retirements.reserve(_event_retirements.size() + _event_retirements_reserved + 1);
+      ++_event_retirements_reserved;
+    } catch (...) {
+      done.reset();
+    }
+    cudaError_t status = cudaErrorUnknown;
+    if (done != nullptr) {
+      try {
+        status = copies.enqueue(stream);
+      } catch (...) {
+        status = cudaErrorUnknown;
+      }
+      if (status == cudaSuccess) { status = cudaEventRecord(done->get(), cudaStreamPerThread); }
+      {
+        std::lock_guard lock(_event_retirements_mutex);
+        --_event_retirements_reserved;
+        if (status == cudaSuccess) {
+          retirement->copies_done = std::move(done);
+          _event_retirements.push_back(retirement);  // within the reserved capacity
+        }
+      }
+      if (status == cudaSuccess) {
+        retirement->signal_published();
+        return;
+      }
+    } else {
+      // No event: run the copies and wait for them on this thread.
+      try {
+        status = copies.enqueue(stream);
+      } catch (...) {
+        status = cudaErrorUnknown;
+      }
+    }
+    // Copies may be queued without an event to wait on: synchronize before the
+    // pins go.
+    auto const sync = cudaStreamSynchronize(cudaStreamPerThread);
+    std::ignore     = cudaGetLastError();
+    retirement->finish(status == cudaSuccess ? sync : status);
+    retirement->signal_published();
+    return;
+  }
+
   exec::retire_lane* lane = nullptr;
   try {
     lane = &_completion_poll.lane_for(stream.get());
@@ -1722,6 +1955,8 @@ void fs_cache::evict_loop(const std::stop_token& st)
   // Reclaimed buffers grouped by their origin NUMA node so each group can be
   // returned to the arena it came from.
   std::unordered_map<int, std::vector<std::byte*>> reclaim_by_numa;
+  // Reclaim candidates by eviction priority, refilled every round.
+  std::array<std::vector<cached_chunk*>, cached_chunk::eviction_priority_levels> by_priority;
   while (!_shutting_down && !st.stop_requested()) {
     cache_request entry;
     _eviction_queue.wait_dequeue(entry);
@@ -1833,7 +2068,10 @@ void fs_cache::evict_loop(const std::stop_token& st)
       need = std::numeric_limits<size_t>::max();
     } else {
       if (_pool->should_start_evicting()) {
-        need = static_cast<size_t>(static_cast<double>(_pool->total_allocated_chunks()) * 0.25);
+        need = std::max<size_t>(
+          1,
+          static_cast<size_t>(static_cast<double>(_pool->total_allocated_chunks()) *
+                              _cfg.eviction_batch_fraction));
       }
       // Rounded up: freeing whole chunks is the only granularity there is, so a
       // demand for part of one still costs the whole thing.  Without adding first,
@@ -1859,18 +2097,44 @@ void fs_cache::evict_loop(const std::stop_token& st)
     // is still subscribed to is not idle.
     size_t reclaimed   = 0;
     int const n_passes = _cfg.dispose_on_idle ? 1 : 2;
+    // Chunks carry an eviction priority (raised by the requests that name them); lower priorities
+    // are reclaimed first, and within one priority the oldest request first. One sweep sorts the
+    // chunks that hold a buffer into a bucket per priority, keeping that order within each.
+    for (auto& bucket : by_priority) {
+      bucket.clear();
+    }
+    for (auto& er : eviction_batch) {
+      if (!er.released || !er.req || !er.req.chunks) { continue; }
+      for (cached_chunk* c : *er.req.chunks) {
+        if (!c->state.load().is_reclaimable()) { continue; }
+        by_priority[c->eviction_priority.load(std::memory_order_relaxed)].push_back(c);
+      }
+    }
     for (int pass = 0; pass < n_passes && reclaimed < need; ++pass) {
       bool const respect_subscribers = (pass == 0);
-      for (auto& er : eviction_batch) {
-        if (!er.released || !er.req || !er.req.chunks) { continue; }
-        for (cached_chunk* c : *er.req.chunks) {
+      for (std::size_t level = 0; level < by_priority.size() && reclaimed < need; ++level) {
+        auto const priority = static_cast<std::uint8_t>(level);
+        for (cached_chunk* c : by_priority[level]) {
           if (reclaimed >= need) { break; }
+          // A request raised it since the sweep: not a candidate this round. A chunk named by
+          // requests of different priorities sits in one bucket, the one its priority had at the
+          // sweep, so a second entry for it is skipped below as no longer reclaimable.
+          if (c->eviction_priority.load(std::memory_order_relaxed) != priority) { continue; }
           // A single relaxed load answers the whole question: does this chunk
           // hold a reclaimable buffer, and is anybody still subscribed to it?
           auto const snap = c->state.load();
           if (!snap.is_reclaimable()) { continue; }
           if (respect_subscribers && snap.subscribers() != 0) { continue; }
-          if (!c->state.mark_evicting(respect_subscribers)) { continue; }
+          chunk_state::value prior{};
+          if (!c->state.mark_evicting(respect_subscribers, prior)) { continue; }
+          // A raise that landed between the check above and the claim: give the chunk back.
+          if (c->eviction_priority.load(std::memory_order_relaxed) != priority) {
+            [[maybe_unused]] bool const restored = c->state.cancel_evicting(prior);
+            assert(restored && "only this claimant can move the chunk out of evicting");
+            continue;
+          }
+          // Still `evicting`, so no refill can have attached a buffer yet.
+          c->clear_eviction_priority();
           // Read after the claim, so it is the node of the buffer just taken.
           reclaim_by_numa[c->numa_node.load(std::memory_order_relaxed)].push_back(
             reinterpret_cast<std::byte*>(c->data));
