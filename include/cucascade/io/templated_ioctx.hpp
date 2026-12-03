@@ -287,11 +287,26 @@ class templated_ioctx : public ioctx {
     shutdown();
   }
 
+  /// Start every reactor, or none: when one fails, the ones already started are
+  /// shut down and the failure is rethrown.  A reactor with a
+  /// @c reject_requests(std::exception_ptr) hook then fails later requests with
+  /// that error rather than as cancelled, whichever reactor they route to.
   void start() override
   {
     if (_started) return;
-    for (auto& reactor : _reactors) {
-      reactor->start();
+    try {
+      for (auto& reactor : _reactors) {
+        reactor->start();
+      }
+    } catch (...) {
+      auto const error = std::current_exception();
+      shutdown_reactors(_reactors);
+      if constexpr (requires(Reactor& reactor) { reactor.reject_requests(error); }) {
+        for (auto& reactor : _reactors) {
+          reactor->reject_requests(error);
+        }
+      }
+      throw;
     }
     _started = true;
   }

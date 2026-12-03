@@ -429,6 +429,45 @@ TEST_CASE("a cache read does not wait for unrelated chunks in the same handle",
   CHECK(std::ranges::all_of(destination, [](auto byte) { return byte == 0x2b; }));
 }
 
+TEST_CASE("a prefetch's vectored host request carries a NUMA hint on every slice",
+          "[cache][cache_handle][read-arbitration][numa]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  // The controlled reactor has no affinity, so dispatch adds no hint of its
+  // own: whatever the backend sees was stamped by the cache's prefetch.
+  arbitration_fixture fixture;
+  std::array<cudf::io::text::byte_range_info, 2> const ranges{
+    cudf::io::text::byte_range_info{0, static_cast<std::int64_t>(read_size)},
+    cudf::io::text::byte_range_info{static_cast<std::int64_t>(2 * controlled_chunk_bytes),
+                                    static_cast<std::int64_t>(read_size)}};
+  fixture.datasource->fadvise(ranges, 0);
+  REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
+  std::array<held_request, 2> fills;
+  read_cleanup cleanup{*fixture.context, {&fills[0], &fills[1]}};
+  REQUIRE(fixture.datasource->prefetch_async([](prefetch_result) noexcept {}) ==
+          prefetch_refusal::issued);
+  fills[0].request = fixture.context->backend().wait_take(2s);
+  REQUIRE(fills[0].request != nullptr);
+  // Both chunks may share one request or be split across two.
+  fills[1].request    = fixture.context->backend().wait_take(100ms);
+  std::size_t checked = 0;
+  for (auto& fill : fills) {
+    if (!fill.request) { continue; }
+    CHECK(fill.request->priority == cucascade::io::io_priority::low);
+    for (auto const& slice : fill.request->slices) {
+      ++checked;
+      CHECK_FALSE(slice.has_device_request());
+      CHECK(slice.hint.preferred_numa >= 0);
+      for (auto const* chunk : slice.h_buffer.fragments()) {
+        auto const node = chunk->numa_node.load(std::memory_order_relaxed);
+        if (node >= 0) { CHECK(slice.hint.preferred_numa == node); }
+      }
+    }
+    fill.complete(0x4d);
+  }
+  CHECK(checked == ranges.size());
+}
+
 TEST_CASE("a cached multi-range host read sends its backend work on the high tier",
           "[cache][cache_handle][read-arbitration][priority]")
 {

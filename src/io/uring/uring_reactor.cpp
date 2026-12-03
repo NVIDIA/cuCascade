@@ -887,6 +887,13 @@ void uring_reactor::shutdown()
   }
 }
 
+void uring_reactor::reject_requests(std::exception_ptr error) noexcept
+{
+  std::lock_guard lock(_enqueue_mutex);
+  _accepting.store(false, std::memory_order_release);
+  _rejection_error = std::move(error);
+}
+
 void uring_reactor::enqueue(std::unique_ptr<grouped_io_request> request) noexcept
 {
   if (request == nullptr) return;
