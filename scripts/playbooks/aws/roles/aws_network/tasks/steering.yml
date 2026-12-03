@@ -1,0 +1,119 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+- name: Plan NIC queues, rings and IRQ CPUs from the host topology
+  nic_steering_facts:
+    profile_known: "{{ _aws_network_profile | length > 0 }}"
+    instance_bandwidth_gbps: "{{ _aws_network_profile.get('sizes', {}).get(_aws_network_size, 0) }}"
+    family_max_gbps: "{{ _aws_network_profile.get('max_gbps', 0) }}"
+    network_cards: "{{ _aws_network_profile.get('network_cards', {}).get(_aws_network_size, 0) }}"
+    max_inferred_nic_gbps: "{{ aws_network_max_inferred_nic_gbps }}"
+    nic_bandwidth_gbps: "{{ aws_network_nic_bandwidth_gbps }}"
+    ring_buffer: "{{ aws_network_ring_buffer }}"
+    mtu: "{{ aws_network_mtu }}"
+    driver: "{{ aws_network_driver }}"
+    interfaces: "{{ aws_network_interfaces }}"
+  register: _aws_network_plan_result
+
+- name: Report the NIC tuning plan
+  ansible.builtin.debug:
+    msg:
+      instance_type: "{{ _aws_network_instance_type }}"
+      known_family: "{{ _aws_network_profile | length > 0 }}"
+      interfaces: "{{ _aws_network_plan.interfaces }}"
+      application_cpus: "{{ _aws_network_plan.app_cpuset }}"
+      pin_irqs: "{{ _aws_network_plan.steering }}"
+      warnings: "{{ _aws_network_plan.warnings }}"
+
+- name: Persist and apply per-interface tuning
+  when: _aws_network_plan.interfaces | length > 0
+  become: true
+  block:
+    - name: Check that ethtool is available
+      ansible.builtin.command:
+        argv: [ethtool, --version]
+      changed_when: false
+      check_mode: false
+
+    - name: Check that iproute2 is available when setting the MTU
+      ansible.builtin.command:
+        argv: [ip, -V]
+      changed_when: false
+      check_mode: false
+      when: aws_network_mtu | int > 0
+
+    - name: Write the NIC steering plan
+      ansible.builtin.template:
+        src: nic-steering.conf.j2
+        dest: "{{ aws_network_steering_conf }}"
+        mode: "0644"
+        owner: root
+        group: root
+
+    - name: Write the application CPU set
+      ansible.builtin.copy:
+        dest: "{{ aws_network_app_cpus_conf }}"
+        mode: "0644"
+        owner: root
+        group: root
+        content: |
+          # Managed by the cuCascade AWS network playbook.
+          APP_CPUS={{ _aws_network_plan.app_cpuset }}
+
+    - name: Install the steering script
+      ansible.builtin.copy:
+        src: cucascade-nic-steering
+        dest: "{{ aws_network_steering_script }}"
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Install the application CPU wrapper
+      ansible.builtin.template:
+        src: app-cpus.j2
+        dest: "{{ aws_network_app_cpus_wrapper }}"
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Install the steering unit
+      ansible.builtin.template:
+        src: cucascade-nic-steering.service.j2
+        dest: "{{ aws_network_steering_unit }}"
+        mode: "0644"
+        owner: root
+        group: root
+
+    # A planned new unit does not exist in check mode and cannot be enabled.
+    - name: Enable tuning at boot
+      ansible.builtin.systemd_service:
+        name: "{{ aws_network_steering_unit | basename }}"
+        enabled: true
+        daemon_reload: true
+      when: not ansible_check_mode
+
+    - name: Read the services on the host
+      ansible.builtin.service_facts:
+      register: _aws_network_services
+      when: _aws_network_plan.steering | bool
+
+    # irqbalance would undo manual affinity settings. When deferring NIC tuning,
+    # disable it for the next boot without stopping the running service.
+    - name: Stop and disable irqbalance when steering IRQs now, or disable it for boot
+      ansible.builtin.systemd_service:
+        name: irqbalance.service
+        state: "{{ 'stopped' if aws_network_apply_now | bool else omit }}"
+        enabled: false
+      when:
+        - _aws_network_plan.steering | bool
+        - "'irqbalance.service' in (_aws_network_services.ansible_facts.services | default({}))"
+
+    - name: Apply queues, rings, MTU and IRQ affinity now
+      ansible.builtin.command:
+        argv: ["{{ aws_network_steering_script }}", "{{ aws_network_steering_conf }}"]
+      register: _aws_network_apply
+      changed_when: "'changed:' in _aws_network_apply.stdout"
+      when:
+        - aws_network_apply_now | bool
+        - not ansible_check_mode

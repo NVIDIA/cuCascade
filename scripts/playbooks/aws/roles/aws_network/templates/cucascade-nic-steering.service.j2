@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Managed by cuCascade AWS network tuning.
+[Unit]
+Description=NIC queue counts, ring sizes, MTU and IRQ affinity from {{ aws_network_steering_conf }}
+# Queue IRQs exist only once the interface is up. Changing queues or rings
+# resets the link for about a second.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=180
+ExecStart={{ aws_network_steering_script }} {{ aws_network_steering_conf }}
+
+[Install]
+WantedBy=multi-user.target

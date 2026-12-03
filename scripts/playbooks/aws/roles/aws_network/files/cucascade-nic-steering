@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Managed by cuCascade AWS network tuning.
+#
+# Apply NIC combined queue counts, rx/tx ring depths, MTU and per-queue IRQ
+# affinity from a plan file (default /etc/cucascade-nic-steering.conf):
+#
+#   <interface> <queues> <ring> <irq_cpus> [<mtu>]
+#
+# 0 leaves the queue count, ring depth or MTU alone. irq_cpus is a comma-separated
+# CPU list in queue order, or '-' to leave IRQs to the kernel. Only values that
+# differ are changed. Each change is printed as "changed: ...". Exits non-zero
+# if anything failed.
+set -u
+export LC_ALL=C
+
+CONF=${1:-/etc/cucascade-nic-steering.conf}
+status=0
+
+log() { echo "$*"; }
+fail() { echo "error: $*" >&2; status=1; }
+
+# "Combined:" (or RX:/TX:) from the "Pre-set maximums" or "Current hardware settings" block.
+field() { # field <ethtool output> <section: max|cur> <key>
+    awk -v want="$2" -v key="$3:" '
+        /^Pre-set maximums/          { sec = "max" }
+        /^Current hardware settings/ { sec = "cur" }
+        sec == want && $1 == key     { print $2; exit }' <<< "$1"
+}
+
+queue_irqs() { # queue IRQs of $1 as "<queue> <irq>", sorted by queue
+    awk -v pre="$1-Tx-Rx-" '
+        $1 ~ /^[0-9]+:$/ && index($NF, pre) == 1 {
+            q = substr($NF, length(pre) + 1)
+            if (q ~ /^[0-9]+$/) print q, substr($1, 1, length($1) - 1)
+        }' /proc/interrupts | sort -n
+}
+
+[ -r "$CONF" ] || { echo "error: cannot read $CONF" >&2; exit 1; }
+
+while read -r iface queues ring cpus mtu _; do
+    case "${iface:-#}" in \#*) continue ;; esac
+    if [ ! -e "/sys/class/net/$iface" ]; then
+        log "skip: $iface is not present"
+        continue
+    fi
+
+    # --- combined queues ---
+    want=0
+    if [ "${queues:-0}" -gt 0 ] 2>/dev/null; then
+        out=$(ethtool -l "$iface" 2>/dev/null) || out=""
+        max=$(field "$out" max Combined)
+        cur=$(field "$out" cur Combined)
+        want=$queues
+        if [[ $max =~ ^[1-9][0-9]*$ ]] && [ "$want" -gt "$max" ]; then want=$max; fi
+        if ! [[ $cur =~ ^[1-9][0-9]*$ ]]; then
+            fail "$iface: cannot read a positive combined queue count"
+            continue
+        elif [ "$cur" != "$want" ]; then
+            if ethtool -L "$iface" combined "$want"; then
+                log "changed: $iface queues $cur -> $want"
+            else
+                fail "$iface: ethtool -L combined $want failed"
+                continue
+            fi
+        else
+            log "ok: $iface queues $cur"
+        fi
+    fi
+
+    # --- rx/tx rings ---
+    if [ "${ring:-0}" -gt 0 ] 2>/dev/null; then
+        out=$(ethtool -g "$iface" 2>/dev/null) || out=""
+        max_rx=$(field "$out" max RX); max_tx=$(field "$out" max TX)
+        cur_rx=$(field "$out" cur RX); cur_tx=$(field "$out" cur TX)
+        if ! [[ $cur_rx =~ ^[0-9]+$ && $max_rx =~ ^[1-9][0-9]*$ ]]; then
+            log "skip: $iface does not report its rings"
+        else
+            rx=$ring; tx=$ring
+            [ "$rx" -gt "$max_rx" ] && rx=$max_rx
+            if [[ $cur_tx =~ ^[0-9]+$ && $max_tx =~ ^[1-9][0-9]*$ ]]; then
+                [ "$tx" -gt "$max_tx" ] && tx=$max_tx
+            else
+                tx=""
+            fi
+            if [ "$cur_rx" != "$rx" ] || { [ -n "$tx" ] && [ "$cur_tx" != "$tx" ]; }; then
+                if ethtool -G "$iface" rx "$rx" ${tx:+tx "$tx"}; then
+                    log "changed: $iface rings rx $cur_rx -> $rx${tx:+, tx $cur_tx -> $tx}"
+                else
+                    fail "$iface: ethtool -G rx $rx ${tx:+tx $tx} failed"
+                fi
+            else
+                log "ok: $iface rings rx $cur_rx tx $cur_tx"
+            fi
+        fi
+    fi
+
+    # --- MTU: set it before IRQ affinity in case the driver resets the link ---
+    if [ "${mtu:-0}" -gt 0 ] 2>/dev/null; then
+        if ! read -r current_mtu < "/sys/class/net/$iface/mtu"; then
+            fail "$iface: cannot read the current MTU"
+        elif [ "$current_mtu" != "$mtu" ]; then
+            if ip link set dev "$iface" mtu "$mtu"; then
+                log "changed: $iface MTU $current_mtu -> $mtu"
+            else
+                fail "$iface: ip link set mtu $mtu failed"
+            fi
+        else
+            log "ok: $iface MTU $current_mtu"
+        fi
+    fi
+
+    # --- IRQ affinity ---
+    [ "${cpus:--}" = "-" ] && continue
+    IFS=, read -r -a cpu_list <<< "$cpus"
+    expected=$want
+    if [ "$expected" -eq 0 ] || [ "${#cpu_list[@]}" -eq 0 ]; then
+        fail "$iface: IRQ affinity requires queues and at least one CPU"
+        continue
+    fi
+    # Link changes can re-request queue IRQs; wait for all of them.
+    for (( attempt = 0; attempt < 60; attempt++ )); do
+        mapfile -t irqs < <(queue_irqs "$iface")
+        [ "${#irqs[@]}" -eq "$expected" ] && break
+        sleep 0.5
+    done
+    if [ "${#irqs[@]}" -ne "$expected" ]; then
+        fail "$iface: expected $expected queue IRQs in /proc/interrupts, found ${#irqs[@]}"
+        continue
+    fi
+    moved=0
+    for entry in "${irqs[@]}"; do
+        read -r q irq <<< "$entry"
+        cpu=${cpu_list[$(( q % ${#cpu_list[@]} ))]}
+        current=$(cat "/proc/irq/$irq/smp_affinity_list" 2>/dev/null)
+        [ "$current" = "$cpu" ] && continue
+        if echo "$cpu" > "/proc/irq/$irq/smp_affinity_list"; then
+            moved=$((moved + 1))
+        else
+            fail "$iface: cannot pin IRQ $irq (queue $q) to CPU $cpu"
+        fi
+    done
+    if [ "$moved" -gt 0 ]; then
+        log "changed: $iface pinned $moved of ${#irqs[@]} queue IRQs to CPUs $cpus"
+    else
+        log "ok: $iface ${#irqs[@]} queue IRQs on CPUs $cpus"
+    fi
+done < "$CONF"
+
+exit "$status"

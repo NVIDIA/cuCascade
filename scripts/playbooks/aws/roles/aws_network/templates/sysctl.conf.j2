@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Managed by the cuCascade AWS network playbook for bulk S3/HTTP transfer.
+{% for key, value in _aws_network_sysctls | dictsort %}
+{{ key }} = {{ value }}
+{% endfor %}

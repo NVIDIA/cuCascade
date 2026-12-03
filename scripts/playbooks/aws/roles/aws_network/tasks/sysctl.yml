@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Loaded and persisted BEFORE the sysctls are written: `sysctl -p` rejects the
+# congestion-control line on a kernel that has not got the module yet.
+- name: Load and persist the kernel modules
+  become: true
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: present
+    persistent: present
+  loop: "{{ (['tcp_bbr'] if aws_network_congestion_control == 'bbr' else []) + aws_network_kernel_modules }}"
+
+- name: Read the congestion control algorithms this kernel offers
+  ansible.builtin.slurp:
+    src: /proc/sys/net/ipv4/tcp_available_congestion_control
+  register: _aws_network_tcp_available_cc
+  when: not ansible_check_mode
+
+# Fail here with a clear message rather than letting `sysctl -p` die with an
+# opaque "invalid argument" on the congestion-control line.
+- name: Verify the congestion control algorithm is available
+  ansible.builtin.assert:
+    that: >-
+      aws_network_congestion_control in
+      (_aws_network_tcp_available_cc.content | b64decode).split()
+    fail_msg: >-
+      This kernel does not provide
+      {{ aws_network_congestion_control }} (available:
+      {{ (_aws_network_tcp_available_cc.content | b64decode).strip() }}).
+      Install a kernel with CONFIG_TCP_CONG_BBR, or set
+      aws_network_congestion_control to one of the above.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Read the live sysctl values
+  ansible.builtin.command:
+    argv: "{{ ['sysctl', '-n'] + (_aws_network_sysctls | list | sort) }}"
+  register: _aws_network_sysctl_live
+  changed_when: false
+  check_mode: false
+
+- name: Write the network tuning sysctls
+  become: true
+  ansible.builtin.template:
+    src: sysctl.conf.j2
+    dest: "{{ aws_network_sysctl_file }}"
+    mode: "0644"
+    owner: root
+    group: root
+  register: _aws_network_sysctl_file
+
+- name: Apply the sysctls
+  become: true
+  ansible.builtin.command:
+    argv: [sysctl, -p, "{{ aws_network_sysctl_file }}"]
+  vars:
+    _aws_network_sysctl_wanted: "{{ _aws_network_sysctls | dictsort | map(attribute=1) | map('string') | list }}"
+  when:
+    - not ansible_check_mode
+    - >-
+      _aws_network_sysctl_file.changed or
+      (_aws_network_sysctl_live.stdout_lines | map('trim') | map('regex_replace', '\s+', ' ') | list) !=
+      (_aws_network_sysctl_wanted | map('trim') | map('regex_replace', '\s+', ' ') | list)
+  changed_when: true

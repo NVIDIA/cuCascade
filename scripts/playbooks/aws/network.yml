@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+- name: Tune networking on EC2 benchmark hosts
+  hosts: "{{ aws_network_hosts | default('aws') }}"
+  serial: 1
+  gather_facts: true
+  roles:
+    - role: aws_network

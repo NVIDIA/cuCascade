@@ -1,0 +1,125 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Exact sizes get an aggregate bandwidth estimate in Gbps. Other sizes in a
+# known family use reported link speeds, not the family's largest SKU's peak.
+# Rack-wide UltraServer bandwidth is descriptive only, never used in sizing.
+aws_network_family_profiles:
+  p7-verarubin:
+    rack_gbps: 115200
+  p6e-gb200:
+    rack_gbps: 28800
+  p6-b300:
+    sizes: {48xlarge: 6400}
+  p6-b200:
+    sizes: {48xlarge: 3200}
+  p5en:
+    sizes: {48xlarge: 3200}
+  p5e:
+    sizes: {48xlarge: 3200}
+  p5:
+    sizes: {4xlarge: 100, 48xlarge: 3200}
+  p4de:
+    sizes: {24xlarge: 400}
+  p4d:
+    sizes: {24xlarge: 400}
+  p3dn:
+    sizes: {24xlarge: 100}
+  p3:
+    sizes: {16xlarge: 25}
+  p2:
+    sizes: {16xlarge: 20}
+  g7:
+    sizes: {2xlarge: 50, 4xlarge: 50, 8xlarge: 50, 12xlarge: 175, 24xlarge: 350, 48xlarge: 700}
+    network_cards: {48xlarge: 2}
+  g7e:
+    sizes: {2xlarge: 50, 4xlarge: 50, 8xlarge: 100, 12xlarge: 400, 24xlarge: 800, 48xlarge: 1600}
+    network_cards: {24xlarge: 2, 48xlarge: 4}
+  g6e:
+    sizes: {48xlarge: 400}
+  g6:
+    sizes: {48xlarge: 100}
+  gr6:
+    max_gbps: 100
+  g6f:
+    max_gbps: 25
+  gr6f:
+    max_gbps: 25
+  g5:
+    sizes: {48xlarge: 100}
+  g5g:
+    sizes: {16xlarge: 25, metal: 25}
+  g4dn:
+    sizes: {metal: 100}
+  g4ad:
+    sizes: {16xlarge: 25}
+
+# A profile aggregate alone is not a per-NIC ENA rate (especially for EFA).
+# Cap inferred rates at 400 Gbps when a NIC does not report its link speed.
+# An explicit per-interface rate takes precedence, but only for known families.
+aws_network_max_inferred_nic_gbps: 400
+aws_network_nic_bandwidth_gbps: {}
+
+# --- sysctls -----------------------------------------------------------------
+
+aws_network_sysctl_file: /etc/sysctl.d/99-cucascade-network-tuning.conf
+
+# Congestion control. BBR needs the tcp_bbr module, which is loaded and
+# persisted before the sysctls are written - otherwise `sysctl -p` rejects the
+# congestion-control line on a kernel that has not got it yet.
+aws_network_congestion_control: bbr
+aws_network_qdisc: fq
+
+# Leave generic socket defaults/ceilings and global TCP memory thresholds to
+# the OS. TCP autotuning has its own per-socket limits. In the source workload
+# (~1000 S3 connections at ~300 Gbps), receive autotuning used up to ~10 MiB
+# per socket. Start with a 16 MiB cap for parallel reads at 400 Gbps per NIC.
+aws_network_sysctls:
+  # TCP autotuning: min, default, max (bytes). Every receive buffer starts at
+  # the 1 MiB default so ranged GETs need not wait for autotuning to grow it.
+  # min is only the floor under memory pressure; keep it small.
+  net.ipv4.tcp_rmem: "4096 1048576 16777216"
+  net.ipv4.tcp_wmem: "4096 65536 16777216"
+  net.ipv4.tcp_notsent_lowat: "131072"
+  # Reused S3 connections must not restart slow start after a short idle gap
+  net.ipv4.tcp_slow_start_after_idle: "0"
+  net.ipv4.tcp_mtu_probing: "1"
+  # Per-CPU input queue and packets per softirq pass
+  net.core.netdev_max_backlog: "30000"
+  net.core.netdev_budget: "600"
+  net.core.somaxconn: "65535"
+  net.ipv4.tcp_window_scaling: "1"
+  net.ipv4.tcp_timestamps: "1"
+  net.ipv4.tcp_sack: "1"
+  # Hundreds of parallel connections
+  net.ipv4.tcp_tw_reuse: "1"
+
+# Loaded now and at every boot. `tls` is kernel TLS, which S3 clients that
+# hand decryption to the kernel (uring_ultra, kTLS-enabled CRT) require.
+aws_network_kernel_modules: [tls]
+
+# --- NIC queues, rings, MTU and IRQ steering ----------------------------------
+
+# Requested rx/tx ring depth, clamped to each NIC's pre-set maximum at apply time.
+aws_network_ring_buffer: 8192
+
+# 0 leaves the MTU alone. Opt in to jumbo frames (e.g. 9001) only when the
+# end-to-end traffic path supports the chosen MTU.
+aws_network_mtu: 0
+
+# Which NICs are tuned: every interface bound to this driver, or exactly the
+# listed interfaces when aws_network_interfaces is not empty.
+aws_network_driver: ena
+aws_network_interfaces: []
+
+# Apply queue counts, rings, MTU and IRQ affinity right away as well as at boot.
+# Changing them resets the link for about a second - the same link Ansible may
+# be connected over - so it is only done when a value actually differs.
+aws_network_apply_now: true
+
+aws_network_steering_conf: /etc/cucascade-nic-steering.conf
+aws_network_app_cpus_conf: /etc/cucascade-app-cpus.conf
+aws_network_steering_script: /usr/local/sbin/cucascade-nic-steering
+aws_network_steering_unit: /etc/systemd/system/cucascade-nic-steering.service
+aws_network_app_cpus_wrapper: /usr/local/bin/cucascade-app-cpus
