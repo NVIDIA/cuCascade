@@ -28,6 +28,7 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Errors](#errors)
   - [Lifetime](#lifetime)
   - [Guarantees](#guarantees)
+  - [Benchmark](#benchmark)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -465,6 +466,31 @@ Every GPU visible at construction is a configured device.
 - Statuses are runtime `cudaError_t` values, so the error names in messages are correct. CCCL reports driver codes, some of which name a different runtime error.
 - Kept from CCCL and RMM: an unlimited release threshold and access for every visible device.
 - Destruction does not synchronize the device. CUDA defers reclaiming a pool that still has outstanding allocations or queued frees.
+
+### Benchmark
+
+`benchmark/benchmark_pinned_host_pool.cpp` in `cucascade_benchmarks` measures the resource on NUMA node 0 and device 0. A cycle is cudf's pattern for a pinned buffer: `allocate(stream)`, synchronize the stream, write one byte from the host, `deallocate(stream)`.
+
+| Benchmark | Measures |
+|---|---|
+| `BM_PoolWarmCycle` | One cycle on one thread, 64 B to 256 MiB, on a pool that already holds the size. |
+| `BM_PoolWarmCycleThreads` | 4 KiB cycles at 1, 2, 8 and 32 threads, one stream per thread. 4 KiB is the size the baseline was taken at; a warm cycle's time does not depend on its size (see `BM_PoolWarmCycle`), so one size shows how the threads contend. The `Time` column is the mean wall time one thread spends per cycle, and `cycles_per_s` is the aggregate throughput across all threads. |
+| `BM_PoolFirstAllocation` | One allocation from a new, empty pool, 16 MiB and 256 MiB. As in the baseline, the time covers `allocate(stream)` (where the driver grows, faults and zeroes the backing pages), the synchronize and the one-byte host write; creating the pool and the free are not timed. |
+| `BM_PoolColdGrowth` | Eight ready threads at once each make one allocation from a new, empty pool; the argument is the total over all threads (16 MiB and 256 MiB). The time runs until every thread has synchronized and written its allocation; pool creation and frees are not timed. No baseline exists for this case. |
+| `BM_PoolCopy/h2d`, `BM_PoolCopy/d2h` | `cudaMemcpyAsync` of 256 MiB between pool memory and device memory after an untimed warm-up copy, reported in the `GB_per_s` counter (10^9 bytes per second). |
+
+```bash
+./build/release/benchmark/cucascade_benchmarks --benchmark_filter=BM_Pool
+```
+
+Performance is reported, not enforced. The baselines below were taken from a raw HostNuma `cudaMemPool_t` on two sm_120 GPUs:
+
+| Case | Baseline |
+|---|---|
+| Warm cycle, any size, 1 thread | ~0.9 us |
+| Warm cycle, 8 threads / 32 threads | ~20 us / ~140 us per thread |
+| First allocation, 16 MiB / 256 MiB | ~3 ms / ~23 ms |
+| H2D and D2H copy, 256 MiB | ~57 GB/s |
 
 ---
 
