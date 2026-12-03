@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+_aws_network_sysctls: >-
+  {{ aws_network_sysctls | combine({'net.core.default_qdisc': aws_network_qdisc,
+                                   'net.ipv4.tcp_congestion_control': aws_network_congestion_control}) }}
+_aws_network_plan: "{{ _aws_network_plan_result.ansible_facts.nic_steering }}"

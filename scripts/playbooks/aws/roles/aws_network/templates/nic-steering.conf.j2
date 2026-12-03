@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Managed by cuCascade AWS network tuning - change the role's
+# instance profile, not this file. Read at boot by {{ aws_network_steering_script }}.
+#
+# Instance type: {{ _aws_network_instance_type }}
+#
+# interface  queues  ring  irq_cpus  mtu
+#   queues    combined queues; 0 leaves the count alone
+#   ring      rx/tx ring depth, clamped to the NIC maximum; 0 leaves the rings alone
+#   irq_cpus  the CPU for each queue's IRQ, in queue order; '-' leaves them to the kernel
+#   mtu       MTU in bytes; 0 leaves the MTU alone
+{% for nic in _aws_network_plan.interfaces %}
+{{ nic.name }} {{ nic.queues }} {{ nic.ring }} {{ nic.irq_cpus | join(',') if nic.irq_cpus else '-' }} {{ nic.mtu }}
+{% endfor %}

@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+- name: Skip hosts without Linux and systemd
+  ansible.builtin.debug:
+    msg: "Skipping network tuning on {{ inventory_hostname }}: this role requires Linux and systemd."
+  when: ansible_facts.system != 'Linux' or ansible_facts.service_mgr != 'systemd'
+
+- name: Tune Linux hosts with systemd
+  when:
+    - ansible_facts.system == 'Linux'
+    - ansible_facts.service_mgr == 'systemd'
+  block:
+    - name: Detect the target instance type
+      ansible.builtin.import_tasks: detect.yml
+
+    - name: Apply the TCP sysctls and kernel modules
+      ansible.builtin.import_tasks: sysctl.yml
+
+    - name: Tune NICs and steer IRQs when a known profile permits it
+      ansible.builtin.import_tasks: steering.yml

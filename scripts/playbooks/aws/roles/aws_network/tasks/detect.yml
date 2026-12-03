@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+- name: Request an IMDSv2 token on the target
+  ansible.builtin.uri:
+    url: http://169.254.169.254/latest/api/token
+    method: PUT
+    headers:
+      X-aws-ec2-metadata-token-ttl-seconds: '60'
+    return_content: true
+    use_proxy: false
+    use_netrc: false
+    follow_redirects: none
+    timeout: 2
+  register: _aws_network_imds_token
+  no_log: true
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+- name: Read the target's EC2 instance type using IMDSv2
+  ansible.builtin.uri:
+    url: http://169.254.169.254/latest/meta-data/instance-type
+    headers:
+      X-aws-ec2-metadata-token: "{{ _aws_network_imds_token.content }}"
+    return_content: true
+    use_proxy: false
+    use_netrc: false
+    follow_redirects: none
+    timeout: 2
+  register: _aws_network_imds_type
+  no_log: true
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  when:
+    - _aws_network_imds_token.status | default(0) == 200
+    - _aws_network_imds_token.content | default('') | length > 0
+
+- name: Record the detected instance type
+  ansible.builtin.set_fact:
+    _aws_network_instance_type: >-
+      {{ _aws_network_type_value if _aws_network_imds_type.status | default(0) == 200 and
+         _aws_network_type_value is match('^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$') else 'unknown' }}
+  vars:
+    _aws_network_type_value: "{{ _aws_network_imds_type.content | default('') | trim }}"
+
+- name: Select the family and size profiles
+  ansible.builtin.set_fact:
+    _aws_network_profile: "{{ aws_network_family_profiles.get(_aws_network_instance_type.split('.')[0], {}) }}"
+    _aws_network_size: "{{ _aws_network_instance_type.split('.')[-1] }}"
+
+- name: Report an unknown instance profile
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: no steering profile for {{ _aws_network_instance_type }}.
+      Leaving combined queues, IRQ affinity and irqbalance alone.
+  when: _aws_network_profile | length == 0

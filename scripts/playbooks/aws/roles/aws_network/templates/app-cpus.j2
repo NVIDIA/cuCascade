@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Managed by cuCascade AWS network tuning.
+# Run a command on the application CPUs, off the NIC IRQ CPUs:
+#   cucascade-app-cpus <command> [args...]
+set -eu
+APP_CPUS=""
+conf={{ aws_network_app_cpus_conf | quote }}
+# shellcheck source=/dev/null
+. "$conf"
+[ -n "$APP_CPUS" ] || { echo "cucascade-app-cpus: no APP_CPUS in $conf" >&2; exit 1; }
+exec taskset -c -- "$APP_CPUS" "$@"
