@@ -17,6 +17,7 @@
 
 #include "utils/allocation_counter.hpp"
 #include "utils/cuda_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/error.hpp>
@@ -460,11 +461,11 @@ TEST_CASE("Slab reuse prefers a ready slab and falls back to a pending one",
 }
 
 TEST_CASE("Slab reuse skips a slab pending on another GPU",
-          "[small_pinned][multi_gpu][stream_ordering]")
+          "[small_pinned][multi-device][stream_ordering]")
 {
   int device_count = 0;
   CUCASCADE_CUDA_TRY(::cudaGetDeviceCount(&device_count));
-  if (device_count < 2) { SKIP("requires two CUDA devices"); }
+  if (device_count < 2) { CUCASCADE_SKIP_MISSING_HARDWARE("requires two CUDA devices"); }
   check_ready_slab_is_preferred(1);
 }
 

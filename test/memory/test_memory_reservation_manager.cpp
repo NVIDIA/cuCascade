@@ -31,6 +31,7 @@
  */
 
 #include "utils/detached_task.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/test_memory_resources.hpp"
 
 #include <cucascade/memory/common.hpp>
@@ -527,7 +528,7 @@ SCENARIO("Reservation On Multi Gpu System", "[memory_space][.multi-device]")
 {
   int device_count = 0;
   REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
-  if (device_count < 2) { SKIP("requires at least two CUDA devices"); }
+  if (device_count < 2) { CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices"); }
 
   auto manager = createDualGpuMemoryManager();
 
