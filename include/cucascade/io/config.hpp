@@ -67,14 +67,11 @@ struct io_config {
   /// IO backend that serves managed reads.
   io_backend backend{io_backend::native};
 
-  /// Number of uring reactor worker threads for the local-disk IO path.  When the
-  /// reservation manager has GPU spaces, @c make_uring_ioctx_factory spreads them over the
-  /// GPUs as read reactors (`max(1, uring_n_reactors / #GPUs)` each) and adds one write
-  /// reactor per GPU, started by the first write.
+  /// Number of io_uring reactors per served GPU, or the pool size on a host without GPUs.
   std::size_t uring_n_reactors{4};
 
-  /// Number of REST reactor worker threads for the S3/object-store IO path (each its own
-  /// io_uring transport and connection pool).  A total, never per GPU.  0 = size from the
+  /// Number of REST reactors per served GPU, or the pool size on a host without GPUs.
+  /// Each has its own transport and connection pool. Zero sizes the whole pool from the
   /// egress NIC: one reactor per IRQ CPU, pinned to it, when the NIC's queue IRQs are steered
   /// to a strict subset of its NUMA node's cores (@c rest.pin_to_irq_cpus); 2 otherwise.
   std::size_t rest_n_reactors{2};
@@ -88,7 +85,7 @@ struct io_config {
   /// worker-owned.
   rest::config rest{};
 
-  /// cuFile / GDS reactor configuration (one reactor per GPU).  Only consulted
+  /// cuFile / GDS reactor configuration.  Only consulted
   /// when @c backend == @ref io_backend::cufile.  Not derived from @ref cache:
   /// the cuFile backend never arms the prefetching cache.
   cufile::config cufile{};
@@ -101,6 +98,9 @@ struct io_config {
   /// Object-store credentials and endpoint consumed by the REST reactor.
   /// Empty fields disable the S3/REST backend.
   object_store_config object_store{};
+
+  /// Number of cuFile reactors per served GPU. Each reactor has its own read and write lanes.
+  std::size_t cufile_n_reactors{1};
 
   /// Refresh the knobs derived from @ref cache.
   void apply_cache_mode() noexcept

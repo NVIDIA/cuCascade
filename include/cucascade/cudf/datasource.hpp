@@ -167,6 +167,12 @@ class datasource : public cudf::io::datasource {
                                         uint8_t* dst,
                                         cudf_stream_type stream) override;
 
+  /// Read into caller-owned host memory using the requested queue tier and NUMA node.
+  size_t host_read(size_t offset, size_t size, uint8_t* dst, io_req_hint hint);
+
+  /// Asynchronous host read with the same scheduling hint as @c host_read.
+  std::future<size_t> host_read_async(size_t offset, size_t size, uint8_t* dst, io_req_hint hint);
+
   /// \brief Vectored form of @c device_read_async: read every range into its own
   /// device destination in a single dispatch.
   ///
@@ -187,11 +193,14 @@ class datasource : public cudf::io::datasource {
                                                ::cuda::stream_ref stream,
                                                io_priority priority = io_priority::automatic);
 
-  /// \brief Vectored host read.  \p priority as above; @c automatic resolves to
-  /// high, since the caller (e.g. a native decoder) typically blocks on it.
-  /// Pass @c io_priority::low explicitly for background/readahead reads.
-  std::future<size_t> host_read_ranges_async(std::span<const slice> slices,
-                                             io_priority priority = io_priority::automatic);
+  /// \brief Vectored host read with request-wide priority and NUMA defaults.
+  /// A range with an explicit NUMA node overrides the node in @p hint.
+  std::future<size_t> host_read_ranges_async(std::span<const slice> slices, io_req_hint hint = {});
+
+  std::future<size_t> host_read_ranges_async(std::span<const slice> slices, io_priority priority)
+  {
+    return host_read_ranges_async(slices, io_req_hint{.priority = priority});
+  }
 
   // ---- Advisory IO ---------------------------------------------------------
 

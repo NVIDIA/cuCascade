@@ -29,31 +29,15 @@
  * @brief How many REST reactors to start and where to run them, derived from
  *        the egress NIC's interrupt steering.
  *
- * The rule: @c rest_n_reactors is a total (never per GPU).  @c 0 means "size
- * from the NIC": when the NIC's queue IRQs are steered onto a strict subset of
- * the cores of its NUMA node, start one reactor per distinct IRQ CPU and pin
- * each to its CPU, so the softirq that fills a socket and the reactor that
- * drains it share caches.  Otherwise start the default count, unpinned.  A
- * positive count is honoured as given and is pinned round-robin over the IRQ
- * CPUs only when the IRQs are steered and @c pin_to_irq_cpus is on (which
- * equally gates the pinning of an auto-sized pool).  A pin is
- * always one CPU taken from the thread's inherited affinity: placement narrows
- * what the process was given, it never widens it.
+ * The ioctx expands a positive per-GPU setting to a pool total before calling this planner. Zero
+ * means "size from the NIC": when the NIC's queue IRQs are steered onto a strict subset of the
+ * cores of its NUMA node, start one reactor per distinct IRQ CPU and pin each to its CPU, so the
+ * softirq that fills a socket and the reactor that drains it share caches.  Otherwise start the
+ * default count, unpinned.  A positive count is honoured as given and is pinned round-robin over
+ * the IRQ CPUs only when the IRQs are steered and @c pin_to_irq_cpus is on (which equally gates the
+ * pinning of an auto-sized pool).  A pin is always one CPU taken from the thread's inherited
+ * affinity: placement narrows what the process was given, it never widens it.
  *
- * Wiring (the REST ioctx / reactor pool; kept out of this unit so the helper
- * can land before the reactor that uses it):
- *
- * @code
- *   // rest_ioctx construction, once:
- *   auto const iface = memory::select_egress_interface(rest_cfg.interface);
- *   auto const nic   = iface ? memory::discover_nic(*iface) : std::nullopt;
- *   auto const plan  = plan_rest_pool(io_cfg.rest_n_reactors, rest_cfg.pin_to_irq_cpus, nic);
- *   // start plan.n_reactors reactors; reactor i's thread, first thing (before
- *   // it creates its ring, so the ring's memory and SQ/CQ land on the right CPU):
- *   auto const placed = place_current_reactor_thread(plan, i, rest_cfg.raise_reactor_priority);
- *   // after all reactors started, one startup line:
- *   CUCASCADE_LOG_INFO("{}", describe_rest_pool(plan, nic, placed.priority));
- * @endcode
  */
 
 namespace cucascade::io::rest {
@@ -79,7 +63,7 @@ inline constexpr std::size_t default_rest_n_reactors = 2;
 /**
  * @brief Size and place the REST reactor pool.
  *
- * @param configured_n_reactors @c rest_n_reactors; @c 0 = auto from the NIC.
+ * @param configured_n_reactors Total size of an explicitly configured pool, or 0 for NIC sizing.
  * @param pin_to_irq_cpus       Pin reactors to the IRQ CPUs when steered.
  * @param nic                   The egress NIC, or @c nullopt when undiscoverable.
  * @param allowed_cpus          The calling thread's inherited affinity; pins are

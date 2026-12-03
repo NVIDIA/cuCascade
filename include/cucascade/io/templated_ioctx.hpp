@@ -21,6 +21,7 @@
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/io_request.hpp>
+#include <cucascade/io/reactor_affinity.hpp>
 #include <cucascade/io/types.hpp>
 #include <cucascade/log/logging.hpp>
 
@@ -42,6 +43,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -368,33 +370,92 @@ class templated_ioctx : public ioctx {
    * are kept ahead of readahead by each reactor's priority tiers (see @ref io_priority), not by
    * reserving reactors.
    */
-  virtual std::vector<Reactor*> next_reactor([[maybe_unused]] io_object_type const& object,
-                                             [[maybe_unused]] std::size_t n_slices,
-                                             [[maybe_unused]] io_op_type type,
-                                             [[maybe_unused]] int device_id = -1)
+  virtual std::vector<Reactor*> next_reactor(io_object_type const& object,
+                                             std::size_t n_slices,
+                                             io_op_type type,
+                                             int device_id = -1)
   {
-    auto const count = _reactors.size();
-    if (count == 0) return {};
-
-    auto const start = _next.fetch_add(1, std::memory_order_relaxed) % count;
-    std::vector<std::pair<std::size_t, std::size_t>> ranked;
-    ranked.reserve(count);
-    for (std::size_t distance = 0; distance < count; ++distance) {
-      ranked.emplace_back(_reactors[(start + distance) % count]->queued_bytes(), distance);
+    if constexpr (requires(Reactor const& r) { r.affinity(); }) {
+      auto const node =
+        device_id < 0 && (type == io_op_type::host || type == io_op_type::host_vector_async)
+          ? current_numa_node()
+          : -1;
+      return next_reactor(object, n_slices, type, device_id, {.preferred_numa = node});
+    } else {
+      return rank_reactors(device_id, -1);
     }
+  }
 
-    auto const selected = std::min(count, dispatch_fanout());
-    std::partial_sort(
-      ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(selected), ranked.end());
+  /// Select with an explicit NUMA hint. Existing unplaced backends retain their dispatch hook.
+  virtual std::vector<Reactor*> next_reactor(io_object_type const& object,
+                                             std::size_t n_slices,
+                                             io_op_type type,
+                                             int device_id,
+                                             io_req_hint hint)
+  {
+    if constexpr (requires(Reactor const& r) { r.affinity(); }) {
+      return rank_reactors(device_id, hint.preferred_numa);
+    } else {
+      return next_reactor(object, n_slices, type, device_id);
+    }
+  }
 
+ protected:
+  /// Admit only workers of the requested GPU. For host I/O a remote
+  /// worker competes when even the best local queue exceeds 8 MiB plus four
+  /// times its queued bytes. Unknown locality falls back to ordinary load ranking.
+  std::vector<Reactor*> rank_reactors(int device, int node)
+  {
+    struct candidate {
+      std::size_t cost;
+      bool local;
+      Reactor* reactor;
+    };
+    std::vector<candidate> candidates;
+    candidates.reserve(_reactors.size());
+    auto best_local = std::numeric_limits<std::size_t>::max();
+    bool have_local = false;
+    for (auto const& worker : _reactors) {
+      auto* reactor = worker.get();
+      bool local    = false;
+      if constexpr (requires { reactor->affinity(); }) {
+        auto const where = reactor->affinity();
+        if (device >= 0 && where.device != device) continue;
+        local = device < 0 && node >= 0 && where.numa_node == node;
+      }
+      auto const bytes = reactor->queued_bytes();
+      candidates.push_back({bytes, local, reactor});
+      if (local) {
+        have_local = true;
+        best_local = std::min(best_local, bytes);
+      }
+    }
+    if (have_local) {
+      constexpr std::size_t margin = 8UL << 20;
+      constexpr auto limit         = std::numeric_limits<std::size_t>::max();
+      for (auto& c : candidates) {
+        if (!c.local) c.cost = c.cost > (limit - margin) / 4 ? limit : 4 * c.cost + margin;
+      }
+      std::erase_if(candidates,
+                    [best_local](auto const& c) { return !c.local && c.cost >= best_local; });
+    }
+    if (candidates.empty()) return {};
+    auto const start = _next.fetch_add(1, std::memory_order_relaxed) % candidates.size();
+    std::rotate(candidates.begin(),
+                candidates.begin() + static_cast<std::ptrdiff_t>(start),
+                candidates.end());
+    std::stable_sort(candidates.begin(), candidates.end(), [](auto const& a, auto const& b) {
+      return a.cost < b.cost;
+    });
+    auto const selected = std::min(candidates.size(), dispatch_fanout());
     std::vector<Reactor*> result;
     result.reserve(selected);
-    for (std::size_t i = 0; i < selected; ++i) {
-      result.push_back(_reactors[(start + ranked[i].second) % count].get());
-    }
+    for (std::size_t i = 0; i < selected; ++i)
+      result.push_back(candidates[i].reactor);
     return result;
   }
 
+ public:
   /// Reactors one read is split across: the config's @c fan_out when it has one, else 2.
   [[nodiscard]] std::size_t dispatch_fanout() const noexcept
   {
@@ -423,13 +484,29 @@ class templated_ioctx : public ioctx {
                            std::size_t size,
                            std::uint8_t* destination) override
   {
+    return host_read_io(object, offset, size, destination, {});
+  }
+
+  std::size_t host_read_io(io_object const& object,
+                           std::size_t offset,
+                           std::size_t size,
+                           std::uint8_t* destination,
+                           io_req_hint hint) override
+  {
     auto const& typed = as_typed(object);
     size = std::min(size, typed.size() > offset ? typed.size() - offset : std::size_t{0});
     if (size == 0) return 0;
 
-    auto reactors = next_reactor(typed, 1, io_op_type::host);
+    if (hint.preferred_numa < 0) hint.preferred_numa = current_numa_node();
+    auto reactors = next_reactor(typed, 1, io_op_type::host, -1, hint);
     if (reactors.empty()) throw std::runtime_error("host_read_io: no available reactors");
-    return reactors.front()->host_read(typed, offset, size, destination);
+    if constexpr (requires {
+                    reactors.front()->host_read(typed, offset, size, destination, hint);
+                  }) {
+      return reactors.front()->host_read(typed, offset, size, destination, hint);
+    } else {
+      return reactors.front()->host_read(typed, offset, size, destination);
+    }
   }
 
   exec::semi_future<std::size_t> mixed_readv_async_io(
@@ -446,7 +523,6 @@ class templated_ioctx : public ioctx {
       slices.reserve(input_slices.size());
       std::size_t total_bytes = 0;
       int device_id           = -1;
-      int current_device      = -1;
 
       for (auto& slice : input_slices) {
         // A dropped slice reads nothing, so its completion always reports failure: reporting
@@ -476,12 +552,9 @@ class templated_ioctx : public ioctx {
 
         if (slice.has_device_request()) {
           has_device_slice = true;
-          // A slice whose GPU the backend already resolved (from the destination)
-          // keeps it; others take the calling thread's device.  The request is
-          // routed by its first device slice's GPU, not by the caller's device.
+          // Resolve the destination GPU before handing the slice to a worker.
           if (slice.d_buffer.device_id < 0) {
-            if (current_device < 0) current_device = detail::current_cuda_device();
-            slice.d_buffer.device_id = current_device;
+            slice.d_buffer.device_id = buffer_device(slice.d_buffer.data, slice.d_buffer.stream);
           }
           if (device_id < 0) device_id = slice.d_buffer.device_id;
         }
@@ -583,8 +656,7 @@ class templated_ioctx : public ioctx {
         if (input_slices.empty()) return exec::make_semi_future<std::size_t>(0);
         auto const total_bytes = validate_write_slices(input_slices);
 
-        int device_id      = -1;  // routes the request: GPU of its first device slice
-        int current_device = -1;
+        int device_id = -1;  // routes the request: GPU of its first device slice
         for (auto& slice : input_slices) {
           if (!slice.has_device_request()) continue;
           if constexpr (!reactor_write_traits_t::supports_device_write) {
@@ -593,8 +665,7 @@ class templated_ioctx : public ioctx {
           }
           has_device_slice = true;
           if (slice.d_buffer.device_id < 0) {
-            if (current_device < 0) current_device = detail::current_cuda_device();
-            slice.d_buffer.device_id = current_device;
+            slice.d_buffer.device_id = buffer_device(slice.d_buffer.data, slice.d_buffer.stream);
           }
           if (device_id < 0) device_id = slice.d_buffer.device_id;
         }
@@ -674,26 +745,47 @@ class templated_ioctx : public ioctx {
     // built below carries it.
     auto const priority = request_priority(slices);
     for (auto& slice : slices) {
-      slice.priority = priority;
+      slice.hint.priority = priority;
     }
 
     // Slices of different classes (see slice_class) are routed separately, all under the
     // request's one coordinator.  A request of one class -- every request of a backend that
     // does not classify -- is routed as a whole, exactly as before.
+    // Sample once for all unhinted host reads in this submission.
+    if constexpr (requires(Reactor const& reactor) { reactor.affinity(); }) {
+      if (operation == io_op_type::host_vector_async) {
+        std::optional<int> submitting_node;
+        for (auto& slice : slices) {
+          if (!slice.has_device_request() && slice.hint.preferred_numa < 0) {
+            if (!submitting_node) submitting_node = current_numa_node();
+            slice.hint.preferred_numa = *submitting_node;
+          }
+        }
+      }
+    }
+    auto route_key = [&](prepared_io_slice const& slice) {
+      int gpu  = -1;
+      int node = -1;
+      if constexpr (requires(Reactor const& reactor) { reactor.affinity(); }) {
+        gpu  = slice.has_device_request() ? slice.d_buffer.device_id : -1;
+        node = gpu < 0 ? slice.hint.preferred_numa : -1;
+      }
+      return std::tuple{slice_class(typed, slice), gpu, node};
+    };
     std::vector<std::pair<std::size_t, std::size_t>> spans;  // [first, last) per class
     {
-      auto const first_class = slice_class(typed, slices.front());
+      auto const first_class = route_key(slices.front());
       bool mixed             = false;
       for (std::size_t i = 1; i < slices.size() && !mixed; ++i) {
-        mixed = slice_class(typed, slices[i]) != first_class;
+        mixed = route_key(slices[i]) != first_class;
       }
       if (!mixed) {
         spans.emplace_back(0, slices.size());
       } else {
-        std::vector<std::size_t> classes(slices.size());
+        std::vector<std::tuple<std::size_t, int, int>> classes(slices.size());
         std::vector<std::size_t> order(slices.size());
         for (std::size_t i = 0; i < slices.size(); ++i) {
-          classes[i] = slice_class(typed, slices[i]);
+          classes[i] = route_key(slices[i]);
           order[i]   = i;
         }
         std::stable_sort(order.begin(), order.end(), [&classes](std::size_t a, std::size_t b) {
@@ -833,7 +925,7 @@ class templated_ioctx : public ioctx {
                                                 io_op_type operation,
                                                 int device_id)
   {
-    return next_reactor(object, slices.size(), operation, device_id);
+    return next_reactor(object, slices.size(), operation, device_id, slices.front().hint);
   }
 
   /// Resolve the queue tier for a request whose slices are @p slices.  An
@@ -845,7 +937,7 @@ class templated_ioctx : public ioctx {
   [[nodiscard]] static io_priority request_priority(
     std::vector<prepared_io_slice> const& slices) noexcept
   {
-    return resolve_priority(slices.front().priority, io_priority::high);
+    return resolve_priority(slices.front().hint.priority, io_priority::high);
   }
 
   /**

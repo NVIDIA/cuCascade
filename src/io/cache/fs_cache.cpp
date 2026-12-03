@@ -24,6 +24,7 @@
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/io_request.hpp>
+#include <cucascade/io/reactor_affinity.hpp>
 #include <cucascade/io/types.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/topology_index.hpp>
@@ -911,10 +912,10 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
   req.eviction_priority = eviction_priority;
   req.required_fills    = std::make_shared<const std::vector<chunk_fill>>(std::move(desired));
   req.chunks            = subscribed;
-  // Resolve the preferred NUMA node for staging buffers from the target GPU's
-  // topology; -1 (no preference) when no GPU hint or the GPU is out of scope.
+  // Prefer the target GPU's node, then the node that initiated the prefetch.
   if (gpu_id && _topology_index) { req.preferred_numa = _topology_index->numa_node_of(*gpu_id); }
 
+  if (req.preferred_numa < 0) req.preferred_numa = current_numa_node();
   std::ignore              = req.producer->mark_queued();
   prefetch_request tracked = req;
   tracked.obj.reset();
@@ -1136,7 +1137,7 @@ exec::semi_future<std::size_t> fs_cache::host_read_async(const io_object& obj,
                                                          size_t size,
                                                          uint8_t* dst,
                                                          cache_handle* handle,
-                                                         io_priority priority)
+                                                         io_req_hint hint)
 {
   if (size == 0) { return exec::make_semi_future<std::size_t>(0); }
   if (dst == nullptr) {
@@ -1146,10 +1147,7 @@ exec::semi_future<std::size_t> fs_cache::host_read_async(const io_object& obj,
   if (offset >= obj.size()) { return exec::make_semi_future<std::size_t>(0); }
   size = std::min(size, obj.size() - offset);
   slice request{offset, size, dst};
-  return host_read_ranges_async(obj,
-                                std::span<slice const>{&request, 1},
-                                handle,
-                                resolve_priority(priority, io_priority::high));
+  return host_read_ranges_async(obj, std::span<slice const>{&request, 1}, handle, hint);
 }
 
 std::size_t fs_cache::host_read(const io_object& obj,
@@ -1157,16 +1155,16 @@ std::size_t fs_cache::host_read(const io_object& obj,
                                 size_t size,
                                 uint8_t* dst,
                                 cache_handle* handle,
-                                io_priority priority)
+                                io_req_hint hint)
 {
-  auto future = host_read_async(obj, offset, size, dst, handle, priority);
+  auto future = host_read_async(obj, offset, size, dst, handle, hint);
   return std::move(future).get();
 }
 
 exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object& obj,
                                                                 std::span<const slice> requests,
                                                                 cache_handle* handle,
-                                                                io_priority priority)
+                                                                io_req_hint hint)
 {
   if (requests.empty()) { return exec::make_semi_future<std::size_t>(0); }
 
@@ -1202,6 +1200,7 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
       }
       logical_bytes += request_size;
 
+      auto const range_hint = hint.for_host_range(raw.preferred_numa);
       range const request_rng{raw.offset(), request_size};
       auto chunks = ranges_in_cache(
         generation.get(), request_rng.offset, request_rng.size, coverage_policy::partial, handle);
@@ -1255,6 +1254,10 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
               }
             });
           prepared_io_slice io_slice{needed, host_buffer{std::vector<cached_chunk*>{chunk}}};
+          io_slice.hint = range_hint;
+          if (io_slice.hint.preferred_numa < 0) {
+            io_slice.hint.preferred_numa = chunk->numa_node.load(std::memory_order_relaxed);
+          }
           io_slice.on_complete = std::move(completion);
           prepared.push_back(std::move(io_slice));
           ++n_loads;
@@ -1262,6 +1265,7 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
         }
 
         prepared.emplace_back(needed, host_buffer{piece_dst});
+        prepared.back().hint = range_hint;
         ++n_misses;
       }
     }
@@ -1269,12 +1273,6 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
     bool const has_backend = !prepared.empty();
     exec::semi_future<std::size_t> result_future;
     if (has_backend) {
-      // A cache read is demand work: the caller blocks on it, so @c automatic
-      // resolves high.  Only the prefetch path stamps @c low explicitly.
-      auto const resolved = resolve_priority(priority, io_priority::high);
-      for (auto& io_slice : prepared) {
-        io_slice.priority = resolved;
-      }
       auto coordinator = std::make_shared<grouped_coordinator>(logical_bytes, 1);
       result_future    = coordinator->get_future();
       size_terminal terminal{
@@ -1349,11 +1347,12 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   io_priority priority)
 {
   if (requests.empty()) { return exec::make_semi_future<std::size_t>(0); }
-  // One per-device legacy retirement lane, even in a PTDS-built library.
+  // Pin null to legacy semantics before the read crosses a thread boundary.
   if (stream.get() == nullptr) { stream = ::cuda::stream_ref{cudaStreamLegacy}; }
 
   bool const cache_while_reading = _io_ctx->supports_host_to_device_read();
-  auto const device_id           = rmm::get_current_cuda_device();
+  int device_id                  = -1;
+  std::optional<rmm::cuda_set_device_raii> device_guard;
 
   std::vector<cached_chunk*> pinned;
   std::vector<cached_chunk*> claimed;
@@ -1391,6 +1390,13 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
       if (raw.size() == 0) { continue; }
       if (raw.dst == nullptr) { throw std::invalid_argument("device readv destination is null"); }
       if (raw.offset() >= obj.size()) { continue; }
+      auto const owner = buffer_device(raw.dst, stream);
+      if (device_id < 0) {
+        device_id = owner;
+        device_guard.emplace(rmm::cuda_device_id{owner});
+      } else if (device_id != owner) {
+        throw std::invalid_argument("cached device read ranges must share one stream device");
+      }
       auto const request_size = std::min(raw.size(), obj.size() - raw.offset());
       if (request_size > std::numeric_limits<std::size_t>::max() - logical_bytes) {
         throw std::overflow_error("device cache read byte count overflow");
@@ -1431,14 +1437,14 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
           claimed.push_back(chunk);
           prepared_io_slice io_slice{needed,
                                      host_buffer{std::vector<cached_chunk*>{chunk}},
-                                     device_buffer{device_dst, stream, device_id.value()}};
+                                     device_buffer{device_dst, stream, device_id}};
           io_slice.on_complete = completion;
           prepared.push_back(std::move(io_slice));
           ++loads;
           continue;
         }
 
-        prepared.emplace_back(needed, device_buffer{device_dst, stream, device_id.value()});
+        prepared.emplace_back(needed, device_buffer{device_dst, stream, device_id});
         ++misses;
       }
     }
@@ -1492,7 +1498,7 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   if (has_backend) {
     auto const resolved = resolve_priority(priority, io_priority::high);
     for (auto& io_slice : prepared) {
-      io_slice.priority = resolved;
+      io_slice.hint.priority = resolved;
     }
     auto io_future = _io_ctx->host_device_readv_async_io(obj, std::move(prepared));
     // From this point the prepared-slice callbacks own every loading transition.
@@ -1555,14 +1561,9 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
                                         cucascade::cuda::device_copy_batch const& copies,
                                         std::shared_ptr<cached_copy_retirement> retirement) noexcept
 {
-  if (stream.get() == cudaStreamPerThread) {
-    // The per-thread default stream has the same handle on every thread but is
-    // a different stream on each, so it cannot share a FIFO retirement lane
-    // keyed by handle: one thread's completion would retire another thread's
-    // copies.  Retire this request by its own event, recorded here on the
-    // submitting thread, after its copies.  The event exists before any copy is
-    // enqueued, so nothing can fail between enqueuing and recording but the
-    // record itself.
+  if (stream.get() == cudaStreamPerThread || stream.get() == cudaStreamLegacy) {
+    // Default handles alias streams across threads (PTDS) or devices (legacy).
+    // Record on the submitter so another stream cannot retire these pins early.
     std::unique_ptr<cucascade::cuda::cuda_event> done;
     try {
       done = std::make_unique<cucascade::cuda::cuda_event>(cudaEventDisableTiming);
@@ -1579,7 +1580,7 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
       } catch (...) {
         status = cudaErrorUnknown;
       }
-      if (status == cudaSuccess) { status = cudaEventRecord(done->get(), cudaStreamPerThread); }
+      if (status == cudaSuccess) { status = cudaEventRecord(done->get(), stream.get()); }
       {
         std::lock_guard lock(_event_retirements_mutex);
         --_event_retirements_reserved;
@@ -1602,7 +1603,7 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
     }
     // Copies may be queued without an event to wait on: synchronize before the
     // pins go.
-    auto const sync = cudaStreamSynchronize(cudaStreamPerThread);
+    auto const sync = cudaStreamSynchronize(stream.get());
     std::ignore     = cudaGetLastError();
     retirement->finish(status == cudaSuccess ? sync : status);
     retirement->signal_published();
@@ -1879,6 +1880,9 @@ bool fs_cache::prefetch(cache_handle& handle,
         claimed_chunks.push_back(c);
         prepared.emplace_back(range{seg_lo, seg_hi - seg_lo},
                               host_buffer{std::vector<cached_chunk*>{c}});
+        prepared.back().hint.preferred_numa = c->numa_node.load(std::memory_order_relaxed);
+        if (prepared.back().hint.preferred_numa < 0)
+          prepared.back().hint.preferred_numa = req.preferred_numa;
       } else if (covered) {
         // Read state and extent together. A loading chunk belongs to another
         // IO, whose completion this prefetch does not observe. Never promote
@@ -1924,8 +1928,8 @@ bool fs_cache::prefetch(cache_handle& handle,
         (*done_owner)({ok, resident});
       }};
     for (auto& slice : prepared) {
-      slice.on_complete = completion;
-      slice.priority    = io_priority::low;
+      slice.on_complete   = completion;
+      slice.hint.priority = io_priority::low;
     }
   } catch (...) {
     return fail_setup();

@@ -145,11 +145,12 @@ bool datasource::is_device_read_preferred(size_t) const { return _io_ctx->suppor
 
 size_t datasource::host_read(size_t offset, size_t size, uint8_t* dst)
 {
-  if (uses_fs_cache()) {
-    auto* cache = _io_ctx->cache();
-    return cache->host_read(*_io_object, offset, size, dst, &_prefetch_handle);
-  }
-  return std::move(_io_ctx->host_read_async_io(*_io_object, offset, size, dst)).get();
+  return host_read(offset, size, dst, {});
+}
+
+size_t datasource::host_read(size_t offset, size_t size, uint8_t* dst, io_req_hint hint)
+{
+  return _io_ctx->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle, hint).get();
 }
 
 std::unique_ptr<cudf::io::datasource::buffer> datasource::host_read(size_t offset, size_t size)
@@ -162,12 +163,16 @@ std::unique_ptr<cudf::io::datasource::buffer> datasource::host_read(size_t offse
 
 std::future<size_t> datasource::host_read_async(size_t offset, size_t size, uint8_t* dst)
 {
+  return host_read_async(offset, size, dst, {});
+}
+
+std::future<size_t> datasource::host_read_async(size_t offset,
+                                                size_t size,
+                                                uint8_t* dst,
+                                                io_req_hint hint)
+{
   return bridge_semi_to_std([&] {
-    if (uses_fs_cache()) {
-      auto* cache = _io_ctx->cache();
-      return cache->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle);
-    }
-    return _io_ctx->host_read_async_io(*_io_object, offset, size, dst);
+    return _io_ctx->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle, hint);
   });
 }
 
@@ -237,14 +242,14 @@ std::future<size_t> datasource::device_read_ranges_async(std::span<const slice> 
 }
 
 std::future<size_t> datasource::host_read_ranges_async(std::span<const slice> ranges,
-                                                       io_priority priority)
+                                                       io_req_hint hint)
 {
   return bridge_semi_to_std([&] {
     if (uses_fs_cache()) {
       auto* cache = _io_ctx->cache();
-      return cache->host_read_ranges_async(*_io_object, ranges, &_prefetch_handle, priority);
+      return cache->host_read_ranges_async(*_io_object, ranges, &_prefetch_handle, hint);
     }
-    return _io_ctx->host_readv_async_io(*_io_object, ranges, priority);
+    return _io_ctx->host_readv_async_io(*_io_object, ranges, hint);
   });
 }
 

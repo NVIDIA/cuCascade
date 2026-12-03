@@ -144,10 +144,23 @@ runnable (`epoll_pwait2` over the wake-up eventfd, the retry timerfd and the rin
 
 ## Pool size and placement
 
-`rest_n_reactors` is a total. `0` sizes the pool from the egress NIC (`rest.interface`, else the
-default route): when its queue IRQs are steered to a strict subset of its NUMA node's cores, one
-reactor per IRQ CPU, each pinned to it (`pin_to_irq_cpus`) before it creates its ring; otherwise 2,
-unpinned. `fan_out` (2) is the number of least-backlogged reactors one read is split across.
+`rest_n_reactors` is the number of reactors per served GPU (default 2).
+For example, setting 1 creates four reactors for four GPUs, two local to each
+NUMA node when the GPUs are evenly split across two nodes. Zero uses the egress
+NIC's steered IRQ CPU count, with a fallback of two workers for the pool and
+a minimum of one worker per served GPU. The datasource factory supplies the
+GPUs in its memory reservation manager. A worker selects its GPU at startup and
+reuses events on that device. It prefers the GPU's NUMA CPUs, with an IRQ pin
+when the planned IRQ CPU belongs to that mask.
+
+Device slices fan out within their GPU's workers. Host reads can set queue
+priority and a preferred NUMA node together in `io_req_hint`. Unhinted host
+reads use the cache chunk's node when known, then the submitting thread's node. A remote worker becomes eligible when the
+best local backlog exceeds 8 MiB plus four times its queued bytes. Unknown
+locality uses ordinary backlog ranking. `fan_out` (default 2) bounds the number
+of eligible workers used per group. REST, io_uring, and cuFile each accept
+`config.workers`, a list of CPU masks, nice values, and scheduling policies and
+priorities applied in reactor order. Short lists repeat.
 
 Pinning does not change a reactor's priority. `raise_reactor_priority` (off by default) opts in to
 raising each pinned reactor to the highest priority the process may set: `SCHED_FIFO` at the top

@@ -980,14 +980,15 @@ struct cufile_reactor::trace_state : trace::stats {};
 
 // ---- cufile_reactor --------------------------------------------------------
 
-cufile_reactor::cufile_reactor(config cfg, int device, std::vector<int> cpus)
+cufile_reactor::cufile_reactor(config cfg, int device, std::vector<int> cpus, std::size_t index)
   : _config(std::move(cfg)),
     _device(device),
+    _features(worker_features(_config.workers, index)),
     _cpus(std::move(cpus)),
     // Host-only (no staging) and pinned next to the lanes; it never touches the GPU.
     _host(std::make_shared<uring::uring_reactor::reactor_context>(uring::config{}, nullptr),
           "cf-g" + std::to_string(device) + "-host",
-          uring::reactor_placement{-1, _cpus}),
+          uring::reactor_placement{-1, _cpus, affinity_for_device(device).numa_node, _features}),
     _gates(std::make_unique<gate_pool>()),
     _readers(std::make_unique<lane_set>()),
     _writers(std::make_unique<lane_set>()),
@@ -1042,9 +1043,7 @@ void cufile_reactor::start()
     _completer->thread = std::thread([this, startup] {
       std::ignore =
         exec::thread_util::set_current_thread_name("cf-g" + std::to_string(_device) + "-cp");
-      if (!_cpus.empty() && !exec::thread_util::narrow_current_thread_affinity(_cpus)) {
-        CUCASCADE_LOG_WARN("cufile_reactor: cannot pin the completion thread to its CPUs");
-      }
+      _features.apply(_cpus);
       // Its polls sleep for microseconds: do not let the kernel stretch them by the default 50 us.
       std::ignore = prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
       lane_owner  = this;
@@ -1062,9 +1061,7 @@ void cufile_reactor::start()
         set->lanes[i]->thread =
           std::thread([this, set, startup, self = set->lanes[i].get(), name = std::move(name)] {
             std::ignore = exec::thread_util::set_current_thread_name(name);
-            if (!_cpus.empty() && !exec::thread_util::narrow_current_thread_affinity(_cpus)) {
-              CUCASCADE_LOG_WARN("cufile_reactor {}: cannot pin the lane to its CPUs", name);
-            }
+            _features.apply(_cpus);
             lane_owner = this;
             // Once: every cuFile call, copy and event of the lane is on this GPU.
             if (startup->select_device(_device)) { run(*set, *self); }
@@ -1156,6 +1153,10 @@ cufile_reactor::gauges cufile_reactor::get_gauges() const noexcept
 void cufile_reactor::enqueue(std::unique_ptr<grouped_io_request> request) noexcept
 {
   if (request == nullptr || request->empty()) { return; }
+  if (!request->targets_device(_device)) {
+    request->cancel_remaining(std::make_error_code(std::errc::invalid_argument));
+    return;
+  }
   if (!request->front().has_device_request()) {
     _host.enqueue(std::move(request));
     return;

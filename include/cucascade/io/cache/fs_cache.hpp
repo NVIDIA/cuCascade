@@ -339,25 +339,43 @@ class fs_cache {
   /// outside the cache.
   [[nodiscard]] std::size_t chunk_size() const noexcept { return _chunk_size; }
 
-  // @p priority on the reads below is the reactor queue tier for whatever the
-  // cache cannot serve itself (see @ref io_priority); @c automatic resolves to
-  // high for every form (these are demand reads).  Only the cache's own
-  // prefetch runs low.
+  // The priority selects the reactor queue for ranges the cache must fetch.
+  // Demand reads default to high and prefetch uses low. Host reads also carry
+  // a preferred NUMA node for dispatching each range.
 
   [[nodiscard]] std::size_t host_read(const io_object& obj,
                                       size_t offset,
                                       size_t size,
                                       uint8_t* dst,
                                       cache_handle* handle = nullptr,
-                                      io_priority priority = io_priority::automatic);
+                                      io_req_hint hint     = {});
 
-  [[nodiscard]] exec::semi_future<std::size_t> host_read_async(
-    const io_object& obj,
-    size_t offset,
-    size_t size,
-    uint8_t* dst,
-    cache_handle* handle = nullptr,
-    io_priority priority = io_priority::automatic);
+  [[nodiscard]] std::size_t host_read(const io_object& obj,
+                                      size_t offset,
+                                      size_t size,
+                                      uint8_t* dst,
+                                      cache_handle* handle,
+                                      io_priority priority)
+  {
+    return host_read(obj, offset, size, dst, handle, io_req_hint{.priority = priority});
+  }
+
+  [[nodiscard]] exec::semi_future<std::size_t> host_read_async(const io_object& obj,
+                                                               size_t offset,
+                                                               size_t size,
+                                                               uint8_t* dst,
+                                                               cache_handle* handle = nullptr,
+                                                               io_req_hint hint     = {});
+
+  [[nodiscard]] exec::semi_future<std::size_t> host_read_async(const io_object& obj,
+                                                               size_t offset,
+                                                               size_t size,
+                                                               uint8_t* dst,
+                                                               cache_handle* handle,
+                                                               io_priority priority)
+  {
+    return host_read_async(obj, offset, size, dst, handle, io_req_hint{.priority = priority});
+  }
 
   [[nodiscard]] exec::semi_future<std::size_t> device_read_async(
     const io_object& obj,
@@ -388,7 +406,15 @@ class fs_cache {
     const io_object& obj,
     std::span<const slice> slices,
     cache_handle* handle = nullptr,
-    io_priority priority = io_priority::automatic);
+    io_req_hint hint     = {});
+
+  [[nodiscard]] exec::semi_future<std::size_t> host_read_ranges_async(const io_object& obj,
+                                                                      std::span<const slice> slices,
+                                                                      cache_handle* handle,
+                                                                      io_priority priority)
+  {
+    return host_read_ranges_async(obj, slices, handle, io_req_hint{.priority = priority});
+  }
 
   /// Issue prefetch IO for @p handle's request.  @p on_done fires exactly once
   /// with the outcome — inline when no IO is issued, otherwise from the IO
@@ -790,7 +816,7 @@ class fs_cache {
   /// future can settle even when no later cache operation arrives to drain it.
   /// Declared before the waiters so their threads stop before its destructor.
   exec::cuda_event_completion_poll _completion_poll;
-  /// Cache-hit retirements tracked by their own event (per-thread default
+  /// Cache-hit retirements tracked by their own event (per-thread or legacy default
   /// stream; see retire_pins_after_stream), polled by every waiter.  Room for an
   /// entry is reserved before its copies are enqueued, so adding it never throws.
   std::mutex _event_retirements_mutex;

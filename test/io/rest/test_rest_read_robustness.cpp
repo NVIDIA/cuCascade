@@ -136,13 +136,14 @@ read_fixture make_ioctx(loopback_range_server const& server,
 template <typename Predicate>
 transport_stats wait_for_stats(probed_ioctx const& ioctx,
                                Predicate ready,
-                               std::chrono::milliseconds timeout = 5s)
+                               std::chrono::milliseconds timeout = 5s,
+                               std::size_t worker                = 0)
 {
   auto const deadline = std::chrono::steady_clock::now() + timeout;
-  auto stats          = ioctx.reactor_stats();
+  auto stats          = ioctx.reactor_stats(worker);
   while (!ready(stats) && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(20ms);
-    stats = ioctx.reactor_stats();
+    stats = ioctx.reactor_stats(worker);
   }
   return stats;
 }
@@ -966,15 +967,15 @@ TEST_CASE("rest device reads on a null stream order after the legacy default str
   REQUIRE(cudaFree(destination) == cudaSuccess);
 }
 
-TEST_CASE("rest device reads land on every GPU", "[rest][e2e][gpu][multi_gpu]")
+TEST_CASE("rest device reads land on every GPU", "[rest][e2e][gpu][multi_gpu][multi-device]")
 {
   int devices = 0;
   if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) {
     std::ignore = cudaGetLastError();
     SKIP("requires a CUDA device");
   }
-  // One read per device, all in flight at once from the same reactor: each copy, its event and
-  // its staging run with the destination's device current, whatever the worker's own device.
+  // One in-flight read per device. Submit from a different current device so the
+  // buffer's GPU determines which worker owns the staging copy and its event.
   constexpr std::size_t block_size = 1UL << 20;
   constexpr std::size_t capacity   = 64UL << 20;
   cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
@@ -983,7 +984,8 @@ TEST_CASE("rest device reads land on every GPU", "[rest][e2e][gpu][multi_gpu]")
   auto payload = rest_test_payload((5UL << 20) + 333);
   loopback_range_server server(payload);
   auto cfg = rest_contract_config();
-  auto fx  = make_ioctx(server, cfg, &mr);
+  cfg.devices.clear();  // Serve every visible GPU.
+  auto fx = make_ioctx(server, cfg, &mr);
   rest_shutdown_guard cleanup{*fx.ioctx};
   auto object = fx.ioctx->open_io_object("s3://gpus-bucket/object.bin", payload.size());
 
@@ -998,6 +1000,7 @@ TEST_CASE("rest device reads land on every GPU", "[rest][e2e][gpu][multi_gpu]")
     REQUIRE(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking) == cudaSuccess);
     REQUIRE(cudaMalloc(&destinations[i], payload.size()) == cudaSuccess);
     REQUIRE(cudaMemset(destinations[i], 0, payload.size()) == cudaSuccess);
+    REQUIRE(cudaSetDevice(previous) == cudaSuccess);
     futures.push_back(fx.ioctx->device_read_async_io(*object,
                                                      0,
                                                      payload.size(),
@@ -1014,6 +1017,10 @@ TEST_CASE("rest device reads land on every GPU", "[rest][e2e][gpu][multi_gpu]")
     REQUIRE(cudaSetDevice(d) == cudaSuccess);
     REQUIRE(cudaStreamSynchronize(streams[i]) == cudaSuccess);
     require_rest_bytes_equal(device_bytes_elsewhere(destinations[i], payload.size()), payload);
+    auto const stats =
+      wait_for_stats(*fx.ioctx, [](auto const& state) { return state.h2d_copies > 0; }, 5s, i);
+    CHECK(stats.h2d_copies > 0);
+    CHECK(stats.failures == 0);
     REQUIRE(cudaFree(destinations[i]) == cudaSuccess);
     REQUIRE(cudaStreamDestroy(streams[i]) == cudaSuccess);
   }

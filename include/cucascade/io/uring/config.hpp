@@ -18,9 +18,11 @@
 
 #pragma once
 
+#include <cucascade/io/reactor_affinity.hpp>
 #include <cucascade/io/types.hpp>
 
 #include <cstddef>
+#include <vector>
 
 namespace cucascade::io::uring {
 
@@ -105,6 +107,8 @@ struct config {
   /// A local read is a syscall against NVMe, so bridging is only worth it when
   /// the bridged bytes are cheaper than the extra request -- one page.
   [[nodiscard]] std::size_t merge_gap_size() const noexcept { return io::IO_BLOCK_SIZE; }
+  /// Worker settings in reactor order, repeated cyclically when the pool is larger.
+  std::vector<reactor_thread_features> workers{};
 };
 
 }  // namespace cucascade::io::uring

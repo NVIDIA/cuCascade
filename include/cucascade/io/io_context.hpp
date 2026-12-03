@@ -344,20 +344,40 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   // @c automatic, every read goes high (demand); only an explicit @c low
   // goes low.  A backend without tiered queues ignores it.
 
+  /// Host reads use @p hint for queue priority and NUMA locality.
   size_t host_read(const io_object& obj,
                    size_t offset,
                    size_t size,
                    uint8_t* dst,
                    cache::cache_handle* handle = nullptr,
-                   io_priority priority        = io_priority::automatic);
+                   io_req_hint hint            = {});
 
-  [[nodiscard]] exec::semi_future<size_t> host_read_async(
-    const io_object& obj,
-    size_t offset,
-    size_t size,
-    uint8_t* dst,
-    cache::cache_handle* handle = nullptr,
-    io_priority priority        = io_priority::automatic);
+  size_t host_read(const io_object& obj,
+                   size_t offset,
+                   size_t size,
+                   uint8_t* dst,
+                   cache::cache_handle* handle,
+                   io_priority priority)
+  {
+    return host_read(obj, offset, size, dst, handle, io_req_hint{.priority = priority});
+  }
+
+  [[nodiscard]] exec::semi_future<size_t> host_read_async(const io_object& obj,
+                                                          size_t offset,
+                                                          size_t size,
+                                                          uint8_t* dst,
+                                                          cache::cache_handle* handle = nullptr,
+                                                          io_req_hint hint            = {});
+
+  [[nodiscard]] exec::semi_future<size_t> host_read_async(const io_object& obj,
+                                                          size_t offset,
+                                                          size_t size,
+                                                          uint8_t* dst,
+                                                          cache::cache_handle* handle,
+                                                          io_priority priority)
+  {
+    return host_read_async(obj, offset, size, dst, handle, io_req_hint{.priority = priority});
+  }
 
   [[nodiscard]] exec::semi_future<size_t> device_read_async(
     const io_object& obj,
@@ -480,12 +500,23 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
 
   virtual size_t host_read_io(const io_object& obj, size_t offset, size_t size, uint8_t* dst) = 0;
 
+  /// Locality-aware synchronous read. Backends without placement can ignore the hint.
+  virtual size_t host_read_io(
+    const io_object& obj, size_t offset, size_t size, uint8_t* dst, io_req_hint /*hint*/)
+  {
+    return host_read_io(obj, offset, size, dst);
+  }
+
   virtual exec::semi_future<size_t> host_read_async_io(
     const io_object& obj,
     size_t offset,
     size_t size,
     uint8_t* dst,
     io_priority priority = io_priority::automatic) noexcept;
+
+  /// Submit a scalar host read with an explicit scheduling hint.
+  exec::semi_future<size_t> host_read_async_io(
+    const io_object& obj, size_t offset, size_t size, uint8_t* dst, io_req_hint hint) noexcept;
 
   virtual exec::semi_future<size_t> device_read_async_io(
     const io_object& obj,
@@ -499,6 +530,11 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
     const io_object& obj,
     std::span<const slice> slices,
     io_priority priority = io_priority::automatic) noexcept;
+
+  /// Per-range NUMA overrides take precedence over the request's default.
+  exec::semi_future<size_t> host_readv_async_io(const io_object& obj,
+                                                std::span<const slice> slices,
+                                                io_req_hint hint) noexcept;
 
   /// Read every slice of @p slices into its device destination, ordered after
   /// the work queued on @p stream before the call. A null @p stream is the
@@ -604,6 +640,10 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   std::shared_ptr<cache::metadata_store> _metadata_store{std::make_shared<cache::metadata_store>()};
 
  private:
+  exec::semi_future<size_t> submit_host_readv(const io_object& obj,
+                                              std::span<const slice> slices,
+                                              io_req_hint hint) noexcept;
+
   /// Shared body of the asynchronous write forms: validate, build the write
   /// slices, invalidate the object's path, dispatch to @ref mixed_writev_async_io
   /// and invalidate again once the write settled.

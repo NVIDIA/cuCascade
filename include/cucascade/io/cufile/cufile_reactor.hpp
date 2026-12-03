@@ -165,11 +165,17 @@ class cufile_reactor {
   /// CPUs of the GPU's NUMA node) they inherit; none, or empty, leaves them unpinned.
   /// @throws std::invalid_argument for no lanes, or a lane size that is not a
   ///         positive multiple of the write granule.
-  cufile_reactor(config cfg, int device, std::vector<int> cpus = {});
+  cufile_reactor(config cfg, int device, std::vector<int> cpus = {}, std::size_t index = 0);
   ~cufile_reactor();
 
   cufile_reactor(cufile_reactor const&)            = delete;
   cufile_reactor& operator=(cufile_reactor const&) = delete;
+
+  /// Fixed GPU and NUMA node of this reactor's lanes.
+  [[nodiscard]] reactor_affinity affinity() const noexcept
+  {
+    return {_device, _host.affinity().numa_node};
+  }
 
   [[nodiscard]] config const& get_config() const noexcept { return _config; }
 
@@ -293,6 +299,7 @@ class cufile_reactor {
 
   config _config;
   int _device;
+  reactor_thread_features _features;
   std::vector<int> _cpus;
   uring::uring_reactor _host;
   std::shared_ptr<device_arena> _arena;

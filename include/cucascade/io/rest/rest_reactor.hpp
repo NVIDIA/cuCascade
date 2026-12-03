@@ -416,6 +416,12 @@ class rest_reactor {
   /// clamped to legal values).  templated_ioctx reads its own _config from here
   /// so the config lives in one place — the context — rather than being passed
   /// in separately.
+  /// Fixed GPU and NUMA node of this worker.
+  [[nodiscard]] reactor_affinity affinity() const noexcept
+  {
+    return {_affinity.device, _worker_node.load(std::memory_order_relaxed)};
+  }
+
   [[nodiscard]] const reactor_config_type& get_config() const noexcept { return _config; }
 
   /// Staging block size, taken from the context's host resource (0 when the
@@ -468,7 +474,8 @@ class rest_reactor {
 
   /// Synchronous host read: served from the footer stash when it covers the range, else a
   /// ranged GET through the worker.  Blocks the caller.
-  size_t host_read(const io_object_type& file, size_t offset, size_t size, uint8_t* dst);
+  size_t host_read(
+    const io_object_type& file, size_t offset, size_t size, uint8_t* dst, io_req_hint hint = {});
 
   /// Ask the worker to make its connection pool hot against @p bucket before any read needs
   /// it.  Returns immediately: the worker issues, at the top of its next pass, one
@@ -605,6 +612,10 @@ class rest_reactor {
   std::shared_ptr<detail::pool_placement const> _placement;
   // io-wq affinity of the worker's ring, set by the placement (empty = inherit).
   std::vector<int> _iowq_cpus;
+  reactor_affinity _affinity;
+  std::atomic<int> _worker_node{-1};
+  reactor_thread_features _features;
+  std::vector<int> _local_cpus;
 
   // The worker's queues and wake-up fd (shared with a private helper's layout).
   std::unique_ptr<intake> _intake;

@@ -120,7 +120,7 @@ factory_type make_cufile_ioctx_factory()
 {
   return [](const io_config& config) -> std::shared_ptr<ioctx> {
     try {
-      return std::make_shared<cufile::cufile_ioctx>(config.cufile);
+      return std::make_shared<cufile::cufile_ioctx>(config.cufile, config.cufile_n_reactors);
     } catch (const std::exception& e) {
       CUCASCADE_LOG_ERROR("make_cufile_ioctx_factory: construction failed: {}", e.what());
       return nullptr;
@@ -140,12 +140,10 @@ factory_type make_uring_ioctx_factory(
           "make_uring_ioctx_factory: no HOST-tier memory resource for the reactor staging");
         return nullptr;
       }
-      // With GPUs: the read reactors spread over the GPUs, plus a write reactor
-      // each, placed on the GPU's NUMA node.
+      // A GPU's workers share its NUMA-local staging resource.
       if (auto const groups = uring_device_groups(reservation_manager, config.uring, host_mr);
           !groups.empty()) {
-        auto const readers = std::max<std::size_t>(1, config.uring_n_reactors / groups.size());
-        return std::make_shared<uring::uring_ioctx>(groups, readers);
+        return std::make_shared<uring::uring_ioctx>(groups, config.uring_n_reactors);
       }
       // One reactor_context shares config and the pinned staging resource.
       auto ctx = std::make_shared<uring::uring_reactor::reactor_context>(config.uring, host_mr);
@@ -171,6 +169,11 @@ factory_type make_rest_ioctx_factory(
       }
       auto* host_mr = first_host_resource(reservation_manager);
       auto rest_cfg = config.rest;
+      if (rest_cfg.devices.empty()) {
+        auto const spaces = reservation_manager.get_memory_spaces_for_tier(memory::Tier::GPU);
+        for (auto const* space : spaces)
+          rest_cfg.devices.push_back(space->get_device_id());
+      }
       // The object store owns the endpoint and its TLS trust; the reactor's
       // TLS connections must verify against the same CA bundle / policy the authorizer
       // presigns for, so source these from object_store rather than rest config.

@@ -248,7 +248,9 @@ class write_context {
                          bool start                       = true)
     : _mr{0, _upstream, capacity, capacity, block_size, 64, 0},
       _ctx{std::make_shared<uring_ioctx>(
-        n_reactors, std::make_shared<uring_reactor::reactor_context>(cfg, &_mr))}
+        std::vector<uring_ioctx::device_group>{
+          {0, {}, std::make_shared<uring_reactor::reactor_context>(cfg, &_mr)}},
+        n_reactors)}
   {
     if (start) _ctx->start();
   }
@@ -1564,7 +1566,8 @@ TEST_CASE("uring host-only reactors serve host I/O without staging", "[io][uring
   ctx.shutdown();
 }
 
-TEST_CASE("uring per-GPU pool separates the reads and the writes of a GPU", "[io][uring][per_gpu]")
+TEST_CASE("uring per-GPU pool serves reads and writes on one reactor per GPU",
+          "[io][uring][per_gpu]")
 {
   cpu_set_t allowed;
   CPU_ZERO(&allowed);
@@ -1578,7 +1581,7 @@ TEST_CASE("uring per-GPU pool separates the reads and the writes of a GPU", "[io
   uring_ioctx ctx{std::vector<uring_ioctx::device_group>{{0, {cpu}, staging.context()}}};
   ctx.start();
   using counts = std::vector<std::uint64_t>;
-  REQUIRE(requests_started(ctx) == counts{0, 0});
+  REQUIRE(requests_started(ctx) == counts{0});
   CHECK(affinity_of_thread("ur-g0-r0_worker") == std::vector<int>{cpu});
 
   cuda_stream stream;
@@ -1589,27 +1592,58 @@ TEST_CASE("uring per-GPU pool separates the reads and the writes of a GPU", "[io
   auto const device_data = pattern(size, 401);
   device_bytes device_source{device_data};
 
-  // Reactor 1 writes ...
   CHECK(ctx.host_write_async(*writer, 0, size, host_data.data()).get() == size);
-  CHECK(requests_started(ctx) == counts{0, 1});
-  CHECK(affinity_of_thread("ur-g0-wr_worker") == std::vector<int>{cpu});
+  CHECK(requests_started(ctx) == counts{1});
   CHECK(ctx.device_write_async(*writer, size, size, device_source.get(), stream.ref()).get() ==
         size);
-  CHECK(requests_started(ctx) == counts{0, 2});
+  CHECK(requests_started(ctx) == counts{2});
   ctx.flush_async(*writer).get();
-  CHECK(requests_started(ctx) == counts{0, 3});
+  CHECK(requests_started(ctx) == counts{3});
 
-  // ... and reactor 0 reads.
   auto reader = ctx.open_io_object(path.str());
   std::vector<std::uint8_t> host_out(size);
   CHECK(ctx.host_read_async_io(*reader, 0, size, host_out.data()).get() == size);
-  CHECK(requests_started(ctx) == counts{1, 3});
+  CHECK(requests_started(ctx) == counts{4});
   CHECK(host_out == host_data);
   device_bytes device_out{std::vector<std::uint8_t>(size)};
   CHECK(ctx.device_read_async_io(*reader, size, size, device_out.get(), stream.ref()).get() ==
         size);
-  CHECK(requests_started(ctx) == counts{2, 3});
+  CHECK(requests_started(ctx) == counts{5});
   CHECK(host_copy_of(device_out, size) == device_data);
+  ctx.shutdown();
+}
+
+TEST_CASE("uring applies the configured worker profile on every worker of a GPU",
+          "[io][uring][reactor_affinity]")
+{
+  namespace tu    = cucascade::exec::thread_util;
+  auto const cpus = tu::get_current_thread_affinity();
+  REQUIRE_FALSE(cpus.empty());
+  auto const nice = tu::get_current_thread_niceness();
+  REQUIRE(nice.has_value());
+  int const target = std::min(*nice + 1, 19);
+
+  cucascade::io::uring::config cfg;
+  cfg.workers = {{{cpus.front()}, target, tu::scheduling_info{tu::scheduling_policy::batch, 0}}};
+  auto group  = std::make_shared<uring_reactor::reactor_context>(cfg, nullptr);
+  uring_ioctx ctx{std::vector<uring_ioctx::device_group>{{0, {}, group}}, 2};
+  ctx.start();
+  scratch_path path;
+  auto file = ctx.open_io_object_for_write(path.str());
+  std::uint8_t value{};
+  CHECK(ctx.host_write_async(*file, 0, 1, &value).get(std::chrono::seconds{5}) == 1);
+  for (auto const* name : {"ur-g0-r0_worker", "ur-g0-r1_worker"}) {
+    CHECK(affinity_of_thread(name) == std::vector<int>{cpus.front()});
+    for (auto const& task : std::filesystem::directory_iterator("/proc/self/task")) {
+      std::ifstream in(task.path() / "comm");
+      std::string comm;
+      std::getline(in, comm);
+      if (comm != name) continue;
+      auto const tid = std::stoi(task.path().filename().string());
+      CHECK(::sched_getscheduler(tid) == SCHED_BATCH);
+      CHECK(::getpriority(PRIO_PROCESS, static_cast<id_t>(tid)) == target);
+    }
+  }
   ctx.shutdown();
 }
 
@@ -1653,7 +1687,7 @@ TEST_CASE("uring per-GPU pool rejects groups it cannot serve", "[io][uring][per_
     std::invalid_argument);
 }
 
-TEST_CASE("uring per-GPU pool starts a write reactor with its first write", "[io][uring][per_gpu]")
+TEST_CASE("uring per-GPU pool reuses read staging for writes", "[io][uring][per_gpu]")
 {
   staging_resource staging;
   auto const pinned = [&] { return staging.mr.get_total_allocated_bytes(); };
@@ -1666,12 +1700,12 @@ TEST_CASE("uring per-GPU pool starts a write reactor with its first write", "[io
   scratch_path path;
   auto writer     = ctx.open_io_object_for_write(path.str());
   auto const data = pattern(MiB, 410);
-  CHECK(pinned() == reading);  // nothing for the writer yet
+  CHECK(pinned() == reading);
 
-  SECTION("which reserves the writer's staging")
+  SECTION("a write reuses the configured worker")
   {
     CHECK(ctx.host_write_async(*writer, 0, data.size(), data.data()).get() == data.size());
-    CHECK(pinned() == reading + (reading - idle));
+    CHECK(pinned() == reading);
     CHECK(read_back(ctx, path.str()) == data);
     ctx.shutdown();
   }
@@ -1690,7 +1724,7 @@ TEST_CASE("uring per-GPU pool spreads the reads of a GPU over its read reactors"
   uring_ioctx ctx{std::vector<uring_ioctx::device_group>{{0, {}, staging.context()}}, 3};
   ctx.start();
   using counts = std::vector<std::uint64_t>;
-  REQUIRE(requests_started(ctx) == counts{0, 0, 0, 0});  // three readers, then the writer
+  REQUIRE(requests_started(ctx) == counts{0, 0, 0});
 
   cuda_stream stream;
   scratch_path path;
@@ -1698,7 +1732,7 @@ TEST_CASE("uring per-GPU pool spreads the reads of a GPU over its read reactors"
   auto const size = MiB + 3;
   auto const data = pattern(size, 420);
   CHECK(ctx.host_write_async(*writer, 0, size, data.data()).get() == size);
-  CHECK(requests_started(ctx) == counts{0, 0, 0, 1});
+  CHECK(requests_started(ctx) == counts{1, 0, 0});
 
   auto reader = ctx.open_io_object(path.str());
   for (int i = 0; i < 6; ++i) {
@@ -1707,7 +1741,7 @@ TEST_CASE("uring per-GPU pool spreads the reads of a GPU over its read reactors"
     CHECK(host_copy_of(out, size) == data);
   }
   // Idle readers tie on backlog, so the rotation serves them in turn.
-  CHECK(requests_started(ctx) == counts{2, 2, 2, 1});
+  CHECK(requests_started(ctx) == counts{3, 2, 2});
   ctx.shutdown();
 }
 
@@ -1751,8 +1785,7 @@ TEST_CASE("a uring context that was shut down can be started again", "[io][uring
   }
 }
 
-TEST_CASE("the uring factory spreads uring_n_reactors read reactors over the GPUs",
-          "[io][uring][per_gpu]")
+TEST_CASE("the uring factory creates uring_n_reactors workers per GPU", "[io][uring][per_gpu]")
 {
   cucascade::memory::gpu_memory_space_config gpu;
   gpu.device_id       = 0;
@@ -1775,8 +1808,7 @@ TEST_CASE("the uring factory spreads uring_n_reactors read reactors over the GPU
   auto context = std::dynamic_pointer_cast<uring_ioctx>(
     cucascade::io::make_uring_ioctx_factory(manager)(cucascade::io::io_config{}));
   REQUIRE(context != nullptr);
-  // One GPU: io_config's four reactors read for it, plus its write reactor.
-  CHECK(context->reactor_gauges().size() == 5);
+  CHECK(context->reactor_gauges().size() == cucascade::io::io_config{}.uring_n_reactors);
 }
 
 TEST_CASE("uring per-GPU pool sends a device request to the reactors of its GPU",
@@ -1806,21 +1838,22 @@ TEST_CASE("uring per-GPU pool sends a device request to the reactors of its GPU"
               *writer, static_cast<std::size_t>(gpu) * size, size, source.get(), stream.ref())
             .get() == size);
   }
-  // Reactors 2i and 2i + 1 read and write for GPU i (one reader per GPU).
-  CHECK(requests_started(ctx) == counts{0, 1, 0, 1});
+  CHECK(requests_started(ctx) == counts{1, 1});
 
   auto reader = ctx.open_io_object(path.str());
   for (int gpu = 0; gpu < 2; ++gpu) {
     REQUIRE(cudaSetDevice(gpu) == cudaSuccess);
     device_bytes out{std::vector<std::uint8_t>(size)};
     cuda_stream stream;
+    REQUIRE(cudaSetDevice(1 - gpu) == cudaSuccess);
     CHECK(ctx
             .device_read_async_io(
               *reader, static_cast<std::size_t>(gpu) * size, size, out.get(), stream.ref())
             .get() == size);
+    REQUIRE(cudaSetDevice(gpu) == cudaSuccess);
     CHECK(host_copy_of(out, size) == written[static_cast<std::size_t>(gpu)]);
   }
-  CHECK(requests_started(ctx) == counts{1, 1, 1, 1});
+  CHECK(requests_started(ctx) == counts{2, 2});
   REQUIRE(cudaSetDevice(0) == cudaSuccess);
   ctx.shutdown();
 }
