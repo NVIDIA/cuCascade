@@ -333,6 +333,11 @@ class uring_reactor {
   void interrupt();
   void shutdown();
 
+  /// Fail every later request with @p error, as a failed setup does, until the
+  /// next start().  The pool calls this on each of its reactors, after shutting
+  /// them down, when another reactor of the pool fails to start.
+  void reject_requests(std::exception_ptr error) noexcept;
+
   /// Synchronous buffered host read (pread on @p fd).  Blocks the caller.
   size_t host_read(const io_object_type& file, size_t offset, size_t size, uint8_t* dst);
 

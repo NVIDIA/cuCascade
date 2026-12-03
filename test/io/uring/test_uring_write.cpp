@@ -1436,7 +1436,9 @@ TEST_CASE("uring a reactor that cannot set up io_uring fails start and every req
   }
 
   block_io_uring_setup();
-  write_context ctx{1, cucascade::io::uring::config{}, false};
+  // Several reactors even on one GPU: start() stops at the first failure, and
+  // requests routed to the reactors after it must still report why.
+  write_context ctx{2, cucascade::io::uring::config{}, false};
   scratch_path path;
   path.fill(pattern(4096, 50));
   try {
