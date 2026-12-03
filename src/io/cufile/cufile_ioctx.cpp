@@ -85,44 +85,27 @@ std::vector<int> served_devices(config const& cfg)
   return devices;
 }
 
-std::vector<std::unique_ptr<cufile_reactor>> make_device_reactors(config const& cfg)
+std::vector<std::unique_ptr<cufile_reactor>> make_device_reactors(config const& cfg,
+                                                                  std::size_t reactors_per_gpu)
 {
   auto const devices = served_devices(cfg);
   if (devices.empty()) { throw std::invalid_argument("cufile_ioctx: no GPUs to serve"); }
 
-  auto const& topology = memory::process_topology();
+  auto const plan = plan_reactor_affinities(reactors_per_gpu, devices);
   std::vector<std::unique_ptr<cufile_reactor>> reactors;
-  reactors.reserve(devices.size());
-  for (int const device : devices) {
-    int numa = -1;
-    for (auto const& gpu : topology.gpus) {
-      if (static_cast<int>(gpu.id) == device) { numa = gpu.numa_node; }
-    }
-    reactors.push_back(
-      std::make_unique<cufile_reactor>(cfg, device, memory::cpus_of_numa_node(numa)));
+  reactors.reserve(plan.size());
+  for (auto const where : plan) {
+    reactors.push_back(std::make_unique<cufile_reactor>(
+      cfg, where.device, memory::cpus_of_numa_node(where.numa_node), reactors.size()));
   }
   return reactors;
 }
 
 }  // namespace
 
-cufile_ioctx::cufile_ioctx(config const& cfg)
-  : templated_ioctx<cufile_reactor>(make_device_reactors(cfg)), _devices(served_devices(cfg))
+cufile_ioctx::cufile_ioctx(config const& cfg, std::size_t reactors_per_gpu)
+  : templated_ioctx<cufile_reactor>(make_device_reactors(cfg, reactors_per_gpu))
 {
-}
-
-std::vector<cufile_reactor*> cufile_ioctx::next_reactor(io_object_type const& object,
-                                                        std::size_t n_slices,
-                                                        io_op_type type,
-                                                        int device_id)
-{
-  // Host I/O: the least-backlogged reactors.
-  if (device_id < 0) {
-    return templated_ioctx<cufile_reactor>::next_reactor(object, n_slices, type, device_id);
-  }
-  auto const it = std::find(_devices.begin(), _devices.end(), device_id);
-  if (it == _devices.end()) { return {}; }
-  return {_reactors[static_cast<std::size_t>(it - _devices.begin())].get()};
 }
 
 std::vector<cufile_reactor::gauges> cufile_ioctx::reactor_gauges() const
@@ -133,13 +116,6 @@ std::vector<cufile_reactor::gauges> cufile_ioctx::reactor_gauges() const
     out.push_back(reactor->get_gauges());
   }
   return out;
-}
-
-std::size_t cufile_ioctx::slice_class([[maybe_unused]] io_object_type const& object,
-                                      prepared_io_slice const& slice) const
-{
-  if (!slice.has_device_request()) { return 0; }
-  return static_cast<std::size_t>(slice.d_buffer.device_id + 1);
 }
 
 }  // namespace cucascade::io::cufile

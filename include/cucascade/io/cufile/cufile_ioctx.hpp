@@ -63,42 +63,27 @@ namespace cucascade::io::cufile {
                                            bool on_nvme) noexcept;
 
 /**
- * @brief cuFile / GPUDirect Storage local-disk ioctx: one @c cufile_reactor per
- *        GPU.
+ * @brief cuFile / GPUDirect Storage local-disk ioctx: a pool of @c cufile_reactor workers for each
+ * GPU.
  *
- * A device read or write goes to the reactor of its GPU -- the GPU the caller
- * names, else the submitting thread's current device -- and fails when the
- * context does not serve that GPU.  Host I/O, which has no GPU, goes to the
- * least-backlogged reactors.  Selected by @c io_backend::cufile and registered
- * from the datasource factory like the uring / rest backends.
+ * A device read or write goes to a reactor of its GPU -- the GPU the caller
+ * names, else the device of the buffer -- and fails when the
+ * context does not serve that GPU.  Host reads prefer the hinted NUMA node or the submitting
+ * thread's node.  Selected by @c io_backend::cufile and registered from the datasource factory like
+ * the uring / rest backends.
  */
 class cufile_ioctx final : public templated_ioctx<cufile_reactor> {
  public:
-  /// A reactor for every GPU of @c cfg.devices (every visible GPU when empty),
-  /// its threads pinned to the CPUs of the GPU's NUMA node (those they inherit) when that is
-  /// known.
+  /// Build @p reactors_per_gpu reactors for every GPU of @c cfg.devices (every visible GPU when
+  /// empty), its threads pinned to the CPUs of the GPU's NUMA node (those they inherit) when that
+  /// is known.
   /// @throws std::invalid_argument for no GPUs, or a @p cfg the reactor rejects.
-  explicit cufile_ioctx(config const& cfg);
+  explicit cufile_ioctx(config const& cfg, std::size_t reactors_per_gpu = 1);
 
   [[nodiscard]] io_context_type type() const noexcept override { return io_context_type::cufile; }
 
-  /// One gauge snapshot per reactor (so per GPU), in reactor order.
+  /// One gauge snapshot per reactor, in reactor order.
   [[nodiscard]] std::vector<cufile_reactor::gauges> reactor_gauges() const;
-
-  std::vector<cufile_reactor*> next_reactor(io_object_type const& object,
-                                            std::size_t n_slices,
-                                            io_op_type type,
-                                            int device_id = -1) override;
-
- protected:
-  /// The slices of one request are routed per GPU, host slices apart from
-  /// device ones.
-  [[nodiscard]] std::size_t slice_class(io_object_type const& object,
-                                        prepared_io_slice const& slice) const override;
-
- private:
-  /// The GPU of each reactor, in reactor order.
-  std::vector<int> _devices;
 };
 
 }  // namespace cucascade::io::cufile

@@ -39,7 +39,7 @@ class memory_space;
 enum class disk_io_backend : std::uint8_t {
   automatic,  ///< cufile when GPUDirect Storage is really available (not compat mode), else uring
   uring,      ///< io_uring reactors; device data is staged through private pinned host memory
-  cufile,     ///< cuFile reactors (GDS), one per GPU; forced even when cuFile only runs in
+  cufile,     ///< cuFile reactors (GDS), grouped by GPU; forced even when cuFile only runs in
               ///< compatibility mode (it fails to start when libcufile is absent)
 };
 
@@ -54,7 +54,7 @@ struct disk_io_context_options {
   disk_io_backend backend{disk_io_backend::automatic};
 
   /// The io stack's own static configuration. Used: uring_n_reactors / uring for uring,
-  /// cufile for cufile. Ignored: backend (see @ref backend) and cache (the
+  /// cufile_n_reactors / cufile for cufile. Ignored: backend (see @ref backend) and cache (the
   /// DISK tier never arms a prefetching cache).
   io::io_config io{};
 
@@ -67,8 +67,8 @@ struct disk_io_context_options {
  * @brief Build and start an io context suitable for DISK memory spaces.
  *
  * The returned context owns everything it needs and is already started: the uring backend owns a
- * private pinned staging resource (uring_n_reactors x 64 MiB) that lives exactly as long as its
- * reactors. Pass it to a disk space through disk_memory_space_config::io_context,
+ * private pinned staging resource (64 MiB per reactor across all served GPUs) that lives exactly as
+ * long as its reactors. Pass it to a disk space through disk_memory_space_config::io_context,
  * reservation_manager_configurator::set_disk_mounting_point() or memory_space::set_io_context().
  * One context may serve any number of disk spaces.
  *

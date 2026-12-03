@@ -11,14 +11,14 @@ It is tuned for Parquet scans: 1–8 MB column chunks at arbitrary file offsets,
 read into RMM-allocated buffers, from IBM Storage Scale (GPFS) over RDMA or
 from local NVMe.
 
-The whole backend is `cufile_reactor` (one per GPU), `cufile_ioctx` (routes a
+The whole backend is `cufile_reactor` (one per GPU by default), `cufile_ioctx` (routes a
 request to its GPU's reactor) and `cufile_api` (the `dlopen`ed entry points):
 `include/cucascade/io/cufile/` and `src/io/cufile/`.
 
 ## Table of contents
 
 - [Routing](#routing)
-- [One reactor per GPU: lanes and the arena](#one-reactor-per-gpu-lanes-and-the-arena)
+- [Per-GPU reactors, lanes and the arena](#per-gpu-reactors-lanes-and-the-arena)
 - [How a device read is served](#how-a-device-read-is-served)
 - [How a device write is served](#how-a-device-write-is-served)
 - [Host I/O](#host-io)
@@ -41,12 +41,14 @@ local paths (for example, all but GDS-capable mounts). Those paths then fall
 through to `uring` and stay routed. A build without cuFile refuses
 `io_backend::cufile`: the registry constructor throws `std::invalid_argument`.
 
-Inside the context, a device read or write goes to the reactor of its GPU: the
-GPU the caller names, else the submitting thread's current device. A request
-for a GPU the context does not serve fails. Host I/O has no GPU and goes to the
-least-backlogged reactors.
+A device read or write goes to a reactor for its buffer's GPU. A request for
+a GPU outside the configured pool fails. Host reads prefer the NUMA node in
+`io_req_hint::preferred_numa`, defaulting to the submitting thread's node for
+uncached ranges. A host range in a vectored read can override the request's node. A remote worker
+can serve a read when the best local queue exceeds 8 MiB plus four times the
+remote worker's queued bytes.
 
-## One reactor per GPU: lanes and the arena
+## Per-GPU reactors, lanes and the arena
 
 ```
  cufile_reactor of GPU g
@@ -58,8 +60,12 @@ least-backlogged reactors.
                  read_slots_per_lane × N read slots + N write slots of lane_bytes each
 ```
 
+`io_config::cufile_n_reactors` selects the number of reactors on each served GPU
+(default 1). Each has its own lanes and queues. Reactors on the same GPU share
+the registered arena and its slots.
+
 A **lane** is a thread that blocks in one synchronous cuFile call at a time, so
-the lane count (`lanes`, default 32) is the I/O depth of the GPU. Reads and
+the lane count (`lanes`, default 32) determines each reactor's worker concurrency. Reads and
 writes have their own lanes and queues, so reads never wait behind writes. The
 lanes are pinned to the CPUs of the GPU's NUMA node when discovery knows it
 (those the process may run on: a `taskset` or `numactl` binding is kept), and
@@ -322,7 +328,7 @@ starting points per filesystem.
 
 ## Verifying the path a read took
 
-- `cufile_ioctx::reactor_gauges()`: per GPU, the bytes queued and the cuFile
+- `cufile_ioctx::reactor_gauges()`: per reactor, the bytes queued and the cuFile
   reads and writes completed with the file bytes they covered.
 - `CUCASCADE_CUFILE_TRACE=1`: each reactor prints a summary of its reads on
   stderr when it shuts down (`[cufile-trace] gpu <g> ...`): segments
@@ -353,7 +359,7 @@ starting points per filesystem.
 | `async_copies` | true | Hand a read segment's copies to the completion thread instead of the lane waiting for them |
 | `copy_poll_us` | 10 | How long the completion thread sleeps between polls of the copies it watches |
 | `high_priority_copies` | true | Create the copy streams at the device's greatest stream priority |
-| `devices` | empty (all) | GPUs to serve, one reactor each |
+| `devices` | empty (all) | GPUs to serve |
 | `n_max_concurrent_scans` | GPU pipeline threads | Scan tasks the readahead manager may keep in flight against this backend |
 
 ```cpp

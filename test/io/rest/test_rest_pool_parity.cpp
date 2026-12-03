@@ -770,6 +770,24 @@ TEST_CASE("rest pool size follows the placement plan; auto (0) sizes from the NI
   CHECK(autosized.placement().plan.pin_cpus == expected.pin_cpus);
 }
 
+TEST_CASE("REST pool count is per configured GPU", "[rest][placement][reactor_affinity]")
+{
+  loopback_range_server server(rest_test_payload(64));
+  auto cfg    = rest_contract_config();
+  cfg.devices = {0, 1, 2, 3};
+  auto ctx    = std::make_shared<rest_reactor::reactor_context>(
+    cfg, std::make_shared<list_capable_mock_authorizer>(server.endpoint()), nullptr);
+  for (std::size_t per_gpu : {1U, 2U}) {
+    probed_ioctx configured{per_gpu, ctx};
+    auto const& workers = configured.placement().affinities;
+    REQUIRE(configured.reactor_count() == per_gpu * cfg.devices.size());
+    for (auto gpu : cfg.devices) {
+      CHECK(static_cast<std::size_t>(std::ranges::count(
+              workers, gpu, &cucascade::io::reactor_affinity::device)) == per_gpu);
+    }
+  }
+}
+
 TEST_CASE("rest reactor threads pin themselves to their planned CPU before serving",
           "[rest][placement]")
 {

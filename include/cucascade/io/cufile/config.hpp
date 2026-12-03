@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cucascade/exec/config.hpp>
+#include <cucascade/io/reactor_affinity.hpp>
 #include <cucascade/io/types.hpp>
 
 #include <cstddef>
@@ -79,7 +80,7 @@ struct config {
   /// caller's stream does not hold up the settlement of the others.
   std::size_t copy_poll_us{10};
 
-  /// The GPUs to serve, one reactor each; empty serves every visible GPU.
+  /// The GPUs to serve. Empty serves every visible GPU.
   std::vector<int> devices;
 
   /// cuFile DMAs whole pages: a device read is widened to page boundaries, so
@@ -96,6 +97,8 @@ struct config {
   {
     return (read_slots_per_lane + 1) * lanes * lane_bytes;
   }
+  /// Worker settings in reactor order, repeated cyclically when the pool is larger.
+  std::vector<reactor_thread_features> workers{};
 };
 
 }  // namespace cucascade::io::cufile

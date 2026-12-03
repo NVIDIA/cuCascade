@@ -131,7 +131,7 @@ static void usage(char const* prog)
             << "  cudf       – cucascade::io::datasource per-range host_read/device_read_async\n"
             << "  host|device– destination tier the ranges are read into\n"
             << "  num_rows   – rows to read (0 = all)\n"
-            << "  n_threads  – reader threads / uring reactors (default 2)\n";
+            << "  n_threads  – reader threads and uring reactors per GPU (default 2)\n";
 }
 
 // One coalesced column-chunk byte range in a specific file.

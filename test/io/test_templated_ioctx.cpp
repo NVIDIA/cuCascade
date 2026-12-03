@@ -139,6 +139,118 @@ void complete_request(cucascade::io::grouped_io_request& request)
 
 }  // namespace
 
+namespace {
+
+struct placed_reactor : fake_reactor {
+  placed_reactor(int gpu, int node, std::size_t bytes) : fake_reactor(bytes), where{gpu, node} {}
+  [[nodiscard]] cucascade::io::reactor_affinity affinity() const noexcept { return where; }
+  std::size_t host_read(fake_object const&,
+                        std::size_t,
+                        std::size_t size,
+                        std::uint8_t*,
+                        cucascade::io::io_req_hint hint = {})
+  {
+    sync_hint = hint;
+    return size;
+  }
+  cucascade::io::reactor_affinity where;
+  std::optional<cucascade::io::io_req_hint> sync_hint;
+};
+
+class placed_context final : public cucascade::io::templated_ioctx<placed_reactor> {
+ public:
+  using templated_ioctx::templated_ioctx;
+  [[nodiscard]] cucascade::io::io_context_type type() const noexcept override
+  {
+    return cucascade::io::io_context_type::uring;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("reactor routing honors GPU ownership and NUMA backlog", "[io][reactor_affinity]")
+{
+  using namespace cucascade::io;
+  constexpr std::size_t mib = 1UL << 20;
+  std::vector<std::unique_ptr<placed_reactor>> reactors;
+  int const devices[]{0, 1, 2, 3};
+  for (auto where : plan_reactor_affinities(1, devices)) {
+    reactors.push_back(std::make_unique<placed_reactor>(where.device, where.device / 2, 0));
+  }
+  REQUIRE(reactors.size() == 4);
+  auto const two_per_gpu = plan_reactor_affinities(2, devices);
+  REQUIRE(two_per_gpu.size() == 8);
+  for (int gpu : devices) {
+    CHECK(std::ranges::count(two_per_gpu, gpu, &reactor_affinity::device) == 2);
+  }
+  CHECK_THROWS_AS(plan_reactor_affinities(std::numeric_limits<std::size_t>::max(), devices),
+                  std::length_error);
+  auto* local0 = reactors[0].get();
+  auto* local1 = reactors[1].get();
+  auto* remote = reactors[3].get();
+  placed_context context{std::move(reactors)};
+  auto object = std::make_shared<fake_object>("numa", 4096);
+  auto route  = [&](int gpu, int node) {
+    return context.next_reactor(
+      *object, 2, placed_context::io_op_type::host_vector_async, gpu, {.preferred_numa = node});
+  };
+  local0->backlog = 9 * mib;
+  local1->backlog = 8 * mib;
+  CHECK(route(-1, 0) == std::vector<placed_reactor*>{local1, local0});
+  local1->backlog = 10 * mib;
+  auto spilled    = route(-1, 0);
+  REQUIRE(spilled.size() == 2);
+  CHECK(spilled[0]->where.numa_node == 1);
+  CHECK(spilled[1]->where.numa_node == 1);
+  CHECK(route(0, 1) == std::vector<placed_reactor*>{local0});
+  CHECK(route(7, 0).empty());
+  // If no node matches, choose by queued bytes over the entire pool.
+  CHECK(route(-1, 42).front()->where.numa_node == 1);
+
+  std::uint8_t byte{};
+  std::vector<prepared_io_slice> slices;
+  slices.emplace_back(range{0, 1}, device_buffer{&byte, ::cuda::stream_ref{cudaStreamLegacy}, 0});
+  slices.emplace_back(range{1, 1}, device_buffer{&byte, ::cuda::stream_ref{cudaStreamLegacy}, 3});
+  auto done = context.mixed_readv_async_io(*object, std::move(slices));
+  REQUIRE(local0->requests.size() == 1);
+  REQUIRE(remote->requests.size() == 1);
+  CHECK(local0->requests.front()->targets_device(0));
+  CHECK(remote->requests.front()->targets_device(3));
+  complete_request(*local0->requests.front());
+  complete_request(*remote->requests.front());
+  CHECK(std::move(done).get(std::chrono::seconds{5}) == 2);
+
+  local0->backlog = mib;
+  io_req_hint const host_hint{.priority = io_priority::low, .preferred_numa = 0};
+  CHECK(context.host_read(*object, 0, 1, &byte, nullptr, host_hint) == 1);
+  REQUIRE(local0->sync_hint.has_value());
+  CHECK(local0->sync_hint->priority == io_priority::low);
+  CHECK(local0->sync_hint->preferred_numa == 0);
+  auto host = context.host_read_async(*object, 0, 1, &byte, nullptr, host_hint);
+  REQUIRE(local0->requests.size() == 2);
+  CHECK(local0->requests.back()->priority == io_priority::low);
+  complete_request(*local0->requests.back());
+  CHECK(std::move(host).get(std::chrono::seconds{5}) == 1);
+
+  // Mixed hints in the same vector retain their individual NUMA destinations.
+  slice ranges[]{slice{0, 1, &byte}, slice{1, 1, &byte, 1}};
+  auto mixed = context.host_readv_async_io(*object, ranges, {.preferred_numa = 0});
+  REQUIRE(local0->requests.size() == 3);
+  auto const remote_route   = route(-1, 1);
+  std::size_t remote_groups = 0;
+  for (auto* reactor : remote_route) {
+    for (auto& request : reactor->requests) {
+      if (request->empty()) continue;
+      CHECK(request->front().hint.preferred_numa == 1);
+      ++remote_groups;
+      complete_request(*request);
+    }
+  }
+  CHECK(remote_groups == 1);
+  complete_request(*local0->requests.back());
+  CHECK(std::move(mixed).get(std::chrono::seconds{5}) == 2);
+}
+
 TEST_CASE("mixed dispatch selects two least-busy reactors and shares one coordinator",
           "[io][templated_ioctx]")
 {
@@ -266,14 +378,14 @@ struct reactor_pool {
     std::vector<cucascade::io::prepared_io_slice> slices;
     for (std::size_t i = 0; i < n_slices; ++i) {
       slices.emplace_back(cucascade::io::range{i * 100, 40}, cucascade::io::host_buffer{&byte});
-      slices.back().priority = priority;
+      slices.back().hint.priority = priority;
     }
     if (device_slice) {
       // An explicit device id keeps dispatch from querying the current CUDA device.
       slices.emplace_back(
         cucascade::io::range{n_slices * 100, 40},
         cucascade::io::device_buffer{&byte, ::cuda::stream_ref{cudaStream_t{nullptr}}, 0});
-      slices.back().priority = priority;
+      slices.back().hint.priority = priority;
     }
     return context->mixed_readv_async_io(*object, std::move(slices));
   }

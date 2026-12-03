@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -148,8 +149,7 @@ void validate(disk_io_context_options const& options, disk_io_backend backend)
   switch (backend) {
     case disk_io_backend::cufile: {
 #ifdef CUCASCADE_HAS_CUFILE
-      // As the scan factory builds it: a reactor per GPU.
-      return std::make_shared<io::cufile::cufile_ioctx>(cfg.cufile);
+      return std::make_shared<io::cufile::cufile_ioctx>(cfg.cufile, cfg.cufile_n_reactors);
 #else
       throw std::invalid_argument(
         "make_disk_io_context: the cufile backend was requested but this build has no cufile.h");
@@ -158,8 +158,11 @@ void validate(disk_io_context_options const& options, disk_io_backend backend)
     case disk_io_backend::uring:
     case disk_io_backend::automatic: break;
   }
+  auto const reactor_count = io::plan_reactor_affinities(cfg.uring_n_reactors).size();
+  if (reactor_count > std::numeric_limits<std::size_t>::max() / uring_staging_bytes_per_reactor)
+    throw std::length_error("disk reactor staging size overflows");
   auto reactor_ctx = std::make_shared<owning_uring_reactor_context>(
-    cfg.uring, cfg.uring_n_reactors, options.staging_numa_node);
+    cfg.uring, reactor_count, options.staging_numa_node);
   return std::make_shared<io::uring::uring_ioctx>(cfg.uring_n_reactors, std::move(reactor_ctx));
 }
 

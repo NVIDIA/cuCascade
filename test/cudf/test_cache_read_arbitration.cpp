@@ -407,7 +407,10 @@ TEST_CASE("a cache read does not wait for unrelated chunks in the same handle",
   CHECK(prefetch.request->priority == cucascade::io::io_priority::low);
   read_call           = std::async(std::launch::async, [&] {
     return launched(fixture.datasource->host_read_async(
-      2 * controlled_chunk_bytes, destination.size(), destination.data()));
+      2 * controlled_chunk_bytes,
+      destination.size(),
+      destination.data(),
+      {.priority = cucascade::io::io_priority::low, .preferred_numa = 3}));
   });
   auto const returned = read_call.wait_for(100ms) == std::future_status::ready;
   CHECK(returned);
@@ -416,7 +419,8 @@ TEST_CASE("a cache read does not wait for unrelated chunks in the same handle",
   auto read      = read_call.get();
   demand.request = fixture.context->backend().wait_take(2s);
   REQUIRE(demand.request != nullptr);
-  CHECK(demand.request->priority == cucascade::io::io_priority::high);
+  CHECK(demand.request->priority == cucascade::io::io_priority::low);
+  CHECK(demand.request->front().hint.preferred_numa == 3);
   CHECK(demand.request->front().h_buffer.is_contiguous());
   demand.complete(0x2b);
   if (prefetch.request) { prefetch.complete(0x5a); }
@@ -440,10 +444,11 @@ TEST_CASE("a cached multi-range host read sends its backend work on the high tie
   held_request first;
   held_request second;
   read_cleanup cleanup{*fixture.context, {&first, &second}};
-  auto read     = launched(fixture.datasource->host_read_ranges_async(ranges));
+  auto read = launched(fixture.datasource->host_read_ranges_async(ranges, {.preferred_numa = 7}));
   first.request = fixture.context->backend().wait_take(2s);
   REQUIRE(first.request != nullptr);
   CHECK(first.request->priority == cucascade::io::io_priority::high);
+  CHECK(first.request->front().hint.preferred_numa == 7);
   // The two ranges may share one request or be split across two.
   second.request = fixture.context->backend().wait_take(100ms);
   if (second.request) { CHECK(second.request->priority == cucascade::io::io_priority::high); }

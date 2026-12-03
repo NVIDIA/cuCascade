@@ -313,6 +313,14 @@ class grouped_io_request final {
   /// True until the first slice has been taken (expanded) by a reactor.
   [[nodiscard]] bool not_started() const noexcept { return _next == 0; }
 
+  /// Reject a misrouted group before any GPU work or completion callback is published.
+  [[nodiscard]] bool targets_device(int device) const noexcept
+  {
+    return std::ranges::all_of(slices, [device](auto const& slice) {
+      return !slice.has_device_request() || (device >= 0 && slice.d_buffer.device_id == device);
+    });
+  }
+
   std::shared_ptr<const io_object> obj;
   std::vector<prepared_io_slice> slices;
   std::shared_ptr<grouped_coordinator> coordinator;
@@ -329,7 +337,7 @@ class grouped_io_request final {
     : obj(std::move(object)), slices(std::move(request_slices)), coordinator(std::move(group))
   {
     if (!slices.empty()) {
-      priority = resolve_priority(slices.front().priority, io_priority::high);
+      priority = resolve_priority(slices.front().hint.priority, io_priority::high);
     }
   }
 
@@ -353,17 +361,28 @@ struct device_cpy_request {
                                        cudaEvent_t event = nullptr) const noexcept
   {
     try {
-      if (d_buffer.data == nullptr) return cudaErrorInvalidValue;
-
-      auto const copy_rng = intersect(req_rng, io_rng);
-      if (copy_rng.empty()) return req_rng.empty() ? cudaSuccess : cudaErrorInvalidValue;
-
       int target_device = device_id >= 0 ? device_id : d_buffer.device_id;
       if (target_device < 0) {
         auto const status = cudaGetDevice(&target_device);
         if (status != cudaSuccess) return status;
       }
       rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{target_device}};
+      return copy_on_current_device(io_rng, host_buf, event);
+    } catch (...) {
+      return cudaErrorUnknown;
+    }
+  }
+
+  /// Copy with the owning device already current on this worker.
+  [[nodiscard]] cudaError_t copy_on_current_device(range io_rng,
+                                                   std::span<iovec const> host_buf,
+                                                   cudaEvent_t event = nullptr) const noexcept
+  {
+    try {
+      if (d_buffer.data == nullptr) return cudaErrorInvalidValue;
+
+      auto const copy_rng = intersect(req_rng, io_rng);
+      if (copy_rng.empty()) return req_rng.empty() ? cudaSuccess : cudaErrorInvalidValue;
 
       std::size_t skip      = copy_rng.offset - io_rng.offset;
       std::size_t copied    = 0;
@@ -411,18 +430,28 @@ struct device_cpy_request {
                                                cudaEvent_t event = nullptr) const noexcept
   {
     try {
-      if (d_buffer.data == nullptr) return cudaErrorInvalidValue;
-      if (io_rng.empty()) return cudaErrorInvalidValue;
-      if (io_rng.offset < req_rng.offset || io_rng.end() > req_rng.end()) {
-        return cudaErrorInvalidValue;
-      }
-
       int target_device = device_id >= 0 ? device_id : d_buffer.device_id;
       if (target_device < 0) {
         auto const status = cudaGetDevice(&target_device);
         if (status != cudaSuccess) return status;
       }
       rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{target_device}};
+      return copy_to_host_on_current_device(io_rng, host_buf, event);
+    } catch (...) {
+      return cudaErrorUnknown;
+    }
+  }
+
+  /// Copy with the owning device already current on this worker.
+  [[nodiscard]] cudaError_t copy_to_host_on_current_device(
+    range io_rng, std::span<iovec const> host_buf, cudaEvent_t event = nullptr) const noexcept
+  {
+    try {
+      if (d_buffer.data == nullptr) return cudaErrorInvalidValue;
+      if (io_rng.empty()) return cudaErrorInvalidValue;
+      if (io_rng.offset < req_rng.offset || io_rng.end() > req_rng.end()) {
+        return cudaErrorInvalidValue;
+      }
 
       auto const* device_src = d_buffer.data + (io_rng.offset - req_rng.offset);
       std::size_t copied     = 0;

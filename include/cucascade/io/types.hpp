@@ -246,8 +246,11 @@ struct range {
 struct slice {
   slice() noexcept = default;
 
-  explicit slice(std::size_t offset, std::size_t size, std::uint8_t* dst) noexcept
-    : rng{offset, size}, dst{dst}
+  explicit slice(std::size_t offset,
+                 std::size_t size,
+                 std::uint8_t* dst,
+                 int preferred_numa = -1) noexcept
+    : rng{offset, size}, dst{dst}, preferred_numa{preferred_numa}
   {
     assert(dst != nullptr);
     assert(size > 0);
@@ -259,6 +262,8 @@ struct slice {
 
   range rng;
   std::uint8_t* dst{nullptr};
+  /// Preferred host NUMA node for this range. -1 inherits the read's scheduling hint.
+  int preferred_numa{-1};
 };
 
 // ---------------------------------------------------------------------------
@@ -414,6 +419,19 @@ enum class io_priority : std::uint8_t { automatic, high, low };
   return requested == io_priority::automatic ? fallback : requested;
 }
 
+/// Queue priority and preferred host NUMA node for one I/O request.
+struct io_req_hint {
+  io_priority priority{io_priority::automatic};  ///< Demand reads default to high priority.
+  int preferred_numa{-1};  ///< -1 uses the available locality information at dispatch.
+
+  /// Resolve a host read's queue tier and any more specific NUMA hint on its range.
+  [[nodiscard]] constexpr io_req_hint for_host_range(int range_numa) const noexcept
+  {
+    return {resolve_priority(priority, io_priority::high),
+            range_numa >= 0 ? range_numa : preferred_numa};
+  }
+};
+
 /// What a prepared slice asks a reactor to do.  Reads are the default; writes
 /// and flushes reach only reactors that model @c io_write_reactor_c.
 enum class io_op_kind : std::uint8_t { read, write, flush };
@@ -428,9 +446,8 @@ struct prepared_io_slice {
   host_buffer h_buffer;  // monostate if using reactor-owned staging
   device_buffer d_buffer;
   std::shared_ptr<prepared_io_completion> on_complete;
-  /// Reactor queue for this slice (see @ref io_priority); a request takes its
-  /// first slice's value, resolving @c automatic by call shape.
-  io_priority priority{io_priority::automatic};
+  /// Request priority and host locality carried to dispatch.
+  io_req_hint hint{};
   /// Read (default), write or flush.  A write slice carries exactly one source:
   /// a contiguous host buffer or a device buffer, which the reactor only reads.
   io_op_kind kind{io_op_kind::read};
@@ -473,14 +490,14 @@ struct prepared_io_slice {
   range rng, std::uint8_t const* src, io_priority priority = io_priority::automatic) noexcept
 {
   prepared_io_slice slice{rng, host_buffer{const_cast<std::uint8_t*>(src)}};
-  slice.kind     = io_op_kind::write;
-  slice.priority = priority;
+  slice.kind          = io_op_kind::write;
+  slice.hint.priority = priority;
   return slice;
 }
 
 /// A write slice of @p rng whose bytes come from device memory @p src
 /// (non-null), read in stream order on @p stream.  @p device_id < 0 is resolved
-/// to the calling thread's device when the slice is dispatched.
+/// from the buffer and stream when the slice is dispatched.
 [[nodiscard]] inline prepared_io_slice make_device_write_slice(
   range rng,
   std::uint8_t const* src,
@@ -489,8 +506,8 @@ struct prepared_io_slice {
   io_priority priority = io_priority::automatic) noexcept
 {
   prepared_io_slice slice{rng, device_buffer{const_cast<std::uint8_t*>(src), stream, device_id}};
-  slice.kind     = io_op_kind::write;
-  slice.priority = priority;
+  slice.kind          = io_op_kind::write;
+  slice.hint.priority = priority;
   return slice;
 }
 
@@ -499,8 +516,8 @@ struct prepared_io_slice {
   io_priority priority = io_priority::automatic) noexcept
 {
   prepared_io_slice slice;
-  slice.kind     = io_op_kind::flush;
-  slice.priority = priority;
+  slice.kind          = io_op_kind::flush;
+  slice.hint.priority = priority;
   return slice;
 }
 

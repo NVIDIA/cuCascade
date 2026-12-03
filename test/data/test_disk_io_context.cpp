@@ -36,6 +36,7 @@
 #endif
 #include <cucascade/io/datasource_factory.hpp>
 #include <cucascade/io/io_context.hpp>
+#include <cucascade/io/uring/uring_ioctx.hpp>
 #include <cucascade/memory/disk_table.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/topology_discovery.hpp>
@@ -278,6 +279,20 @@ TEST_CASE("make_disk_io_context builds a context of the requested backend", "[di
     return;
   }
   REQUIRE(context->type() == expected);
+}
+
+TEST_CASE("the disk tier applies the configured reactor count once per GPU", "[disk][io][context]")
+{
+  if (!test::io_uring_usable()) { SKIP("requires io_uring"); }
+  int gpu_count{};
+  REQUIRE(cudaGetDeviceCount(&gpu_count) == cudaSuccess);
+  REQUIRE(gpu_count > 0);
+  disk_io_context_options options;
+  options.backend             = disk_io_backend::uring;
+  options.io.uring_n_reactors = 1;
+  auto uring = std::dynamic_pointer_cast<io::uring::uring_ioctx>(make_disk_io_context(options));
+  REQUIRE(uring != nullptr);
+  CHECK(uring->reactor_gauges().size() == static_cast<std::size_t>(gpu_count));
 }
 
 TEST_CASE("make_disk_io_context resolves automatic to a concrete backend", "[disk][io][context]")

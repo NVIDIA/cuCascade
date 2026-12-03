@@ -99,10 +99,10 @@ class started_context {
     : staging{0, upstream, 64 * MiB, 64 * MiB, MiB, 64, 0}
   {
     if (backend == "uring") {
-      context = std::make_unique<cucascade::io::uring::uring_ioctx>(
-        1,
-        std::make_shared<cucascade::io::uring::uring_reactor::reactor_context>(
-          cucascade::io::uring::config{}, &staging));
+      using namespace cucascade::io::uring;
+      auto ctx = std::make_shared<uring_reactor::reactor_context>(config{}, &staging);
+      context  = std::make_unique<uring_ioctx>(
+        std::vector<uring_ioctx::device_group>{{0, {}, std::move(ctx)}});
     }
 #ifdef CUCASCADE_HAS_CUFILE
     else {

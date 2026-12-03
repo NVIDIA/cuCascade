@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cucascade/exec/config.hpp>
+#include <cucascade/io/reactor_affinity.hpp>
 #include <cucascade/io/rest/s3/list_parser.hpp>
 #include <cucascade/io/tls/config.hpp>
 
@@ -307,6 +308,10 @@ struct config {
   /// Check every field.
   /// @throws std::invalid_argument naming the first invalid field.
   void validate() const;
+  /// GPUs served by the pool. Empty selects all visible GPUs.
+  std::vector<int> devices{};
+  /// Worker settings in reactor order, repeated cyclically when the pool is larger.
+  std::vector<reactor_thread_features> workers{};
 };
 
 }  // namespace cucascade::io::rest

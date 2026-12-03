@@ -194,10 +194,12 @@ class local_io_object : public io_object {
 /// @c device the worker's current CUDA device once, when the worker starts
 /// (so the copy events its slots keep belong to that GPU), and pins the worker
 /// to @c cpus -- the CPUs of the GPU's NUMA node.  The defaults leave the
-/// worker unpinned, selecting the device of each device request as it runs.
+/// worker unpinned. A standalone worker with staging takes the constructor thread's GPU.
 struct reactor_placement {
   int device{-1};
   std::vector<int> cpus;
+  int numa_node{-1};
+  reactor_thread_features features{};
 };
 
 /**
@@ -271,8 +273,12 @@ class uring_reactor {
   /// blocks return to the resource then — and holds the shared @p ctx so it (and
   /// the resource) outlive the reactor.
   explicit uring_reactor(std::shared_ptr<reactor_context> ctx,
-                         std::string_view tname  = "uring_reactor",
-                         reactor_placement where = {});
+                         std::string_view tname = "uring_reactor");
+
+  /// Construct a worker with an explicit GPU, CPU mask and scheduling settings.
+  uring_reactor(std::shared_ptr<reactor_context> ctx,
+                std::string_view tname,
+                reactor_placement where);
 
   ~uring_reactor();
 
@@ -282,6 +288,12 @@ class uring_reactor {
   /// The reactor's effective config (copied from its context at construction).
   /// templated_ioctx reads its own _config from here so the config lives in one
   /// place — the context — rather than being passed in separately.
+  /// Fixed GPU and host locality of this reactor.
+  [[nodiscard]] reactor_affinity affinity() const noexcept
+  {
+    return {_placement.device, _worker_node.load(std::memory_order_relaxed)};
+  }
+
   [[nodiscard]] const reactor_config_type& get_config() const noexcept { return _config; }
 
   /// Bounce-slot size, read from the context's host resource (0 when the
@@ -458,6 +470,7 @@ class uring_reactor {
   std::string _tname;
   // Applied by the worker when it starts.
   reactor_placement _placement;
+  std::atomic<int> _worker_node{-1};
   // Keeps the bounce-slot blocks alive for the reactor's lifetime.  The
   // multiple_blocks_allocation destructor returns the blocks to the upstream
   // resource when the reactor is destroyed.

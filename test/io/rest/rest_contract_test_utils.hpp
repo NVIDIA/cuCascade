@@ -73,6 +73,7 @@ inline void require_rest_bytes_equal(std::span<std::uint8_t const> actual,
 inline io::rest::config rest_contract_config()
 {
   io::rest::config cfg{};
+  cfg.devices                 = {0};  // These fixtures exercise a fixed-size pool on one GPU.
   cfg.request_timeout_s       = 5;
   cfg.max_connections         = 4;
   cfg.max_retry_attempts      = 2;

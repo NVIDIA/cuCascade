@@ -33,14 +33,15 @@
 #include "io/rest/shared_services.hpp"
 
 #include <cucascade/cuda/event.hpp>
+#include <cucascade/error.hpp>
 #include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/io_utils.hpp>
 #include <cucascade/io/rest/rest_reactor.hpp>
 #include <cucascade/io/uri_parser.hpp>
 #include <cucascade/log/logging.hpp>
+#include <cucascade/memory/net_topology.hpp>
 
-#include <rmm/cuda_device.hpp>
 #include <rmm/error.hpp>
 
 #include <pthread.h>
@@ -808,7 +809,6 @@ class reactor_worker {
 
   struct parked_copy {
     std::size_t slot{SIZE_MAX};  ///< held slot, SIZE_MAX when released at once
-    int device{-1};
     std::unique_ptr<cuda::cuda_event> event;
     std::unique_ptr<data_op> op;
   };
@@ -864,8 +864,8 @@ class reactor_worker {
   void collect_due_retries();
   enum class staging : std::uint8_t { ok, park, failed };
   staging allocate_staging(data_op& op) noexcept;
-  std::unique_ptr<cuda::cuda_event> take_event(int device);
-  void recycle_event(int device, std::unique_ptr<cuda::cuda_event> event) noexcept;
+  std::unique_ptr<cuda::cuda_event> take_event();
+  void recycle_event(std::unique_ptr<cuda::cuda_event> event) noexcept;
 
   // ---- waiting ----
   void wait();
@@ -891,7 +891,7 @@ class reactor_worker {
   std::shared_ptr<staging_tracker> _staging{std::make_shared<staging_tracker>()};
   std::unique_ptr<grouped_io_request> _active;
   std::vector<parked_copy> _copying;
-  std::unordered_map<int, std::vector<std::unique_ptr<cuda::cuda_event>>> _events;
+  std::vector<std::unique_ptr<cuda::cuda_event>> _events;
   std::size_t _inflight{0};
   /// Control jobs admitted in a row while fresh data waited (next_work).
   std::size_t _control_streak{0};
@@ -1770,62 +1770,52 @@ void reactor_worker::finish_control(std::size_t index, net::exchange_result& r) 
   }
 }
 
-std::unique_ptr<cuda::cuda_event> reactor_worker::take_event(int device)
+std::unique_ptr<cuda::cuda_event> reactor_worker::take_event()
 {
-  auto& pool = _events[device];
+  auto& pool = _events;
   if (!pool.empty()) {
     auto event = std::move(pool.back());
     pool.pop_back();
     return event;
   }
-  rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
+  pool.reserve(pool.capacity() + 1);
   return std::make_unique<cuda::cuda_event>(cudaEventDisableTiming);
 }
 
-void reactor_worker::recycle_event(int device, std::unique_ptr<cuda::cuda_event> event) noexcept
+void reactor_worker::recycle_event(std::unique_ptr<cuda::cuda_event> event) noexcept
 {
   if (event == nullptr) { return; }
-  try {
-    _events[device].push_back(std::move(event));
-  } catch (...) {  // NOLINT(bugprone-empty-catch): the pool is a cache; the event is destroyed
-  }
+  _events.push_back(std::move(event));
 }
 
 bool reactor_worker::start_copy(std::size_t index)
 {
-  auto& slot       = _slots[index];
-  auto& op         = *slot.data;
-  auto& copy       = *op.op->device_copy;
-  int const device = copy.device_id >= 0 ? copy.device_id : copy.d_buffer.device_id;
+  auto& slot = _slots[index];
+  auto& op   = *slot.data;
+  auto& copy = *op.op->device_copy;
   std::unique_ptr<cuda::cuda_event> event;
   try {
-    if (device < 0) { throw std::runtime_error("rest_reactor: device copy has no CUDA device id"); }
-    event = take_event(device);
+    event = take_event();
     // Room for the parked copy before the DMA starts: once it reads the staging, parking it
     // must not fail, or the blocks would go back to the pool under the copy.
     reserve_one_more(_copying);
   } catch (...) {
-    recycle_event(device, std::move(event));
+    recycle_event(std::move(event));
     fail_data(slot.data, std::current_exception(), true);
     return false;
   }
-  auto const copy_status = copy.copy_async(op.op->io_rng, op.op->iovecs, event->get());
+  auto const copy_status = copy.copy_on_current_device(op.op->io_rng, op.op->iovecs, event->get());
   if (copy_status != cudaSuccess) {
     // Part of the batch may be queued already: let it finish reading the staging first.
-    try {
-      rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
-      std::ignore = cudaStreamSynchronize(copy.d_buffer.stream.get());
-    } catch (...) {  // NOLINT(bugprone-empty-catch): best effort; the copy already failed
-    }
-    recycle_event(device, std::move(event));
+    std::ignore = cudaStreamSynchronize(copy.d_buffer.stream.get());
+    recycle_event(std::move(event));
     fail_data(slot.data, copy_status, true);
     return false;
   }
   ++_s.h2d_copies;
   bool const hold = _cfg.hold_slot_during_copy;
   // Capacity reserved above and parked_copy moves without throwing: this cannot fail.
-  _copying.push_back(
-    parked_copy{hold ? index : SIZE_MAX, device, std::move(event), std::move(slot.data)});
+  _copying.push_back(parked_copy{hold ? index : SIZE_MAX, std::move(event), std::move(slot.data)});
   slot.held = hold;
   return hold;
 }
@@ -1844,7 +1834,7 @@ void reactor_worker::poll_copies()
     } else {
       fail_data(it->op, runtime_error_ptr("rest_reactor: device H2D copy failed"), true);
     }
-    recycle_event(it->device, std::move(it->event));
+    recycle_event(std::move(it->event));
     if (it->slot != SIZE_MAX) { release_slot(it->slot); }
     it->op.reset();  // returns the staging blocks
     it = _copying.erase(it);
@@ -2121,6 +2111,7 @@ class private_driver {
     std::stop_callback const wake{st, [this] { _in->interrupt(); }};
     t_reactor_thread = true;
     try {
+      r._features.apply(r._local_cpus);
       reactor_worker worker{r, *_in, /*private_mode=*/true};
       worker.run(st);
     } catch (...) {
@@ -2144,6 +2135,18 @@ rest_reactor::rest_reactor(std::shared_ptr<reactor_context> ctx,
 {
   if (!_ctx) { throw std::invalid_argument("rest_reactor: reactor_context must be non-null"); }
   _config = _ctx->cfg();
+  if (_placement && pool_index < _placement->affinities.size()) {
+    _affinity = _placement->affinities[pool_index];
+  } else {
+    int current{};
+    if (cudaGetDevice(&current) == cudaSuccess)
+      _affinity = affinity_for_device(current);
+    else
+      std::ignore = cudaGetLastError();
+  }
+  _features = worker_features(_config.workers, pool_index);
+  if (_affinity.numa_node >= 0) _local_cpus = memory::cpus_of_numa_node(_affinity.numa_node);
+  _worker_node.store(_affinity.numa_node, std::memory_order_relaxed);
   if (!_ctx->authorizer()) {
     throw std::invalid_argument("rest_reactor: context authorizer must be non-null");
   }
@@ -2185,15 +2188,20 @@ void rest_reactor::worker_loop(std::stop_token const& stop_token)
   t_reactor_thread = true;
   try {
     // Placement first, before the ring exists, so its memory lands on the pinned CPU's node.
-    if (_placement != nullptr) {
-      auto const placed =
-        place_current_reactor_thread(_placement->plan, _pool_index, _config.raise_reactor_priority);
+    _features.apply(_local_cpus);
+    if (_placement != nullptr && _features.cpus.empty()) {
+      auto const placed = place_current_reactor_thread(
+        _placement->plan,
+        _pool_index,
+        _config.raise_reactor_priority && !_features.scheduling && !_features.niceness);
       _iowq_cpus = placed.iowq_cpus;
       if (_pool_index == 0) {
         CUCASCADE_LOG_INFO("{}",
                            describe_rest_pool(_placement->plan, _placement->nic, placed.priority));
       }
     }
+    _worker_node.store(current_worker_numa_node(), std::memory_order_relaxed);
+    if (_affinity.device >= 0) CUCASCADE_CUDA_TRY(cudaSetDevice(_affinity.device));
     reactor_worker worker{*this, *_intake, /*private_mode=*/false};
     worker.run(stop_token);
   } catch (std::exception const& e) {
@@ -2242,6 +2250,10 @@ void rest_reactor::shutdown() noexcept
 void rest_reactor::enqueue(std::unique_ptr<grouped_io_request> req) noexcept
 {
   if (req == nullptr) { return; }
+  if (!req->targets_device(_affinity.device)) {
+    req->cancel_remaining(std::make_error_code(std::errc::invalid_argument));
+    return;
+  }
   // A write or flush slice must never be read as a GET: fail the whole request.
   if (std::ranges::any_of(req->slices, [](prepared_io_slice const& slice) {
         return slice.kind != io_op_kind::read;
@@ -2281,7 +2293,8 @@ void rest_reactor::enqueue(std::unique_ptr<grouped_io_request> req) noexcept
 std::size_t rest_reactor::host_read(io_object_type const& file,
                                     std::size_t offset,
                                     std::size_t size,
-                                    std::uint8_t* dst)
+                                    std::uint8_t* dst,
+                                    io_req_hint hint)
 {
   if (size == 0) { return 0; }
   size = std::min(size, file.size() > offset ? file.size() - offset : std::size_t{0});
@@ -2307,6 +2320,7 @@ std::size_t rest_reactor::host_read(io_object_type const& file,
   auto future      = coordinator->get_future();
   std::vector<prepared_io_slice> slices;
   slices.emplace_back(range{offset, size}, host_buffer{dst});
+  slices.back().hint = hint;
   enqueue(grouped_io_request::create(std::move(owner), std::move(slices), coordinator));
   return std::move(future).get();
 }

@@ -45,6 +45,7 @@ namespace cucascade::io::rest::detail {
 struct pool_placement {
   rest_pool_plan plan;
   std::optional<memory::nic_topology> nic;
+  std::vector<reactor_affinity> affinities{};
 };
 
 class shared_services {

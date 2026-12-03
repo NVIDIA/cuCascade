@@ -185,7 +185,11 @@ class device_bytes {
 /// A started context; shutdown drains even on assertion failure.
 class started_ioctx {
  public:
-  explicit started_ioctx(config const& cfg = small_config()) : context(cfg) { context.start(); }
+  explicit started_ioctx(config const& cfg = small_config(), std::size_t per_gpu = 1)
+    : context(cfg, per_gpu)
+  {
+    context.start();
+  }
   ~started_ioctx() { context.shutdown(); }
   cufile_ioctx context;
 };
@@ -1535,6 +1539,19 @@ TEST_CASE("a cufile worker that cannot select its GPU fails start instead of the
   reactor.shutdown();
 }
 
+TEST_CASE("cuFile creates the configured reactor count for each GPU",
+          "[io][cufile][reactor_affinity]")
+{
+  auto cfg    = small_config();
+  cfg.devices = {0};
+  cufile_ioctx context{cfg, 2};
+  auto const workers = context.reactor_gauges();
+  REQUIRE(workers.size() == 2);
+  CHECK(workers[0].device == 0);
+  CHECK(workers[1].device == 0);
+  CHECK_THROWS_AS((cufile_ioctx{cfg, 0}), std::invalid_argument);
+}
+
 TEST_CASE("cufile device I/O runs on the reactor of the buffer's GPU",
           "[io][cufile][gpu][.multi-device]")
 {
@@ -1568,7 +1585,12 @@ TEST_CASE("cufile device I/O runs on the reactor of the buffer's GPU",
   SECTION("a context of every GPU serves each of them")
   {
     cfg.devices = {};
-    started_ioctx started{cfg};
+    started_ioctx started{cfg, 2};
+    auto const workers = started.context.reactor_gauges();
+    REQUIRE(workers.size() == 2 * static_cast<std::size_t>(devices));
+    for (int gpu = 0; gpu < devices; ++gpu) {
+      CHECK(std::ranges::count(workers, gpu, &cufile_reactor::gauges::device) == 2);
+    }
     read_on(started.context, 0, true);
     read_on(started.context, 1, true);
   }

@@ -69,19 +69,19 @@ namespace cucascade::io::rest {
  */
 class rest_ioctx : public templated_ioctx<rest_reactor> {
  public:
-  /// Build a pool of @p n_reactors reactors, all sharing @p ctx (one context per
+  /// Build a pool of @p n_reactors reactors per served GPU, all sharing @p ctx (one context per
   /// pool: it carries the per-reactor @c config, the presigning authorizer, and
   /// the pinned bounce-staging resource — all of which must outlive this ioctx).
   /// The ioctx config is sourced from the reactors themselves — see
   /// @c templated_ioctx.
   ///
-  /// @p n_reactors is a total; 0 sizes the pool from the egress NIC (one reactor per IRQ CPU,
+  /// Zero sizes the whole pool from the egress NIC (one reactor per IRQ CPU,
   /// pinned to it, when the NIC's queue IRQs are steered to a strict subset of its NUMA node's
   /// cores; the default 2 otherwise).  A pinned reactor's priority is raised only with
   /// @c config::raise_reactor_priority (off by default).
   /// @throws std::invalid_argument when the config is invalid (@c config::validate) or
-  /// @c rest.fan_out exceeds a positive @p n_reactors (the default fan-out of 2 is clamped to a
-  /// one-reactor pool instead, as the former hard-coded fan-out was).
+  /// @c rest.fan_out exceeds the explicitly configured pool size (the default fan-out of 2 is
+  /// clamped to a one-reactor pool instead, as the former hard-coded fan-out was).
   rest_ioctx(std::size_t n_reactors, std::shared_ptr<rest_reactor::reactor_context> ctx);
 
   /// Counters of the whole pool: the reactors' @c transport_stats summed (extremes for the MSS
@@ -277,7 +277,7 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
  * @brief The CPUs a REST pool built now from the calling thread would pin its reactors to.
  *
  * Runs the planning a @ref rest_ioctx constructor runs (the egress NIC from
- * @c cfg.interface, its queue-IRQ steering, @c cfg.pin_to_irq_cpus, @p n_reactors with 0 =
+ * @c cfg.interface, its queue-IRQ steering, @c cfg.pin_to_irq_cpus, @p n_reactors per GPU with 0 =
  * sized from the NIC) without starting anything.  Sorted and unique; empty when the pool would
  * run unpinned.  An embedder that sizes its own thread pools before the REST pool exists uses
  * it to keep them off these CPUs, which then carry only the NIC's interrupts and the reactors.

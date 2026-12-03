@@ -447,6 +447,7 @@ TEST_CASE("planned_reactor_cpus matches the pool's plan", "[rest_pool_plan]")
 {
   namespace mem = cucascade::memory;
   cucascade::io::rest::config cfg;
+  cfg.devices         = {0};
   cfg.pin_to_irq_cpus = false;
   CHECK(cucascade::io::rest::planned_reactor_cpus(0, cfg).empty());
   CHECK(cucascade::io::rest::planned_reactor_cpus(4, cfg).empty());

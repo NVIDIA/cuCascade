@@ -238,7 +238,7 @@ class spp_reactor {
   slices.reserve(ranges.size());
   for (auto const& r : ranges) {
     slices.emplace_back(r, host_buffer{destination + r.offset});
-    slices.back().priority = priority;
+    slices.back().hint.priority = priority;
     bytes += r.size;
   }
   auto coordinator = std::make_shared<grouped_coordinator>(bytes, slices.size());
@@ -306,10 +306,10 @@ class worker_plug {
 {
   std::vector<prepared_io_slice> slices;
   slices.emplace_back(range{0, IO_BLOCK_SIZE}, host_buffer{destination});
-  slices.back().priority    = cucascade::io::io_priority::high;
-  slices.back().on_complete = plug.completion();
-  auto coordinator          = std::make_shared<grouped_coordinator>(IO_BLOCK_SIZE, 1);
-  auto future               = coordinator->get_future();
+  slices.back().hint.priority = cucascade::io::io_priority::high;
+  slices.back().on_complete   = plug.completion();
+  auto coordinator            = std::make_shared<grouped_coordinator>(IO_BLOCK_SIZE, 1);
+  auto future                 = coordinator->get_future();
   reactor.enqueue(
     grouped_io_request::create(std::move(object), std::move(slices), std::move(coordinator)));
   return future;
@@ -899,7 +899,7 @@ TEST_CASE("io_uring slices_per_pass holds while a read outlasts the worker's pol
   slices.reserve(n_slices);
   for (std::size_t i = 0; i < n_slices; ++i) {
     slices.emplace_back(range{0, stride}, host_buffer{destination.get() + i * stride});
-    slices.back().priority = cucascade::io::io_priority::high;
+    slices.back().hint.priority = cucascade::io::io_priority::high;
   }
   auto coordinator = std::make_shared<grouped_coordinator>(total, n_slices);
   auto future      = coordinator->get_future();
@@ -1371,10 +1371,7 @@ class ioctx_staging {
   {
   }
 
-  [[nodiscard]] std::shared_ptr<uring_reactor::reactor_context> const& context() const noexcept
-  {
-    return _ctx;
-  }
+  [[nodiscard]] std::vector<uring_ioctx::device_group> groups() const { return {{0, {}, _ctx}}; }
 
  private:
   cucascade::memory::numa_region_pinned_host_memory_resource _upstream{0};
@@ -1407,7 +1404,7 @@ TEST_CASE("io_uring ioctx reads a range-batched host read end to end",
     aligned_bytes destination{total};
     std::memset(destination.get(), untouched, total);
     ioctx_staging staging{n_reactors};
-    uring_ioctx ioctx{n_reactors, staging.context()};
+    uring_ioctx ioctx{staging.groups(), n_reactors};
     ioctx.start();
     REQUIRE(ioctx.range_batch_slices() == 8);
 
@@ -1467,7 +1464,7 @@ TEST_CASE("io_uring ioctx reactor_gauges reports low requests queued behind a he
   aligned_bytes plug_dst{2 * IO_BLOCK_SIZE};
   aligned_bytes destination{total};
   ioctx_staging staging{n_reactors};
-  uring_ioctx ioctx{n_reactors, staging.context()};
+  uring_ioctx ioctx{staging.groups(), n_reactors};
   ioctx.start();
   worker_plug plug;
 
@@ -1746,7 +1743,7 @@ TEST_CASE("io_uring device reads past EOF resolve with the bytes delivered", "[i
   constexpr std::size_t size = (1UL << 20) + 123;
   pattern_file const file{size};
   ioctx_staging staging{1};
-  uring_ioctx ioctx{1, staging.context()};
+  uring_ioctx ioctx{staging.groups(), 1};
   ioctx.start();
   auto const object = file.open();
   auto const stream = ::cuda::stream_ref{cudaStream_t{nullptr}};
@@ -1787,7 +1784,7 @@ TEST_CASE("io_uring reads of a file truncated after open never report unread byt
   constexpr std::size_t size = 4UL << 20;
   pattern_file const file{size};
   ioctx_staging staging{1};
-  uring_ioctx ioctx{1, staging.context()};
+  uring_ioctx ioctx{staging.groups(), 1};
   ioctx.start();
   auto const object = file.open();
   REQUIRE(object->size() == size);
@@ -1906,7 +1903,7 @@ TEST_CASE("io_uring device reads that fail after enqueuing a copy settle only on
   constexpr std::size_t size = 4UL << 20;
   pattern_file const file{size};
   ioctx_staging staging{1};
-  uring_ioctx ioctx{1, staging.context()};
+  uring_ioctx ioctx{staging.groups(), 1};
   ioctx.start();
   auto const object = file.open();
 
@@ -1952,7 +1949,7 @@ TEST_CASE("io_uring device reads whose copy event reports an error wait for the 
   constexpr std::size_t size = 4UL << 20;
   pattern_file const file{size};
   ioctx_staging staging{1};
-  uring_ioctx ioctx{1, staging.context()};
+  uring_ioctx ioctx{staging.groups(), 1};
   ioctx.start();
   auto const object = file.open();
 
@@ -1999,7 +1996,7 @@ TEST_CASE("io_uring device reads stay pending while the copy's stream reports a 
   constexpr std::size_t size = 1UL << 20;
   pattern_file const file{size};
   ioctx_staging staging{1};
-  uring_ioctx ioctx{1, staging.context()};
+  uring_ioctx ioctx{staging.groups(), 1};
   ioctx.start();
   auto const object = file.open();
   device_scratch dst{size};
@@ -2031,7 +2028,7 @@ TEST_CASE("io_uring device reads fail with the status that put the copy's contex
   constexpr std::size_t size = 1UL << 20;
   pattern_file const file{size};
   ioctx_staging staging{1};
-  uring_ioctx ioctx{1, staging.context()};
+  uring_ioctx ioctx{staging.groups(), 1};
   ioctx.start();
   auto const object = file.open();
   device_scratch dst{size};
@@ -2063,7 +2060,7 @@ TEST_CASE("io_uring device reads whose copy fails to start wait out a non-fatal 
   constexpr std::size_t size = 1UL << 20;
   pattern_file const file{size};
   ioctx_staging staging{1};
-  uring_ioctx ioctx{1, staging.context()};
+  uring_ioctx ioctx{staging.groups(), 1};
   ioctx.start();
   auto const object = file.open();
   device_scratch dst{size};
@@ -2099,7 +2096,7 @@ TEST_CASE("io_uring device reads order after the caller's default streams", "[io
   constexpr std::size_t size = 4UL << 20;
   pattern_file const file{size};
   ioctx_staging staging{1};
-  uring_ioctx ioctx{1, staging.context()};
+  uring_ioctx ioctx{staging.groups(), 1};
   ioctx.start();
   auto const object = file.open();
 

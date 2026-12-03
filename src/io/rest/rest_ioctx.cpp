@@ -54,8 +54,7 @@ namespace {
 /// The egress NIC (rest.interface, else the default route's) and the pool plan for it, from the
 /// calling thread's affinity.  Shared by rest_ioctx and planned_reactor_cpus so both see the
 /// same placement.
-std::pair<std::optional<memory::nic_topology>, rest_pool_plan> discover_and_plan(
-  std::size_t n_reactors, config const& cfg)
+detail::pool_placement discover_and_plan(std::size_t n_reactors, config const& cfg)
 {
   std::optional<memory::nic_topology> nic;
   try {
@@ -65,8 +64,31 @@ std::pair<std::optional<memory::nic_topology>, rest_pool_plan> discover_and_plan
   } catch (...) {
     nic.reset();  // no NIC information: the default count, unpinned
   }
-  auto plan = plan_rest_pool(n_reactors, cfg.pin_to_irq_cpus, nic);
-  return {std::move(nic), std::move(plan)};
+  auto affinities = plan_reactor_affinities(std::max<std::size_t>(1, n_reactors), cfg.devices);
+  auto plan = plan_rest_pool(n_reactors == 0 ? 0 : affinities.size(), cfg.pin_to_irq_cpus, nic);
+  // Automatic sizing is a pool-wide NIC target, with at least one worker per GPU.
+  auto const initial_size = affinities.size();
+  affinities.reserve(std::max(initial_size, plan.n_reactors));
+  for (std::size_t i = initial_size; i < plan.n_reactors; ++i) {
+    affinities.push_back(affinities[i % initial_size]);
+  }
+  if (!plan.pin_cpus.empty()) {
+    // An IRQ pin wins only inside the GPU's local CPU mask. Other workers keep
+    // their NUMA mask. Explicit profiles supersede IRQ pinning.
+    auto const irq_cpus = plan.pin_cpus;
+    plan.pin_cpus.resize(affinities.size());
+    for (std::size_t i = 0; i < affinities.size(); ++i) {
+      auto const local = memory::cpus_of_numa_node(affinities[i].numa_node);
+      auto const cpu   = irq_cpus[i % irq_cpus.size()];
+      bool const explicit_mask =
+        !cfg.workers.empty() && !cfg.workers[i % cfg.workers.size()].cpus.empty();
+      bool const local_irq =
+        local.empty() || std::find(local.begin(), local.end(), cpu) != local.end();
+      plan.pin_cpus[i] = !explicit_mask && local_irq ? cpu : -1;
+    }
+  }
+  plan.n_reactors = affinities.size();
+  return {std::move(plan), std::move(nic), std::move(affinities)};
 }
 
 std::shared_ptr<detail::pool_placement const> plan_pool(
@@ -75,16 +97,14 @@ std::shared_ptr<detail::pool_placement const> plan_pool(
   if (!ctx) { throw std::invalid_argument("rest_ioctx: reactor_context must be non-null"); }
   auto const& cfg = ctx->cfg();
   cfg.validate();
-  auto [nic, plan] = discover_and_plan(n_reactors, cfg);
-  // The default (2) is clamped to a one-reactor pool, as the hard-coded fan-out always was;
-  // an explicit value above the configured count is a configuration error.
-  if (n_reactors > 0 && cfg.fan_out > n_reactors && cfg.fan_out != config{}.fan_out) {
+  auto placement = discover_and_plan(n_reactors, cfg);
+  if (n_reactors > 0 && cfg.fan_out > placement.plan.n_reactors &&
+      cfg.fan_out != config{}.fan_out) {
     throw std::invalid_argument("rest_ioctx: rest.fan_out (" + std::to_string(cfg.fan_out) +
-                                ") exceeds rest_n_reactors (" + std::to_string(n_reactors) + ")");
+                                ") exceeds the reactor count (" +
+                                std::to_string(placement.plan.n_reactors) + ")");
   }
-  // Reactor 0 logs the one startup line once its thread is placed (the priority is known then).
-  return std::make_shared<detail::pool_placement const>(
-    detail::pool_placement{std::move(plan), std::move(nic)});
+  return std::make_shared<detail::pool_placement const>(std::move(placement));
 }
 
 }  // namespace
@@ -96,7 +116,8 @@ rest_ioctx::rest_ioctx(std::size_t n_reactors, std::shared_ptr<rest_reactor::rea
 
 std::vector<int> planned_reactor_cpus(std::size_t n_reactors, config const& cfg)
 {
-  auto cpus = discover_and_plan(n_reactors, cfg).second.pin_cpus;
+  auto cpus = discover_and_plan(n_reactors, cfg).plan.pin_cpus;
+  std::erase(cpus, -1);
   std::sort(cpus.begin(), cpus.end());
   cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
   return cpus;

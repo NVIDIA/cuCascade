@@ -108,7 +108,7 @@ static void usage(char const* prog)
             << "  cudf       – cudf default (mmap/pread)\n"
             << "  uring      – io_uring + DMA to GPU\n"
             << "  num_rows   – rows to read (0 = all)\n"
-            << "  n_reactors – uring reactor threads (default 2; uring only)\n"
+            << "  n_reactors – uring reactors per GPU (default 2; uring only)\n"
             << "  odirect    – 1 = O_DIRECT (default), 0 = buffered/page-cache "
                "(uring only)\n";
 }
