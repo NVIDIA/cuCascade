@@ -18,6 +18,7 @@
 #include "utils/cuda_test_utils.hpp"
 #include "utils/cudf_test_utils.hpp"
 #include "utils/disk_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/mock_test_utils.hpp"
 
 #include <cucascade/cudf/builtin_converters.hpp>
@@ -174,9 +175,11 @@ std::unique_ptr<cudf::table> make_typed_table_with_nulls(cudf::type_id type,
 
 TEST_CASE(
   "gpu disk spill from another current GPU orders after the source's writer on the null stream",
-  "[disk][gpu-converter][multi_gpu]")
+  "[disk][gpu-converter][multi-device]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires two CUDA devices"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires two CUDA devices");
+  }
   auto const backend = GENERATE(disk_io_backend::uring, disk_io_backend::cufile);
   auto* disk_space   = test::shared_disk_space_for(backend);
   if (disk_space == nullptr || !test::disk_space_can_write(*disk_space, /*device=*/true)) {
@@ -225,9 +228,11 @@ TEST_CASE(
 }
 
 TEST_CASE("gpu disk spill rejects an explicit stream from another device before creating a file",
-          "[disk][gpu-converter][multi_gpu]")
+          "[disk][gpu-converter][multi-device]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires two CUDA devices"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires two CUDA devices");
+  }
   auto const backend = GENERATE(disk_io_backend::uring, disk_io_backend::cufile);
   auto* disk_space   = test::shared_disk_space_for(backend);
   if (disk_space == nullptr || !test::disk_space_can_write(*disk_space, /*device=*/true)) {
