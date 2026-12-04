@@ -76,6 +76,17 @@ TEST_CASE("a failed open is not kept", "[io][object_cache]")
   CHECK(cache.find_or_open("s3://b/a", [&] { return object; }) == object);
 }
 
+TEST_CASE("an open that returns null fails and is not kept", "[io][object_cache]")
+{
+  object_cache cache;
+  CHECK_THROWS_AS(
+    cache.find_or_open("s3://b/a", [] { return std::shared_ptr<io_object>{}; }),
+    std::runtime_error);
+  CHECK(cache.size() == 0);
+  auto const object = std::make_shared<fake_object>("s3://b/a");
+  CHECK(cache.find_or_open("s3://b/a", [&] { return object; }) == object);
+}
+
 TEST_CASE("concurrent first opens of a path share one open", "[io][object_cache]")
 {
   object_cache cache;

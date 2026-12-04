@@ -25,6 +25,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -51,8 +52,8 @@ class object_cache {
   /**
    * @brief The handle kept for @p path, opening it with @p open on the first call.
    *
-   * Concurrent first calls for one path share one call of @p open. If it throws, every one of them
-   * rethrows its exception and nothing is kept, so a later call opens again.
+   * Concurrent first calls for one path share one call of @p open. If it throws or returns null,
+   * every one of them throws and nothing is kept, so a later call opens again.
    */
   template <typename Open>
   std::shared_ptr<io_object> find_or_open(std::string const& path, Open&& open)
@@ -69,7 +70,9 @@ class object_cache {
     }
     if (!first) { return opened.get(); }
     try {
-      opening.set_value(std::forward<Open>(open)());
+      auto object = std::forward<Open>(open)();
+      if (!object) { throw std::runtime_error("object_cache: opening " + path + " returned null"); }
+      opening.set_value(std::move(object));
     } catch (...) {
       {
         std::lock_guard lock(_mutex);

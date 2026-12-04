@@ -22,6 +22,7 @@
 
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 namespace cucascade::io {
@@ -35,6 +36,9 @@ advising_reader::advising_reader(std::shared_ptr<ioctx> context,
     _admission(std::move(admission)),
     _min_advise_bytes(min_advise_bytes)
 {
+  if (!_context || !_object || !_admission) {
+    throw std::invalid_argument("advising_reader: context, object and admission must not be null");
+  }
 }
 
 advising_reader::~advising_reader() = default;

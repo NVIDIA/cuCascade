@@ -18,6 +18,8 @@
 
 #include "io/rest/loopback_range_server.hpp"
 
+#include <cucascade/io/advising_reader.hpp>
+#include <cucascade/io/column_admission.hpp>
 #include <cucascade/io/scan_cache.hpp>
 
 #include <cuda_runtime.h>
@@ -31,6 +33,7 @@
 #include <cstdint>
 #include <memory>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -93,6 +96,16 @@ TEST_CASE("an advising reader knows the size of its object", "[io][advising_read
   auto reader = cache.open(object_path);
   CHECK(reader->size() == object_bytes);
   CHECK(reader->supports_device_read());
+}
+
+TEST_CASE("an advising reader rejects null handles", "[io][advising_reader]")
+{
+  using cucascade::io::advising_reader;
+  using cucascade::io::column_admission;
+  auto const admission = std::make_shared<column_admission>(
+    cucascade::io::column_admission_config{.budget_bytes = 1UL << 20});
+  CHECK_THROWS_AS(advising_reader(nullptr, nullptr, admission, 1), std::invalid_argument);
+  CHECK_THROWS_AS(advising_reader(nullptr, nullptr, nullptr, 1), std::invalid_argument);
 }
 
 TEST_CASE("a read the policy admits is served from the cache the next time",

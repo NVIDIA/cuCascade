@@ -57,6 +57,7 @@ class advising_reader {
    * @param admission Policy that decides what to advise, keyed by the object's path. Shared
    * between all the files of a scan.
    * @param min_advise_bytes Reads smaller than this are not advised. 0 advises nothing.
+   * @throws std::invalid_argument If @p context, @p object or @p admission is null.
    */
   advising_reader(std::shared_ptr<ioctx> context,
                   std::shared_ptr<io_object> object,
@@ -77,12 +78,18 @@ class advising_reader {
   [[nodiscard]] std::size_t host_read(std::size_t offset, std::size_t size, std::uint8_t* dst);
 
   /// Start reading [offset, offset + size) into host memory.
+  ///
+  /// Both asynchronous read methods return a deferred future: `wait_for` and `wait_until` report
+  /// `std::future_status::deferred`. Getting, waiting on or destroying the future joins the read,
+  /// so keep @p dst alive until then and join from outside the I/O completion path.
   [[nodiscard]] std::future<std::size_t> host_read_async(std::size_t offset,
                                                          std::size_t size,
                                                          std::uint8_t* dst);
 
   /// Start reading [offset, offset + size) into device memory. The read is not ordered with the
-  /// work already on @p stream; synchronize the stream before using the data.
+  /// work already on @p stream, and synchronizing the stream does not wait for it. Finish any prior
+  /// use of @p dst before starting the read, and wait on the returned future before using the
+  /// data. The future is deferred, as for host_read_async().
   [[nodiscard]] std::future<std::size_t> device_read_async(std::size_t offset,
                                                            std::size_t size,
                                                            std::uint8_t* dst,
