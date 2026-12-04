@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include "utils/hardware_requirements.hpp"
+
 #include <cucascade/error.hpp>
 #include <cucascade/io/cufile/config.hpp>
 #include <cucascade/io/cufile/cufile_api.hpp>
@@ -1025,7 +1027,7 @@ TEST_CASE("an arena registers on its own GPU whichever device is current",
 {
   int devices = 0;
   if (!cufile_usable() || cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) {
-    SKIP("requires two CUDA devices and a cuFile driver");
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires two CUDA devices and a cuFile driver");
   }
   fresh_arenas fresh;
   substituted_api api;
@@ -1538,7 +1540,7 @@ TEST_CASE("cufile device I/O runs on the reactor of the buffer's GPU",
 {
   int devices = 0;
   if (!cufile_usable() || cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) {
-    SKIP("requires two CUDA devices and a cuFile driver");
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires two CUDA devices and a cuFile driver");
   }
   auto const expected = pattern(2 * MiB + 99, 12);
   scratch_file file{expected};
