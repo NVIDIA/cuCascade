@@ -201,19 +201,21 @@ bool numa_region_pinned_host_memory_resource::operator==(
 int gpu_numa_node(int device_id) noexcept
 {
   if (device_id < 0) { return -1; }
-  char pci_buf[32] = {0};
-  if (cudaDeviceGetPCIBusId(pci_buf, sizeof(pci_buf), device_id) != cudaSuccess) { return -1; }
-  // CUDA returns IDs like "0000:65:00.0"; sysfs uses lower-case form.
-  std::string pci(pci_buf);
-  for (auto& c : pci) {
-    c = static_cast<char>(std::tolower(c));
-  }
-  std::ifstream f("/sys/bus/pci/devices/" + pci + "/numa_node");
-  if (!f.is_open()) { return -1; }
-  std::string content;
-  std::getline(f, content);
-  if (content.empty()) { return -1; }
+  // Building the sysfs path and reading the file can allocate, so the whole lookup is guarded: an
+  // allocation failure must give the documented -1, not terminate through `noexcept`.
   try {
+    char pci_buf[32] = {0};
+    if (cudaDeviceGetPCIBusId(pci_buf, sizeof(pci_buf), device_id) != cudaSuccess) { return -1; }
+    // CUDA returns IDs like "0000:65:00.0"; sysfs uses lower-case form.
+    std::string pci(pci_buf);
+    for (auto& c : pci) {
+      c = static_cast<char>(std::tolower(c));
+    }
+    std::ifstream f("/sys/bus/pci/devices/" + pci + "/numa_node");
+    if (!f.is_open()) { return -1; }
+    std::string content;
+    std::getline(f, content);
+    if (content.empty()) { return -1; }
     return std::stoi(content);
   } catch (...) {
     return -1;
