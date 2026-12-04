@@ -183,6 +183,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     data/test_gpu_disk_converters.cpp
     data/test_representation_converter.cpp
     cudf/test_gpu_to_gpu_converter.cpp
+    cudf/test_pinned_host_pool_cudf_provider.cpp
     cudf/test_release_table_stream.cpp
     # Main test runner
     unittest.cpp)
