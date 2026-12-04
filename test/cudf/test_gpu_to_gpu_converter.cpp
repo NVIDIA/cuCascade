@@ -12,6 +12,7 @@
 #include "cucascade/utils/cleanup_utils.hpp"
 #include "utils/cuda_test_utils.hpp"
 #include "utils/cudf_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/mixed_table.hpp"
 #include "utils/peer_access_utils.hpp"
 
@@ -47,10 +48,11 @@ void require_peer_pools(memory_space const* source, memory_space const* destinat
   switch (result.status()) {
     case pool_peer_access_status::GRANTED: break;
     case pool_peer_access_status::UNSUPPORTED:
-      SKIP("device pair does not support peer access");
+      CUCASCADE_SKIP_MISSING_HARDWARE("device pair does not support peer access");
       break;
     case pool_peer_access_status::VERIFICATION_FAILED:
-      SKIP("peer DMA byte verification failed; direct-peer path unavailable");
+      CUCASCADE_SKIP_MISSING_HARDWARE(
+        "peer DMA byte verification failed; direct-peer path unavailable");
       break;
     case pool_peer_access_status::CUDA_ERROR:
       FAIL("pool peer-access request failed: " << cudaGetErrorName(result.error()) << ": "
@@ -66,7 +68,9 @@ namespace cucascade {
 TEST_CASE("gpu_to_gpu conversion copies content correctly across GPUs",
           "[gpu-to-gpu-converter][multi-device][cross-gpu-correctness]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   reservation_manager_configurator builder;
   builder.set_gpu_ids({kSourceDevice, kTargetDevice})

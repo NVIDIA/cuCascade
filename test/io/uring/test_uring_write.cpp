@@ -17,6 +17,7 @@
 
 #include "io/detail/local_descriptor.hpp"
 #include "utils/child_test_runner.hpp"
+#include "utils/hardware_requirements.hpp"
 
 #include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/config.hpp>
@@ -1783,7 +1784,7 @@ TEST_CASE("uring per-GPU pool sends a device request to the reactors of its GPU"
 {
   int device_count = 0;
   REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
-  if (device_count < 2) { SKIP("requires two CUDA devices"); }
+  if (device_count < 2) { CUCASCADE_SKIP_MISSING_HARDWARE("requires two CUDA devices"); }
 
   staging_resource staging;
   uring_ioctx ctx{

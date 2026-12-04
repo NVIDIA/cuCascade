@@ -16,6 +16,7 @@
  */
 
 #include "utils/cudf_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/mock_test_utils.hpp"
 #include "utils/range_test_utils.hpp"
 
@@ -326,7 +327,7 @@ TEST_CASE("gpu_table_representation device_id on another GPU",
 {
   int device_count = 0;
   if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
-    SKIP("requires at least two CUDA devices");
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices");
   }
 
   rmm::cuda_set_device_raii const pin_device{rmm::cuda_device_id{1}};
@@ -427,7 +428,7 @@ TEST_CASE("gpu cross-device conversion copies every byte in both directions",
 {
   int device_count = 0;
   if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
-    SKIP("requires two available CUDA devices");
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires two available CUDA devices");
   }
   auto const source      = GENERATE(0, 1);
   auto const destination = 1 - source;
@@ -444,10 +445,12 @@ TEST_CASE("gpu cross-device conversion copies every byte in both directions",
   if (grant_pools) {
     for (auto const* owner : {src_space, dst_space}) {
       auto const pool = owner->get_memory_resource_of<memory::Tier::GPU>()->pool_handle();
-      if (pool == nullptr) { SKIP("the memory space does not expose its CUDA pool"); }
+      if (pool == nullptr) {
+        CUCASCADE_SKIP_MISSING_HARDWARE("the memory space does not expose its CUDA pool");
+      }
       auto const accessor = owner == src_space ? destination : source;
       if (!memory::grant_pool_peer_access(pool, owner->get_device_id(), accessor).granted()) {
-        SKIP("pool peer access was not granted on this hardware");
+        CUCASCADE_SKIP_MISSING_HARDWARE("pool peer access was not granted on this hardware");
       }
     }
   }
