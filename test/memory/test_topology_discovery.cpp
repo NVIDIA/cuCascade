@@ -29,6 +29,8 @@
  * - Run all tests: ./test_executable "[memory_space]"
  */
 
+#include "utils/hardware_requirements.hpp"
+
 #include <cucascade/memory/net_topology.hpp>
 #include <cucascade/memory/topology_discovery.hpp>
 
@@ -348,7 +350,7 @@ TEST_CASE("Default Topology Discovery does not initialize CUDA while visibility 
   int status = 0;
   REQUIRE(waitpid(child, &status, 0) == child);
   if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
-    SKIP("requires NVML and at least two visible GPUs");
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires NVML and at least two visible GPUs");
   }
   REQUIRE(WIFEXITED(status));
   REQUIRE(WEXITSTATUS(status) == 0);

@@ -56,7 +56,8 @@ Tooling and environments come from pixi (`pixi.toml`); lint tool versions are pi
   env fails in code you did not touch, check whether `cuda-13-stable` builds before debugging it.
 - Multi-GPU tests are tagged `[.multi-device]` (hidden) or skip with fewer than two GPUs, so CI
   never runs them. For cross-device changes run `<binary> "[multi-device]"` on a multi-GPU
-  machine, or say that they were not run.
+  machine, or say that they were not run. Set `CUCASCADE_REQUIRE_HARDWARE=1` to turn missing-hardware
+  skips (`CUCASCADE_SKIP_MISSING_HARDWARE`) into failures.
 
 ## Where things go
 

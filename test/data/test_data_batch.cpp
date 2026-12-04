@@ -16,6 +16,7 @@
  */
 
 #include "utils/cudf_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/mock_test_utils.hpp"
 
 #include <cucascade/cuda/event.hpp>
@@ -1372,7 +1373,7 @@ TEST_CASE("reader event pools remain device-local across representation replacem
 {
   int device_count = 0;
   if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
-    SKIP("requires at least two CUDA devices");
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices");
   }
 
   auto batch =
