@@ -854,7 +854,8 @@ std::size_t fs_cache::retired_generation_count() const noexcept
 cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
                                                     std::span<const byte_range> ranges,
                                                     std::optional<int> gpu_id,
-                                                    std::uint8_t eviction_priority)
+                                                    std::uint8_t eviction_priority,
+                                                    bool bridge_gaps)
 {
   if (!_armed) { return cache_handle(); }
 
@@ -873,7 +874,7 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
   // opposite edges -- `merge` folds those to a whole-chunk fill, and the whole
   // chunk is then read to serve a few kilobytes.
   auto const alignment = std::max<size_t>(1, _io_ctx->min_alignment_requirement());
-  auto const gap       = _io_ctx->merge_gap_size();
+  auto const gap       = bridge_gaps ? _io_ctx->merge_gap_size() : std::size_t{0};
 
   std::vector<std::pair<size_t, size_t>> spans;  // [lo, hi), aligned and EOF-clamped
   spans.reserve(ranges.size());
@@ -994,6 +995,35 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
   rollback.committed = true;  // The evictor now owns exactly one release per subscription.
 
   return cache_handle(std::move(req), std::move(generation));
+}
+
+bool fs_cache::refresh_if_cached(const io_object& obj,
+                                 std::span<const byte_range> ranges,
+                                 std::uint8_t eviction_priority)
+{
+  if (!_armed) { return false; }
+  auto const generation = generation_for(obj, nullptr);
+  if (!generation) { return false; }
+  for (auto const& r : ranges) {
+    if (r.offset() < 0 || r.size() <= 0) { continue; }
+    auto const lo = static_cast<size_t>(r.offset());
+    if (lo >= obj.size()) { continue; }
+    range const wanted{lo, std::min(static_cast<size_t>(r.size()), obj.size() - lo)};
+    auto const chunks =
+      generation->fetch_chunks(wanted.offset, wanted.size, coverage_policy::partial);
+    auto const positions = (wanted.end() - 1) / _chunk_size - wanted.offset / _chunk_size + 1;
+    if (chunks.size() != positions) { return false; }
+    for (auto* chunk : chunks) {
+      auto const needed = intersect(wanted, range{chunk->offset, _chunk_size});
+      // The pin keeps the chunk from being reclaimed while its priority is raised.
+      if (!chunk->state.try_pin_covering(chunk->offset, _chunk_size, needed.offset, needed.end())) {
+        return false;
+      }
+      chunk->raise_eviction_priority(eviction_priority);
+      chunk->state.release_read();
+    }
+  }
+  return true;
 }
 
 prepare_result fs_cache::prepare_request(prefetch_request& req, bool wait_for_eviction)

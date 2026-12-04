@@ -605,10 +605,21 @@ class fs_cache {
  private:
   struct cached_copy_retirement;
 
+  /// @param bridge_gaps Fuse ranges whose gap is within the backend's merge gap, as a prefetch
+  ///        of a scan wants. Advice that names exactly the ranges to keep passes false, so the
+  ///        bytes between them are neither filled nor kept.
   [[nodiscard]] cache_handle initiate_prefetching_request(const io_object& obj,
                                                           std::span<const byte_range> ranges,
                                                           std::optional<int> gpu_id      = {},
-                                                          std::uint8_t eviction_priority = 0);
+                                                          std::uint8_t eviction_priority = 0,
+                                                          bool bridge_gaps               = true);
+
+  /// If every byte of @p ranges is cached, raise the eviction priority of their chunks to
+  /// @p eviction_priority and return true; otherwise return false. A read of cached ranges then
+  /// needs no request, so repeated hits add nothing for the evictor to track.
+  [[nodiscard]] bool refresh_if_cached(const io_object& obj,
+                                       std::span<const byte_range> ranges,
+                                       std::uint8_t eviction_priority);
 
   /// Attach staging buffers to @p handle's request, so a following @ref prefetch
   /// has chunks it can claim: a chunk without a buffer cannot be taken for

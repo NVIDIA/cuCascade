@@ -55,11 +55,17 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset, 
   auto const& path  = _object->object_path();
   auto const advice = _admission->advise(path, offset, size, _object->size());
   if (advice.ranges.empty()) { return nullptr; }
+  // A read of chunks that are all cached needs no request: one per read would leave a record per
+  // read for the evictor to track while the chunks stay cached.
+  if (cache->refresh_if_cached(*_object, advice.ranges, advice.eviction_priority)) {
+    return nullptr;
+  }
 
   // An empty handle means the cache had no new work to enqueue (every range coalesced with an
-  // existing request): the read then goes through the cache without one.
+  // existing request): the read then goes through the cache without one. Only the admitted ranges
+  // are filled: bridging the gap between two of them would cache bytes the policy refused.
   auto handle = cache->initiate_prefetching_request(
-    *_object, advice.ranges, std::nullopt, advice.eviction_priority);
+    *_object, advice.ranges, std::nullopt, advice.eviction_priority, /*bridge_gaps=*/false);
   if (!handle) { return nullptr; }
   if (auto const prepared = cache->prepare(handle, true);
       prepared != cache::prepare_result::prepared) {
