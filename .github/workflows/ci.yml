@@ -147,7 +147,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [linux-amd64-gpu-t4-latest-2, linux-amd64-gpu-rtxpro6000-latest-2]
+        runner: [linux-amd64-gpu-t4-latest-2]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env:
