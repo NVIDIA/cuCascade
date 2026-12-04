@@ -106,6 +106,8 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
   // Pin the whole cache now. A pool that grows on demand makes every cached read wait for it.
   host.initial_number_pools = (cfg.cache_bytes + pool_bytes - 1) / pool_bytes;
   host.initial_pool_threads = cfg.pinning_threads;
+  // The pool dies with the last reader, so other components must not borrow from it.
+  host.share_host_pool = false;
   std::vector<cucascade::memory::memory_space_config> spaces;
   spaces.emplace_back(host);
   _state->memory =
