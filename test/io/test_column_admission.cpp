@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include "utils/allocation_counter.hpp"
+
 #include <cucascade/io/column_admission.hpp>
 
 #include <catch2/catch_all.hpp>
@@ -24,6 +26,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -387,4 +390,173 @@ TEST_CASE("a chunk covered by more than 65535 admitted pieces is counted once",
 TEST_CASE("a zero chunk size is rejected", "[cache][admission]")
 {
   CHECK_THROWS_AS(column_admission({.budget_bytes = 1, .chunk_bytes = 0}), std::invalid_argument);
+}
+
+TEST_CASE("table and column names that join to the same path stay distinct", "[cache][admission]")
+{
+  column_admission policy(config(1 << 20));
+  std::array<std::uint32_t, 1> const column_of_chunk{0};
+  std::array<std::uint64_t, 1> const offsets{0};
+  std::array<std::uint64_t, 1> const sizes{4000};
+  policy.register_layout("f1", "a/b", {"c"}, column_of_chunk, offsets, sizes);
+  policy.register_layout("f2", "a", {"b/c"}, column_of_chunk, offsets, sizes);
+  std::ignore    = policy.advise("f1", 0, 4000, object_size);
+  auto const all = policy.stats();
+  REQUIRE(all.size() == 2);
+  CHECK(all[0].registered == 4000);
+  CHECK(all[0].requested == 4000);
+  CHECK(all[1].registered == 4000);
+  CHECK(all[1].requested == 0);
+}
+
+TEST_CASE("overlapping column chunks are rejected", "[cache][admission]")
+{
+  column_admission policy(config(1 << 20));
+  std::vector<std::string> const columns{"a", "b"};
+  std::array<std::uint32_t, 2> const column_of_chunk{0, 1};
+  std::array<std::uint64_t, 2> const offsets{0, 1000};
+  std::array<std::uint64_t, 2> const sizes{4000, 1000};
+  CHECK_THROWS_AS(policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes),
+                  std::invalid_argument);
+  CHECK_FALSE(policy.has_layout("f1"));
+  CHECK(policy.stats().empty());
+}
+
+TEST_CASE("an empty column chunk is ignored", "[cache][admission]")
+{
+  // "e" is empty at 1500, inside chunk 1; "b" starts at 1500.
+  column_admission policy(config(1 << 20));
+  std::vector<std::string> const columns{"a", "e", "b"};
+  std::array<std::uint32_t, 3> const column_of_chunk{0, 1, 2};
+  std::array<std::uint64_t, 3> const offsets{0, 1500, 1500};
+  std::array<std::uint64_t, 3> const sizes{1500, 0, 1500};
+  policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
+  std::ignore = policy.advise("f1", 1000, 1000, object_size);
+  CHECK(stat(policy, "t/e").requested == 0);
+  CHECK(stat(policy, "t/e").admitted_footprint == 0);
+  CHECK(stat(policy, "t/a").requested == 500);
+  CHECK(stat(policy, "t/b").requested == 500);
+}
+
+TEST_CASE("an empty read, or one past the end of the object, gets no advice", "[cache][admission]")
+{
+  column_admission policy(config(1 << 20));
+  register_file(policy, "f1");
+  for (std::string const path : {"f1", "other"}) {
+    CHECK(policy.advise(path, 1000, 0, object_size).ranges.empty());
+    CHECK(policy.advise(path, 3000, 100, 2000).ranges.empty());
+  }
+  CHECK(stat(policy, "t/a").requested == 0);
+  // A read that runs past the end is clipped to it.
+  auto const clipped = policy.advise("other", 1500, 1000, 2000);
+  REQUIRE(clipped.ranges.size() == 1);
+  CHECK(clipped.ranges[0].offset() == 1000);
+  CHECK(clipped.ranges[0].size() == 1000);
+}
+
+TEST_CASE("a column chunk at a huge offset needs no memory sized by the offset",
+          "[cache][admission]")
+{
+  constexpr std::uint64_t far = std::uint64_t{1} << 50;
+  column_admission policy(config(1000));
+  std::vector<std::string> const columns{"a"};
+  std::array<std::uint32_t, 1> const column_of_chunk{0};
+  std::array<std::uint64_t, 1> const offsets{far};
+  std::array<std::uint64_t, 1> const sizes{1};
+  cucascade::test::scoped_allocation_counter counter;
+  policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
+  auto const advice = policy.advise("f1", far, 1, far + 1);
+  REQUIRE(advice.ranges.size() == 1);
+  CHECK(stat(policy, "t/a").admitted_footprint == 1000);
+}
+
+TEST_CASE("an unregistered read is advised only if it fits the free budget", "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  CHECK(policy.advise("other", 0, 5000, object_size).ranges.empty());
+  CHECK_FALSE(policy.advise("other", 0, 4000, object_size).ranges.empty());
+  register_file(policy, "f1");
+  REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size).ranges.empty());  // budget now full
+  CHECK(policy.advise("other", 0, 1000, object_size).ranges.empty());
+}
+
+TEST_CASE("a failed registration leaves nothing behind", "[cache][admission]")
+{
+  std::vector<std::string> const columns{"a", "b"};
+  std::array<std::uint32_t, 2> const column_of_chunk{0, 1};
+  std::array<std::uint64_t, 2> const offsets{0, 4000};
+  std::array<std::uint64_t, 2> const sizes{4000, 4000};
+  for (std::size_t n = 1;; ++n) {
+    column_admission policy(config(1 << 20));
+    register_file(policy, "f0");  // so that some columns exist already
+    bool failed = false;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_at(n);
+      try {
+        policy.register_layout("f1", "u", columns, column_of_chunk, offsets, sizes);
+      } catch (std::bad_alloc const&) {
+        failed = true;
+      }
+      if (!failed) { break; }
+    }
+    INFO("allocation " << n);
+    CHECK_FALSE(policy.has_layout("f1"));
+    CHECK(policy.stats().size() == 2);
+    // A retry registers the file, and its columns work.
+    policy.register_layout("f1", "u", columns, column_of_chunk, offsets, sizes);
+    CHECK_FALSE(policy.advise("f1", 4000, 4000, object_size).ranges.empty());
+    CHECK(stat(policy, "u/b").admitted_footprint == 4000);
+  }
+}
+
+std::vector<std::uint64_t> footprints(column_admission const& policy)
+{
+  std::vector<std::uint64_t> out;
+  for (auto const& s : policy.stats()) {
+    out.push_back(s.admitted_footprint);
+  }
+  return out;
+}
+
+TEST_CASE("a failed admission or replacement admits and releases nothing", "[cache][admission]")
+{
+  // As in the replacement test above: b is admitted after a, sharing chunk 2, then c replaces both.
+  std::vector<std::string> const columns{"a", "b", "c"};
+  std::array<std::uint32_t, 3> const column_of_chunk{0, 1, 2};
+  std::array<std::uint64_t, 3> const offsets{0, 2500, 5000};
+  std::array<std::uint64_t, 3> const sizes{2500, 2500, 4000};
+  std::array<std::pair<std::uint64_t, std::uint64_t>, 2> const reads{{{2500, 2500}, {5000, 4000}}};
+  // Fail each allocation of the first read, then each allocation of the second.
+  for (std::size_t r = 0; r < reads.size(); ++r) {
+    for (std::size_t n = 1;; ++n) {
+      column_admission policy(config(5000));
+      policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
+      REQUIRE_FALSE(policy.advise("f1", 0, 2500, object_size).ranges.empty());
+      REQUIRE(policy.advise("f1", 5000, 4000, object_size).ranges.empty());  // c rank 1
+      for (std::size_t k = 0; k < r; ++k) {
+        std::ignore = policy.advise("f1", reads[k].first, reads[k].second, object_size);
+      }
+      auto const before = footprints(policy);
+      bool failed       = false;
+      {
+        cucascade::test::scoped_allocation_counter counter;
+        counter.fail_at(n);
+        try {
+          std::ignore = policy.advise("f1", reads[r].first, reads[r].second, object_size);
+        } catch (std::bad_alloc const&) {
+          failed = true;
+        }
+      }
+      if (!failed) { break; }
+      INFO("read " << r << ", allocation " << n);
+      CHECK(footprints(policy) == before);
+      // The policy still works: c replaces a and b, and nothing else fits next to it.
+      for (int i = 0; i < 3; ++i) {
+        std::ignore = policy.advise("f1", 5000, 4000, object_size);
+      }
+      CHECK(footprints(policy) == std::vector<std::uint64_t>{0, 0, 4000});
+      CHECK(policy.advise("f1", 2500, 2500, object_size).ranges.empty());
+    }
+  }
 }

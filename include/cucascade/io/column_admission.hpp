@@ -22,12 +22,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cucascade::io {
@@ -68,12 +70,15 @@ struct admission_advice {
 
 /// Per-column accounting, in bytes.
 struct column_stats {
-  std::string name;                     ///< "<table>/<column>"
-  std::uint64_t registered{0};          ///< size of the column in every registered file
-  std::uint64_t requested{0};           ///< bytes of the column that reads asked for
-  std::uint64_t admitted{0};            ///< requested bytes the policy asked the cache to keep
-  std::uint64_t refused{0};             ///< requested bytes the policy left uncached
-  std::uint64_t admitted_footprint{0};  ///< cache footprint of the column's admitted pieces
+  std::string name;             ///< "<table>/<column>"
+  std::uint64_t registered{0};  ///< size of the column in every registered file
+  std::uint64_t requested{0};   ///< bytes of the column that reads asked for
+  std::uint64_t admitted{0};    ///< requested bytes the policy asked the cache to keep
+  std::uint64_t refused{0};     ///< requested bytes the policy left uncached
+  /// Cache footprint charged to the column when its pieces were admitted. A chunk that an earlier
+  /// admitted column already held is charged to that column alone, and stays charged to nobody
+  /// else when that column is replaced, so the sum over columns can be below the footprint in use.
+  std::uint64_t admitted_footprint{0};
   double rank{0.0};  ///< requested / registered: how often the column is read in full
 };
 
@@ -111,9 +116,10 @@ class column_admission {
    * @param columns Column names.
    * @param column_of_chunk For each column chunk, its index into @p columns.
    * @param offsets For each column chunk, its byte offset in the file.
-   * @param sizes For each column chunk, its size in bytes.
+   * @param sizes For each column chunk, its size in bytes. Empty column chunks are ignored.
    * @throws std::invalid_argument If the arrays differ in length, a column index is out of range,
-   * or a column chunk's end does not fit in a signed 64-bit offset.
+   * a column chunk's end does not fit in a signed 64-bit offset, or two non-empty column chunks
+   * overlap. Nothing is registered then.
    */
   void register_layout(std::string const& path,
                        std::string const& table,
@@ -129,10 +135,12 @@ class column_admission {
    * @brief Decide what the cache should keep of the read [@p offset, @p offset + @p size) of @p
    * path.
    *
-   * For a registered file the read is split by column, each column is admitted or refused, and the
-   * admitted parts are returned. For an unregistered file the whole read is advised.
+   * The read is first clipped to the object; an empty read gets no advice. For a registered file
+   * the read is split by column, each column is admitted or refused, and the admitted parts are
+   * returned. For an unregistered file the whole read is advised if its chunks fit in the part of
+   * the budget that admitted columns leave free, and nothing otherwise.
    *
-   * @param object_bytes Size of the object, to clip the chunk-aligned ranges.
+   * @param object_bytes Size of the object, to clip the read and the chunk-aligned ranges.
    * @throws std::invalid_argument If the read's end or @p object_bytes does not fit in a signed
    * 64-bit offset.
    */
@@ -147,6 +155,10 @@ class column_admission {
  private:
   /// A piece is all of one column in one file: (column << 32) | file.
   using piece_key = std::uint64_t;
+  /// (table, column): kept apart, so that names containing '/' cannot collide.
+  using column_key = std::pair<std::string, std::string>;
+  /// The chunks each admitted piece of a column holds, computed before the column is released.
+  using release_plan = std::vector<std::pair<piece_key, std::vector<std::uint64_t>>>;
 
   struct segment {
     std::uint64_t begin;
@@ -155,9 +167,10 @@ class column_admission {
   };
   struct layout {
     std::uint32_t file;             // index of the file in registration order
-    std::vector<segment> segments;  // sorted by offset
-    /// For each cache chunk of the file, how many admitted pieces cover it.
-    std::vector<std::uint32_t> chunk_refs;
+    std::vector<segment> segments;  // non-empty, sorted by offset, not overlapping
+    /// For each cache chunk of the file that a piece was ever admitted on, how many admitted pieces
+    /// cover it. Sparse, so a footer with a huge offset does not size anything by it.
+    std::unordered_map<std::uint64_t, std::uint32_t> chunk_refs;
   };
   struct column_state {
     std::string name;
@@ -171,17 +184,22 @@ class column_admission {
 
   [[nodiscard]] static piece_key key_of(std::uint32_t column, std::uint32_t file) noexcept;
   [[nodiscard]] double rank(std::uint32_t column) const;
+  /// How many admitted pieces of @p file cover @p chunk.
+  [[nodiscard]] static std::uint32_t refs(layout const& file, std::uint64_t chunk);
   /// The cache chunks of @p file that hold @p column, in ascending order.
   [[nodiscard]] std::vector<std::uint64_t> piece_chunks(layout const& file,
                                                         std::uint32_t column) const;
   /// Bytes of @p chunks that no admitted piece of @p file covers yet.
   [[nodiscard]] std::uint64_t uncovered_bytes(layout const& file,
                                               std::vector<std::uint64_t> const& chunks) const;
-  /// Stop counting the pieces of @p column against the budget.
-  void release(std::uint32_t column);
+  /// What releasing @p column must undo.
+  [[nodiscard]] release_plan plan_release(std::uint32_t column) const;
+  /// Stop counting the pieces of @p column, as listed in @p plan, against the budget.
+  void release(std::uint32_t column, release_plan const& plan) noexcept;
   /// The admitted columns that admitting @p chunks of @p file for @p column would replace, lowest
-  /// rank first, or none if they cannot make room. Columns in @p in_read are kept.
-  [[nodiscard]] std::vector<std::uint32_t> replacement_victims(
+  /// rank first, with what releasing each must undo, or none if they cannot make room. Columns in
+  /// @p in_read are kept.
+  [[nodiscard]] std::vector<std::pair<std::uint32_t, release_plan>> replacement_victims(
     std::uint32_t column,
     layout const& file,
     std::vector<std::uint64_t> const& chunks,
@@ -192,7 +210,7 @@ class column_admission {
   column_admission_config _config;
   mutable std::mutex _mutex;
   std::unordered_map<std::string, layout> _layouts;
-  std::unordered_map<std::string, std::uint32_t> _column_ids;
+  std::map<column_key, std::uint32_t> _column_ids;
   std::vector<column_state> _columns;
   std::vector<layout*> _layout_of_file;  // by file index; the map's nodes do not move
   std::unordered_set<piece_key> _admitted;
