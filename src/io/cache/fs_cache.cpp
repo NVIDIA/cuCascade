@@ -245,6 +245,77 @@ struct generation_deleter {
     }
   }
 };
+
+/// Largest slice that contiguous chunk fills are merged into: the REST reactor's largest GET. A
+/// slice's chunks are published together when its last byte lands, so a larger run would hold
+/// finished chunks back.
+constexpr std::size_t max_merged_fill_bytes = 16UL << 20;
+
+/**
+ * @brief Merge the fill @p rng of @p chunk into the last slice of @p prepared when that slice
+ *        holds cache chunks and ends exactly where @p rng starts.
+ *
+ * One slice per chunk makes the reactor issue one GET per chunk: a 256 KiB GET spends most of
+ * its time waiting for the first byte. A slice holding a run of contiguous fills lets it issue
+ * one GET for the whole run.
+ *
+ * @param device_dst Where @p rng lands on the device, or null for a host-only slice. A device
+ *        slice is merged only when its destination continues the last slice's.
+ * @param first Index of the first slice that may be merged into (an earlier one belongs to
+ *        another request).
+ * @param chunk_size The cache's chunk size: @p chunk must directly follow the last slice's last
+ *        chunk, and @p rng must start at @p chunk's start.
+ * @return Whether @p rng was merged; if not, the caller appends its own slice.
+ */
+bool merge_fill(std::vector<prepared_io_slice>& prepared,
+                std::size_t first,
+                range rng,
+                cached_chunk* chunk,
+                std::uint8_t const* device_dst,
+                std::size_t chunk_size)
+{
+  if (prepared.size() <= first) { return false; }
+  auto& last = prepared.back();
+  if (!last.is_fragmented() || last.rng.end() != rng.offset || rng.offset != chunk->offset ||
+      last.rng.size + rng.size > max_merged_fill_bytes) {
+    return false;
+  }
+  auto& chunks = std::get<std::vector<cached_chunk*>>(last.h_buffer.buffer);
+  if (chunks.back()->offset + chunk_size != chunk->offset) { return false; }
+  if ((device_dst == nullptr) != (last.d_buffer.data == nullptr)) { return false; }
+  if (device_dst != nullptr && last.d_buffer.data + last.rng.size != device_dst) { return false; }
+  chunks.push_back(chunk);
+  last.rng.size += rng.size;
+  return true;
+}
+
+/**
+ * @brief Extend the last slice of @p prepared by the miss @p rng when that slice is a miss into
+ *        the caller's buffer that ends exactly where @p rng starts, in the file and in @p dst.
+ *
+ * A miss reads into the caller's buffer and fills no chunk, so nothing is published per chunk and
+ * the run need not be capped: the reactor splits a large slice into GETs of its own size.
+ *
+ * @param first Index of the first slice that may be extended (an earlier one belongs to another
+ *        request).
+ * @return Whether @p rng was merged; if not, the caller appends its own slice.
+ */
+bool merge_miss(std::vector<prepared_io_slice>& prepared,
+                std::size_t first,
+                range rng,
+                std::uint8_t* dst)
+{
+  if (prepared.size() <= first) { return false; }
+  auto& last = prepared.back();
+  if (!last.is_contiguous() || last.on_complete || last.d_buffer.data != nullptr ||
+      last.rng.end() != rng.offset) {
+    return false;
+  }
+  auto* const last_dst = std::get<std::uint8_t*>(last.h_buffer.buffer);
+  if (last_dst + last.rng.size != dst) { return false; }
+  last.rng.size += rng.size;
+  return true;
+}
 }  // namespace
 
 struct fs_cache::cached_copy_retirement {
@@ -783,7 +854,8 @@ std::size_t fs_cache::retired_generation_count() const noexcept
 cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
                                                     std::span<const byte_range> ranges,
                                                     std::optional<int> gpu_id,
-                                                    std::uint8_t eviction_priority)
+                                                    std::uint8_t eviction_priority,
+                                                    bool bridge_gaps)
 {
   if (!_armed) { return cache_handle(); }
 
@@ -802,7 +874,7 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
   // opposite edges -- `merge` folds those to a whole-chunk fill, and the whole
   // chunk is then read to serve a few kilobytes.
   auto const alignment = std::max<size_t>(1, _io_ctx->min_alignment_requirement());
-  auto const gap       = _io_ctx->merge_gap_size();
+  auto const gap       = bridge_gaps ? _io_ctx->merge_gap_size() : std::size_t{0};
 
   std::vector<std::pair<size_t, size_t>> spans;  // [lo, hi), aligned and EOF-clamped
   spans.reserve(ranges.size());
@@ -923,6 +995,35 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
   rollback.committed = true;  // The evictor now owns exactly one release per subscription.
 
   return cache_handle(std::move(req), std::move(generation));
+}
+
+bool fs_cache::refresh_if_cached(const io_object& obj,
+                                 std::span<const byte_range> ranges,
+                                 std::uint8_t eviction_priority)
+{
+  if (!_armed) { return false; }
+  auto const generation = generation_for(obj, nullptr);
+  if (!generation) { return false; }
+  for (auto const& r : ranges) {
+    if (r.offset() < 0 || r.size() <= 0) { continue; }
+    auto const lo = static_cast<size_t>(r.offset());
+    if (lo >= obj.size()) { continue; }
+    range const wanted{lo, std::min(static_cast<size_t>(r.size()), obj.size() - lo)};
+    auto const chunks =
+      generation->fetch_chunks(wanted.offset, wanted.size, coverage_policy::partial);
+    auto const positions = (wanted.end() - 1) / _chunk_size - wanted.offset / _chunk_size + 1;
+    if (chunks.size() != positions) { return false; }
+    for (auto* chunk : chunks) {
+      auto const needed = intersect(wanted, range{chunk->offset, _chunk_size});
+      // The pin keeps the chunk from being reclaimed while its priority is raised.
+      if (!chunk->state.try_pin_covering(chunk->offset, _chunk_size, needed.offset, needed.end())) {
+        return false;
+      }
+      chunk->raise_eviction_priority(eviction_priority);
+      chunk->state.release_read();
+    }
+  }
+  return true;
 }
 
 prepare_result fs_cache::prepare_request(prefetch_request& req, bool wait_for_eviction)
@@ -1050,6 +1151,12 @@ prepare_result fs_cache::prepare_request(prefetch_request& req, bool wait_for_ev
   // it lost to a reclaim are empty and will be refilled.
   restore_eviction_priority();
   if (!all_chunks_have_buffers(chunks)) { return prepare_result::allocation_failed; }
+
+  // A reclaim between this request's raise and now cleared it, and the buffers attached above are
+  // a refill of what the request asked for: raise them again.
+  for (auto* c : chunks) {
+    c->raise_eviction_priority(req.eviction_priority);
+  }
 
   // Only now is there something to publish, so only now does the producer enter
   // the `preparing` window: every path above leaves it `queued` and retryable,
@@ -1205,10 +1312,15 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
       range const request_rng{raw.offset(), request_size};
       auto chunks = ranges_in_cache(
         generation.get(), request_rng.offset, request_rng.size, coverage_policy::partial, handle);
-      std::size_t ci       = 0;
-      auto const first     = (request_rng.offset / _chunk_size) * _chunk_size;
-      auto const last      = ((request_rng.end() - 1) / _chunk_size) * _chunk_size;
-      auto const positions = ((last - first) / _chunk_size) + 1;
+      std::size_t ci           = 0;
+      auto const first         = (request_rng.offset / _chunk_size) * _chunk_size;
+      auto const last          = ((request_rng.end() - 1) / _chunk_size) * _chunk_size;
+      auto const positions     = ((last - first) / _chunk_size) + 1;
+      auto const request_first = prepared.size();  // this request's slices start here
+      // One completion serves every fill slice of this request: it copies each chunk a completion
+      // names into the caller's buffer by the chunk's place in the request, so it needs nothing
+      // of the slice that carried it.
+      std::shared_ptr<prepared_io_completion> fill_completion;
 
       for (std::size_t position = 0; position < positions; ++position) {
         auto const off = first + position * _chunk_size;
@@ -1232,35 +1344,44 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
             chunk->state.take_loading_merging(
               needed_fill(off, _chunk_size, needed.offset, needed.end()), fill)) {
           claimed.push_back(chunk);
-          auto completion = std::make_shared<prepared_io_completion>(
-            [this, needed, piece_dst, lifetime](std::span<cached_chunk* const> completed,
-                                                bool host_ok) noexcept {
-              std::ignore = lifetime;
-              if (!host_ok) {
-                for (auto* current : completed) {
-                  std::ignore = current->state.mark_load_failed();
-                }
-                return;
-              }
-              for (auto* current : completed) {
-                auto const copy_rng = intersect(needed, range{current->offset, _chunk_size});
-                if (!copy_rng.empty()) {
-                  std::memcpy(piece_dst + (copy_rng.offset - needed.offset),
-                              current->data + (copy_rng.offset - current->offset),
-                              copy_rng.size);
-                }
-              }
-              for (auto* current : completed) {
-                std::ignore = current->state.mark_cached();
-              }
-            });
-          prepared_io_slice io_slice{needed, host_buffer{std::vector<cached_chunk*>{chunk}}};
-          io_slice.on_complete = std::move(completion);
-          prepared.push_back(std::move(io_slice));
           ++n_loads;
+          if (!fill_completion) {
+            fill_completion = std::make_shared<prepared_io_completion>(
+              [this, request_rng, request_dst = raw.dst, lifetime](
+                std::span<cached_chunk* const> completed, bool host_ok) noexcept {
+                std::ignore = lifetime;
+                if (!host_ok) {
+                  for (auto* current : completed) {
+                    std::ignore = current->state.mark_load_failed();
+                  }
+                  return;
+                }
+                for (auto* current : completed) {
+                  auto const copy_rng = intersect(request_rng, range{current->offset, _chunk_size});
+                  if (!copy_rng.empty()) {
+                    std::memcpy(request_dst + (copy_rng.offset - request_rng.offset),
+                                current->data + (copy_rng.offset - current->offset),
+                                copy_rng.size);
+                  }
+                }
+                for (auto* current : completed) {
+                  std::ignore = current->state.mark_cached();
+                }
+              });
+          }
+          if (!merge_fill(prepared, request_first, needed, chunk, nullptr, _chunk_size)) {
+            prepared.emplace_back(needed, host_buffer{std::vector<cached_chunk*>{chunk}});
+            prepared.back().on_complete = fill_completion;
+          }
           continue;
         }
 
+        // A miss that continues the previous miss of this request extends it, so a run of
+        // uncached chunks is read with one GET, as a direct read would be, not one per chunk.
+        if (merge_miss(prepared, request_first, needed, piece_dst)) {
+          ++n_misses;
+          continue;
+        }
         prepared.emplace_back(needed, host_buffer{piece_dst});
         ++n_misses;
       }
@@ -1429,12 +1550,13 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
             chunk->state.take_loading_merging(
               needed_fill(off, _chunk_size, needed.offset, needed.end()), fill)) {
           claimed.push_back(chunk);
+          ++loads;
+          if (merge_fill(prepared, 0, needed, chunk, device_dst, _chunk_size)) { continue; }
           prepared_io_slice io_slice{needed,
                                      host_buffer{std::vector<cached_chunk*>{chunk}},
                                      device_buffer{device_dst, stream, device_id.value()}};
           io_slice.on_complete = completion;
           prepared.push_back(std::move(io_slice));
-          ++loads;
           continue;
         }
 
@@ -1877,8 +1999,10 @@ bool fs_cache::prefetch(cache_handle& handle,
         auto const [seg_lo, seg_hi] = fill_span(fill, c->offset, _chunk_size);
         covered = covered && covers(fill, c->offset, _chunk_size, needed_lo, needed_hi);
         claimed_chunks.push_back(c);
-        prepared.emplace_back(range{seg_lo, seg_hi - seg_lo},
-                              host_buffer{std::vector<cached_chunk*>{c}});
+        range const seg{seg_lo, seg_hi - seg_lo};
+        if (!merge_fill(prepared, 0, seg, c, nullptr, _chunk_size)) {
+          prepared.emplace_back(seg, host_buffer{std::vector<cached_chunk*>{c}});
+        }
       } else if (covered) {
         // Read state and extent together. A loading chunk belongs to another
         // IO, whose completion this prefetch does not observe. Never promote
