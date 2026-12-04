@@ -80,8 +80,11 @@ struct cross_gpu_copy_config {
  * manager for host-staged cross-GPU copies.
  *
  * Registers converters between all supported cudf-backed representation types (GPU, HOST, DISK).
- * Disk converters resolve the I/O backend from the disk memory_space at conversion time, so each
- * disk memory_space can use a different backend.
+ * Disk converters perform their I/O through the io context of the DISK memory_space
+ * (memory_space::get_io_context()), resolved at conversion time, so each disk memory_space can use
+ * a different io stack; a space without one adopts a process-shared default, cuFile on a mount
+ * that supports GPUDirect Storage and uring otherwise (see resolve_disk_io_context() in
+ * cucascade/cudf/disk_io_context.hpp).
  *
  * Ordering: a converter reading a GPU source orders its reads after the source's writer event
  * (idata_representation::get_writer_event()); callers must not rely on the caller's stream for

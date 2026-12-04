@@ -17,6 +17,7 @@
 #include "utils/allocation_counter.hpp"
 #include "utils/cuda_test_utils.hpp"
 #include "utils/cudf_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/mixed_table.hpp"
 #include "utils/peer_access_utils.hpp"
 
@@ -174,10 +175,11 @@ void require_granted(pool_peer_access_result const& result)
   switch (result.status()) {
     case pool_peer_access_status::GRANTED: break;
     case pool_peer_access_status::UNSUPPORTED:
-      SKIP("device pair does not support peer access");
+      CUCASCADE_SKIP_MISSING_HARDWARE("device pair does not support peer access");
       break;
     case pool_peer_access_status::VERIFICATION_FAILED:
-      SKIP("peer DMA byte verification failed; direct-peer path unavailable");
+      CUCASCADE_SKIP_MISSING_HARDWARE(
+        "peer DMA byte verification failed; direct-peer path unavailable");
       break;
     case pool_peer_access_status::CUDA_ERROR:
       FAIL("pool peer-access request failed: " << cudaGetErrorName(result.error()) << ": "
@@ -804,7 +806,9 @@ void convert_and_expect_equal(cucascade::representation_converter_registry& regi
  */
 void check_conversions_wait_for_source_writer(cross_gpu_copy_config const& config)
 {
-  if (cucascade::test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (cucascade::test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto const manager_owner            = make_two_gpu_manager();
   memory_reservation_manager& manager = *manager_owner;
@@ -908,7 +912,9 @@ TEST_CASE("host-staged gpu_to_gpu conversion waits for the source writer",
 TEST_CASE("host-staged gpu_to_gpu conversion copies content exactly for any chunking",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   // Chunk sizes: far below a buffer, unaligned to every buffer size (chunks cross buffer
   // boundaries), and larger than the whole table. Depths: 1, and far more than the chunk count.
@@ -945,7 +951,9 @@ TEST_CASE(
   "blocks and regions",
   "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   // 32768 mixed rows are about 5 MiB, most of it in leaf buffers of 128 KiB and more, which the
   // pipeline starts on host page boundaries. make_two_gpu_manager() pins HOST memory as separate 4
@@ -972,7 +980,9 @@ TEST_CASE(
 TEST_CASE("host-staged gpu_to_gpu conversion keeps every copy inside one pinned HOST region",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   // CUDA rejects a copy that crosses from one pinned region into the next, even when the two are
   // adjacent in memory. One chunk of about 5 MiB needs blocks from two of the pool's 4 MiB regions.
@@ -995,7 +1005,9 @@ TEST_CASE("host-staged gpu_to_gpu conversion keeps every copy inside one pinned 
 TEST_CASE("host-staged gpu_to_gpu conversion returns its HOST staging memory",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
@@ -1020,7 +1032,9 @@ TEST_CASE("host-staged gpu_to_gpu conversion returns its HOST staging memory",
 TEST_CASE("automatic copy route picks the peer route when peer DMA works",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto manager = make_two_gpu_manager();
   require_peer_pools(manager->get_memory_space(Tier::GPU, kSourceDevice),
@@ -1056,7 +1070,9 @@ TEST_CASE("automatic copy route picks the peer route when peer DMA works",
 TEST_CASE("host-staged gpu_to_gpu conversion throws out-of-memory without room for one chunk",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   // 4 MiB per region reserves at most 3 MiB (90%), less than one 4 MiB chunk.
   auto manager = make_two_gpu_manager(4 * kMiB);
@@ -1081,7 +1097,9 @@ TEST_CASE("host-staged gpu_to_gpu conversion throws out-of-memory without room f
 TEST_CASE("host-staged gpu_to_gpu conversion has completed every copy when it returns",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   // 64 MiB of INT64 at the default 8 MiB chunks and depth 4: eight chunks, so every staging slot is
   // filled twice. Enqueueing the copies takes far less time than running them, so a conversion that
@@ -1130,7 +1148,9 @@ TEST_CASE(
   "host-staged gpu_to_gpu conversion that fails with copies in flight leaves nothing running",
   "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   // About 80 MiB of mixed columns at the default 8 MiB chunks and depth 4: four chunks (32 MiB) are
   // being copied to HOST memory when the destination runs out of memory, on its first buffer or
@@ -1185,7 +1205,9 @@ TEST_CASE(
 TEST_CASE("gpu_to_gpu conversion that fails frees no destination buffer its copies still write",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto const record          = std::make_shared<recording_device_resource::record>();
   auto manager               = make_two_gpu_manager_with_recording_destination(record);
@@ -1289,7 +1311,9 @@ TEST_CASE("gpu_to_gpu conversion that fails frees no destination buffer its copi
 TEST_CASE("host-staged gpu_to_gpu conversion uses fewer staging slots when HOST memory is tight",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   // 4 MiB per region reserves at most 3 MiB (90%): one 2 MiB staging slot, not the four asked for.
   auto manager = make_two_gpu_manager(4 * kMiB);
@@ -1307,7 +1331,9 @@ TEST_CASE("host-staged gpu_to_gpu conversion uses fewer staging slots when HOST 
 TEST_CASE("host-staged gpu_to_gpu conversions run concurrently",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
@@ -1343,7 +1369,9 @@ TEST_CASE("host-staged gpu_to_gpu conversions run concurrently",
 TEST_CASE("host-staged gpu_to_gpu conversions in both directions share the stream pools",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   // HOST capacity per region: room for the staging slots of every conversion, or of three. Without
   // room a conversion throws out-of-memory instead of waiting.
@@ -1424,7 +1452,9 @@ TEST_CASE(
   "grow",
   "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   constexpr cudf::size_type kRows = 1 << 20;  // 8 MiB of INT64
   auto manager                    = make_two_gpu_manager_with_unexpandable_host();
@@ -1459,7 +1489,9 @@ TEST_CASE(
   "destination GPU",
   "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   SECTION("uses the registered reservation manager rather than the source's")
   {
@@ -1505,7 +1537,9 @@ TEST_CASE(
 TEST_CASE("host-staged gpu_to_gpu conversion throws logic_error without a HOST space to stage in",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto source_manager = make_two_gpu_manager();
   auto const producer = make_stream_on(kSourceDevice);
@@ -1540,7 +1574,9 @@ TEST_CASE("host-staged gpu_to_gpu conversion throws logic_error without a HOST s
 TEST_CASE("gpu_to_gpu conversion rejects a sliced source table",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto const route = GENERATE(copy_route_selection::host_staged, copy_route_selection::automatic);
   auto const kind  = GENERATE(table_kind::int64_sequence, table_kind::mixed);
@@ -1570,7 +1606,9 @@ TEST_CASE("gpu_to_gpu conversion rejects a sliced source table",
 TEST_CASE("gpu_to_gpu conversion rejects a strings column that has rows but no offsets",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto const route = GENERATE(copy_route_selection::host_staged, copy_route_selection::automatic);
   CAPTURE(static_cast<int>(route));
@@ -1617,7 +1655,9 @@ TEST_CASE("gpu_to_gpu conversion rejects a strings column that has rows but no o
 TEST_CASE("gpu_to_gpu conversion rejects malformed strings offsets and compound children",
           "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
 
   auto const route = GENERATE(copy_route_selection::host_staged, copy_route_selection::automatic);
   CAPTURE(static_cast<int>(route));
@@ -1732,7 +1772,9 @@ TEST_CASE("gpu_to_gpu conversion rejects malformed strings offsets and compound 
 TEST_CASE("forced peer route throws when peer DMA fails verification",
           "[gpu-to-gpu-converter][multi-device]")
 {
-  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+  if (test::cuda_device_count() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two GPUs");
+  }
   if (probe_peer_dma_works(kSourceDevice, kTargetDevice)) { SKIP("peer DMA works on this pair"); }
 
   auto manager = make_two_gpu_manager();

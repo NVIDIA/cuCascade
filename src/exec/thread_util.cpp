@@ -24,9 +24,12 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <stdexcept>
+#include <system_error>
 
 namespace cucascade::exec::thread_util {
 
@@ -180,6 +183,52 @@ std::vector<int> get_thread_affinity(pthread_t handle) noexcept
 std::vector<int> get_current_thread_affinity() noexcept
 {
   return get_thread_affinity(::pthread_self());
+}
+
+bool narrow_current_thread_affinity(std::span<int const> cpu_ids) noexcept
+{
+  auto const inherited = get_current_thread_affinity();
+  std::vector<int> allowed;
+  try {
+    allowed.reserve(cpu_ids.size());
+  } catch (...) {
+    return true;  // nothing changed: the thread keeps what it inherited
+  }
+  for (int const cpu : cpu_ids) {
+    if (std::find(inherited.begin(), inherited.end(), cpu) != inherited.end()) {
+      allowed.push_back(cpu);
+    }
+  }
+  return allowed.empty() || set_current_thread_affinity(allowed);
+}
+
+scoped_thread_affinity::scoped_thread_affinity(std::span<int const> cpus)
+{
+  if (cpus.empty()) return;
+  cpu_set_t requested{}, actual{};
+  CPU_ZERO(&requested);
+  for (int cpu : cpus) {
+    if (cpu < 0 || cpu >= CPU_SETSIZE) throw std::invalid_argument("unsupported CPU affinity id");
+    CPU_SET(static_cast<std::size_t>(cpu), &requested);
+  }
+  int error = ::pthread_getaffinity_np(::pthread_self(), sizeof(_saved), &_saved);
+  if (error)
+    throw std::system_error(error, std::generic_category(), "reading startup CPU affinity");
+  error = ::pthread_setaffinity_np(::pthread_self(), sizeof(requested), &requested);
+  if (error)
+    throw std::system_error(error, std::generic_category(), "setting startup CPU affinity");
+  error = ::pthread_getaffinity_np(::pthread_self(), sizeof(actual), &actual);
+  if (error || !CPU_EQUAL(&actual, &requested)) {
+    ::pthread_setaffinity_np(::pthread_self(), sizeof(_saved), &_saved);
+    if (error)
+      throw std::system_error(error, std::generic_category(), "verifying startup CPU affinity");
+    throw std::runtime_error("startup CPU affinity was restricted by the operating system");
+  }
+  _restore = true;
+}
+scoped_thread_affinity::~scoped_thread_affinity()
+{
+  if (_restore) ::pthread_setaffinity_np(::pthread_self(), sizeof(_saved), &_saved);
 }
 
 // ---------------------------------------------------------------------------

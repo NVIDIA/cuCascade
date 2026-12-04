@@ -20,14 +20,16 @@
  * [memory_space] - Basic memory space functionality tests
  * [threading] - Multi-threaded tests
  * [gpu] - GPU-specific tests requiring CUDA
- * [.multi-device] - Tests requiring multiple GPU devices (hidden by default)
+ * [multi-device] - Tests requiring multiple GPU devices
  *
  * Running tests:
  * - Default (includes single GPU): ./test_executable
- * - Include multi-device tests: ./test_executable "[.multi-device]"
- * - Exclude multi-device tests: ./test_executable "~[.multi-device]"
+ * - Include multi-device tests: ./test_executable "[multi-device]"
+ * - Exclude multi-device tests: ./test_executable "~[multi-device]"
  * - Run all tests: ./test_executable "[memory_space]"
  */
+
+#include "utils/hardware_requirements.hpp"
 
 #include <cucascade/memory/net_topology.hpp>
 #include <cucascade/memory/topology_discovery.hpp>
@@ -244,6 +246,10 @@ TEST_CASE("Topology Discovery reports NUMA node capacities", "[hw_topology]")
     REQUIRE(node.id > previous_id);
     previous_id = node.id;
 
+    // A GB200 host lists placeholder nodes with neither CPUs nor memory; they carry nothing
+    // to check.
+    if (!node.has_cpus && node.memory_capacity == 0) { continue; }
+
     // /sys/devices/system/node/node<id>/meminfo always reports MemTotal and MemFree.
     REQUIRE(node.memory_capacity > 0);
     REQUIRE(node.free_memory <= node.memory_capacity);
@@ -306,7 +312,7 @@ TEST_CASE("Topology Discovery rejects overflow CUDA_VISIBLE_DEVICES", "[hw_topol
 }
 
 TEST_CASE("Default Topology Discovery does not initialize CUDA while visibility is widened",
-          "[hw_topology][cuda-context]")
+          "[hw_topology][cuda-context][multi-device]")
 {
   auto const child = fork();
   REQUIRE(child >= 0);
@@ -344,8 +350,7 @@ TEST_CASE("Default Topology Discovery does not initialize CUDA while visibility 
   int status = 0;
   REQUIRE(waitpid(child, &status, 0) == child);
   if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
-    SUCCEED("Skipped: requires NVML and at least two visible GPUs");
-    return;
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires NVML and at least two visible GPUs");
   }
   REQUIRE(WIFEXITED(status));
   REQUIRE(WEXITSTATUS(status) == 0);

@@ -20,6 +20,14 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Block-Based Allocation](#block-based-allocation)
   - [Pool Expansion](#pool-expansion)
   - [Multi-Block Allocations](#multi-block-allocations)
+- [Pinned Host Pool](#pinned-host-pool)
+  - [Backing and Configuration](#backing-and-configuration)
+  - [Byte Limit](#byte-limit)
+  - [Allocation Rules](#allocation-rules)
+  - [Stream-Ordering and Host-Access Contract](#stream-ordering-and-host-access-contract)
+  - [Errors](#errors)
+  - [Lifetime](#lifetime)
+  - [Guarantees](#guarantees)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -83,9 +91,10 @@ memory_space gpu_space(gpu_memory_space_config{
 
 Each memory space holds:
 
-- **Default allocator** (`rmm::mr::device_memory_resource*`) -- the underlying memory resource
+- **Default allocator** (`cuda::mr::any_resource<cuda::mr::device_accessible>`) -- the underlying memory resource
 - **Reservation allocator** (variant of GPU/HOST/DISK types) -- wraps the default allocator with reservation tracking
-- **Stream pool** (`exclusive_stream_pool`) -- pre-allocated CUDA streams for async operations
+- **Stream pool** (`rmm::cuda_stream_pool`, GPU spaces only) -- pre-allocated CUDA streams for async operations
+- **io context** (`shared_ptr<io::ioctx>`, DISK spaces only) -- reads and writes the tier's files
 - **Notification channel** (`shared_ptr<notification_channel>`) -- signals when reservations are freed
 - **Thresholds** -- capacity, reservation limit, downgrade trigger, downgrade stop
 
@@ -93,12 +102,13 @@ Key methods:
 
 | Method | Description |
 |--------|-------------|
-| `make_reservation(size)` | Create exact-size reservation, blocks if at limit |
+| `make_reservation(size)` | Reserve `size` bytes, blocking until a reservation in this space is released; returns `nullptr` on shutdown, or a possibly smaller `make_reservation_upto(size)` result when no reservations remain to wait for |
 | `make_reservation_or_null(size)` | Create reservation or return null if unavailable |
 | `make_reservation_upto(size)` | Create reservation for as much as available (up to `size`) |
-| `acquire_stream()` | Borrow a CUDA stream from the pool |
-| `should_downgrade_memory()` | True if usage exceeds downgrade trigger threshold |
-| `should_stop_downgrading_memory()` | True if usage is below downgrade stop threshold |
+| `acquire_stream()` | Get a CUDA stream from the pool (GPU only; throws otherwise) |
+| `get_io_context()` / `set_io_context(ctx)` | The DISK space's io context (null until set or adopted) / replace it (DISK only; throws otherwise) |
+| `should_downgrade_memory()` | True if the bytes in use (`capacity - get_available_memory()`) are at least the downgrade trigger threshold |
+| `should_stop_downgrading_memory()` | True if the bytes in use are at most the downgrade stop threshold |
 | `get_available_memory()` | Remaining allocatable memory |
 
 ---
@@ -107,7 +117,7 @@ Key methods:
 
 ### Requesting Reservations
 
-All reservations flow through `memory_reservation_manager::request_reservation()`, which uses the **Strategy pattern** to select a target memory space:
+`memory_reservation_manager::request_reservation()` selects a target memory space using the **Strategy pattern** (reservations can also be made directly on a `memory_space`):
 
 ```cpp
 auto manager = memory_reservation_manager(configs);
@@ -121,13 +131,11 @@ auto res = manager.request_reservation(specific_memory_space(Tier::HOST, 0), 2UL
 // Strategy 3: Try GPU first, fall back to HOST
 auto res = manager.request_reservation(
     any_memory_space_in_tiers({Tier::GPU, Tier::HOST}), 512ULL << 20);
-
-// Strategy 4: Downgrade from GPU to HOST
-auto res = manager.request_reservation(
-    any_memory_space_to_downgrade(gpu_space_id, Tier::HOST), data_size);
 ```
 
-If no space can satisfy the request, the manager waits on a condition variable until a reservation is released somewhere in the system.
+Most strategies probe every candidate with the non-blocking `make_reservation_or_null()` first. If none can reserve right away, or if the strategy is strongly ordered (`specific_memory_space`, `any_memory_space_in_tier_with_preference`), the manager calls the blocking `memory_space::make_reservation()` on the first candidate (later candidates are reached only if an earlier one is shut down). It waits on that space's `notification_channel` until a reservation in the same space is released; a reservation released in a different memory space does not wake it.
+
+`request_reservation()` returns `nullptr` when the strategy yields no candidate (an unknown `specific_memory_space` id, a tier without memory spaces, or the `any_memory_space_to_downgrade` and `any_memory_space_to_upgrade` stubs, which return no candidates) or when every candidate shuts down before it can satisfy the request.
 
 ### Reserved Arenas
 
@@ -144,16 +152,16 @@ Each tier has its own `reserved_arena` subclass:
 When an allocation within a stream exceeds its reservation, a `reservation_limit_policy` decides what happens:
 
 ```cpp
-// Default: throw on over-reservation
-auto policy = std::make_unique<fail_reservation_limit_policy>();
-
-// Soft limits: allow over-reservation silently
+// Default (make_default_reservation_limit_policy()): allow over-reservation silently
 auto policy = std::make_unique<ignore_reservation_limit_policy>();
 
-// Auto-grow: increase reservation by 1.25x
+// Strict limits: throw on over-reservation
+auto policy = std::make_unique<fail_reservation_limit_policy>();
+
+// Auto-grow: grow the reservation by the shortfall times padding_factor
 auto policy = std::make_unique<increase_reservation_limit_policy>(
     1.25,   // padding_factor
-    false   // allow_beyond_limit
+    false   // allow_beyond_limit (currently ignored: growth is always bounded by the reservation limit)
 );
 ```
 
@@ -172,7 +180,7 @@ auto policy = std::make_unique<increase_reservation_limit_policy>(
 3. RELEASE    reservation goes out of scope (RAII)
                  └─> arena destructor frees reserved bytes
                  └─> notification_channel signals waiters
-                 └─> blocked request_reservation() calls unblock
+                 └─> blocked memory_space::make_reservation() calls retry
 ```
 
 ---
@@ -181,7 +189,7 @@ auto policy = std::make_unique<increase_reservation_limit_policy>(
 
 **File**: `include/cucascade/memory/reservation_aware_resource_adaptor.hpp`
 
-The `reservation_aware_resource_adaptor` wraps an RMM `device_memory_resource` (typically `cuda_async_memory_resource`) and adds:
+The `reservation_aware_resource_adaptor` wraps an upstream `rmm::device_async_resource_ref` (by default an `rmm::mr::cuda_async_memory_resource`) and adds:
 
 1. **Global allocation tracking** -- total allocated bytes across all streams
 2. **Per-stream reservation enforcement** -- each stream has its own reservation and policy
@@ -268,7 +276,7 @@ Each tracked stream has a `stream_ordered_tracker_state` containing:
 ```mermaid
 flowchart TD
     A[do_allocate called] --> B{Stream tracked?}
-    B -->|No| C[Allocate unmanaged from upstream]
+    B -->|No| K
     B -->|Yes| D[Get tracker_state for stream]
     D --> E{Allocation within reservation?}
     E -->|Yes| F[Track bytes in arena counter]
@@ -276,8 +284,9 @@ flowchart TD
     G --> H{Policy action}
     H -->|Fail| I[Throw out_of_memory]
     H -->|Ignore| F
-    H -->|Increase| J[Grow reservation by 1.25x]
-    J --> F
+    H -->|Increase| J[Grow by shortfall x padding_factor, else by shortfall]
+    J -->|Grown| F
+    J -->|Cannot grow| I
     F --> K[Allocate from upstream RMM resource]
     K --> L{Success?}
     L -->|Yes| M[Update global counters, return ptr]
@@ -292,15 +301,23 @@ flowchart TD
 The `oom_handling_policy` interface provides a hook for custom recovery:
 
 ```cpp
-struct oom_handling_policy {
+class oom_handling_policy {
+ public:
     using RetryFunc = std::function<void*(std::size_t, ::cuda::stream_ref)>;
 
+    // Non-virtual; forwards to do_handle_oom()
     void* handle_oom(std::size_t bytes, ::cuda::stream_ref stream,
                      std::exception_ptr eptr, RetryFunc retry_function);
+
+    virtual std::string get_policy_name() const noexcept = 0;
+
+ protected:
+    virtual void* do_handle_oom(std::size_t bytes, ::cuda::stream_ref stream,
+                                std::exception_ptr eptr, RetryFunc retry_function) = 0;
 };
 ```
 
-The default `throw_on_oom_policy` simply rethrows the exception. Custom policies could spill data to a lower tier and retry.
+Custom policies override `do_handle_oom()` and `get_policy_name()`. The default `throw_on_oom_policy` simply rethrows the exception. Custom policies could spill data to a lower tier and retry.
 
 cuCascade also provides a custom exception `cucascade_out_of_memory` (extending `rmm::out_of_memory`) that includes `requested_bytes` and `global_usage` for diagnostics.
 
@@ -317,7 +334,7 @@ The `fixed_size_host_memory_resource` manages pinned host memory using fixed-siz
 - All allocations are in fixed-size blocks (default: **1 MB**)
 - Blocks are pre-allocated in pools from a NUMA-pinned upstream allocator
 - A free list tracks available blocks
-- Allocations that need more than one block use `multiple_blocks_allocation`
+- All allocations go through `allocate_multiple_blocks()`, which returns a RAII `multiple_blocks_allocation`; the plain `allocate()` throws `rmm::logic_error`
 
 ```
 Pool 0: [block][block][block]...[block]  (128 blocks = 128 MB)
@@ -357,6 +374,100 @@ for (size_t i = 0; i < alloc->size(); i++) {
 
 ---
 
+## Pinned Host Pool
+
+**File**: `include/cucascade/memory/pinned_host_pool_memory_resource.hpp`
+
+`pinned_host_pool_memory_resource` is a pinned, stream-ordered host memory resource that serves contiguous allocations up to a configured byte limit. It is built to be installed as cudf's pinned host memory provider. It is part of the cudf-free core and is not yet used by `memory_space`.
+
+### Backing and Configuration
+
+The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the resource creates and owns directly through the CUDA runtime. The CUDA driver manages page placement and reuse. Freed memory stays reserved in the pool for reuse; it is returned to the operating system when the pool is destroyed and no allocations from it remain outstanding. Every GPU visible at construction is given access to the pool, and the host may access it directly.
+
+| Constructor parameter | Type | Rule |
+|---|---|---|
+| `numa_node` | `int` | 0 or more. Machines without NUMA use node 0. Unlike `numa_region_pinned_host_memory_resource` and `host_memory_space_config::numa_id`, -1 ("any node") is rejected. |
+| `max_pool_bytes` | `std::size_t` | Not 0. Limits the bytes allocated at once and sets the CUDA pool size (see [Byte Limit](#byte-limit)). |
+
+Both parameters are required, so a pool cannot be created with a node or limit chosen by default. `pinned_host_pool_memory_resource::pool_alignment` (256) is the alignment of every returned pointer and the largest alignment a caller may request.
+
+`pinned_host_pool_memory_resource` is a copyable handle that inherits `cuda::mr::shared_resource` over `detail::pinned_host_pool_memory_resource_impl`. Copies share one pool and compare equal; handles over different pools compare unequal; the pool is destroyed with the last handle. It declares the `cuda::mr::device_accessible` and `cuda::mr::host_accessible` properties, so it converts to `cuda::mr::any_resource` and `rmm::host_device_async_resource_ref`. Allocation, deallocation and the counters are safe to call from many threads at once, on one handle or across copies. As with `std::shared_ptr`, one handle object must not be assigned to while another thread uses it.
+
+```cpp
+using namespace cucascade::memory;
+
+pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/4ull << 30};
+void* p = pool.allocate(stream, 1 << 20, 256);  // stream-ordered on `stream`
+pool.deallocate(stream, p, 1 << 20, 256);
+```
+
+### Byte Limit
+
+`allocated_bytes()` is the sum of the sizes of the live allocations: it rises when `allocate` or `allocate_sync` succeeds and falls when `deallocate` enqueues the free or `deallocate_sync` finishes waiting for the private stream, using the `bytes` the caller passes. If a free fails in CUDA, the allocation stays live in the pool and `allocated_bytes()` keeps counting it. After validating alignment, `allocate` and `allocate_sync` throw `rmm::out_of_memory` before calling CUDA if the request would raise `allocated_bytes()` above `max_pool_bytes`, so `allocated_bytes()` never exceeds it and `max_pool_bytes() - allocated_bytes()` cannot wrap.
+
+The resource also passes `max_pool_bytes` to CUDA as the pool's maximum size. The driver has been observed to round the size up when growing the pool (32 MiB steps), so `reserved_bytes()` may exceed the configured value; the counter is what enforces the exact limit. With CUDA's default reuse policies enabled, the driver reuses queued frees across streams by inserting stream dependencies, though a request within the limit can still throw `rmm::out_of_memory` from CUDA (for example under fragmentation or host memory exhaustion).
+
+### Allocation Rules
+
+- `allocate(stream, bytes, alignment)` and `deallocate(stream, ptr, bytes, alignment)` run on the caller's stream.
+- `allocate_sync(bytes, alignment)` and `deallocate_sync(ptr, bytes, alignment)` run on a private non-blocking stream and synchronize it before returning.
+- `alignment` must be a power of two from 1 to `pool_alignment` (256). Allocation throws `cucascade::logic_error` for invalid alignment. Returned pointers are at least 256-byte aligned.
+- With valid alignment, allocating 0 bytes returns `nullptr` and deallocating `nullptr` or 0 bytes is a no-op. Both shortcuts skip the pool operation.
+- `deallocate` and `deallocate_sync` are `noexcept`. An invalid alignment there is a debug assertion and is otherwise ignored.
+- Every call uses the CUDA runtime. On a thread with no current CUDA context, a call that reaches CUDA makes the primary context of the thread's current device current (device 0 unless the thread called `cudaSetDevice`), as `cudaHostAlloc` does. This includes calls on the legacy default stream (`cudaStream_t{}`) and `cudaStreamPerThread`.
+- `reserved_bytes()` (memory held from the operating system, in use or idle) and `used_bytes()` (memory handed to callers) read the pool's attributes. Synchronize the relevant streams before reading them to measure the pool after queued work completes. The driver may reserve more than an allocation asks for. `allocated_bytes()` (see [Byte Limit](#byte-limit)) needs no synchronization. `max_pool_bytes()` returns the configured limit.
+
+### Stream-Ordering and Host-Access Contract
+
+`allocate` and `deallocate` follow CUDA stream ordering without adding synchronization. CUDA may insert stream dependencies when reusing memory.
+
+- After `allocate(stream, ...)`, GPU work on `stream` may use the memory at once. Before the host touches the memory, synchronize `stream` or wait for an event recorded on `stream` after enqueuing the allocation.
+- `allocate_sync` returns memory the host can use immediately.
+- Before calling `deallocate_sync`, wait for the allocation and all GPU and host uses of the pointer to complete.
+- A stream-ordered call may be paired with a synchronous call, in either order, when the rules above hold.
+- Memory may be allocated on stream S, used on stream T and freed on stream U. The caller orders T's use after the allocation on S and the free on U after the allocation and every use, for example with events.
+
+### Errors
+
+| Where | Condition | Throws |
+|---|---|---|
+| Construction | Negative `numa_node` or zero `max_pool_bytes` (checked before any CUDA call) | `cucascade::logic_error` |
+| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, failed device access grant, failed switch or restore around the private stream's device, or private stream creation on it | `cucascade::cuda_error` whose message contains the CUDA status (for private stream creation, inside RMM's error text) and names the NUMA node (and the device for access-grant and private-stream steps) |
+| `allocate`, `allocate_sync` | Invalid alignment | `cucascade::logic_error` |
+| `allocate`, `allocate_sync` | Request that would raise `allocated_bytes()` above `max_pool_bytes` (checked before the driver call) | `rmm::out_of_memory` |
+| `allocate`, `allocate_sync` | CUDA status `cudaErrorMemoryAllocation` (the byte limit or host memory is exhausted) | `rmm::out_of_memory` |
+| `allocate`, `allocate_sync` | Any other CUDA failure | `rmm::bad_alloc` |
+| `reserved_bytes`, `used_bytes` | CUDA query failure | `cucascade::cuda_error` |
+| `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free or to synchronize the private stream | No exception. cuCascade logs an error through the log sink and asserts in debug builds; `allocated_bytes()` is unchanged so the still-live allocation stays counted. |
+
+The exception type is chosen from the CUDA status code, never from the message. No CCCL or RMM-internal exception type such as `rmm::cuda_error` reaches callers. An out-of-memory error leaves the pool usable for later requests. Missing HostNuma support and a nonexistent node are not told apart by type, and there is no fallback to another allocator.
+
+### Lifetime
+
+- Submit a free for every allocation before destroying the last handle. Frees may still be queued on a stream. CUDA defers reclaiming the pool until all outstanding allocations have been freed.
+- An allocation still outstanding when the last handle is destroyed can no longer be freed through the resource, so the pool's memory stays held by the process until it exits.
+- Creating the private stream initializes the primary context of its device, and that context stays alive after the last handle is destroyed.
+- Do not keep handles in static storage, and do not destroy a handle after the CUDA runtime has shut down.
+
+### Guarantees
+
+- **Promised:** page-locked; host-accessible; accessible from each configured device at the same address; allocated by CUDA from a stream-ordered pool.
+- **Requested, not guaranteed:** placement on `numa_node`.
+- **Never promised:** registered with `cudaHostRegister`; managed; access from unconfigured devices; any particular `cudaPointerGetAttributes` type; zero-filled memory; IPC export.
+
+Every GPU visible at construction is a configured device.
+
+### Design Notes
+
+- The resource uses the CUDA runtime rather than CCCL's driver-API pool. A thread without a current context gets one lazily, so cudf's calls on the default streams behave as they do with `cudaHostAlloc`-based providers.
+- The pool is owned from the moment it is created, so a later construction failure (release threshold, access grant, private stream) frees it. CCCL's pool constructor leaks the pool when its access grant throws.
+- The pool has one owner. `cuda::mr::shared_resource` already shares the implementation object between handles, so a second reference count on the pool would add nothing.
+- Statuses are runtime `cudaError_t` values, so the error names in messages are correct. CCCL reports driver codes, some of which name a different runtime error.
+- Kept from CCCL and RMM: an unlimited release threshold and access for every visible device.
+- Destruction does not synchronize the device. CUDA defers reclaiming a pool that still has outstanding allocations or queued frees.
+
+---
+
 ## Disk Memory Management
 
 **File**: `include/cucascade/memory/disk_access_limiter.hpp`
@@ -366,7 +477,12 @@ The disk tier uses `disk_access_limiter` for **reservation tracking only** -- it
 - `disk_reserved_arena` stores a mount path (base filename) for the reservation
 - No `grow_by()` or `shrink_to_fit()` support (reservations are fixed-size)
 - Uses `null_device_memory_resource` as the "allocator" (returns `nullptr`)
-- Actual file I/O is handled by the application layer
+- File I/O goes through the DISK `memory_space`'s io context (`get_io_context()`): the one passed
+  in `disk_memory_space_config::io_context` (or to
+  `reservation_manager_configurator::set_disk_mounting_point()`), else a process-shared default
+  adopted on first use -- cuFile when the space allows GDS and its mount supports it, else uring
+  (`resolve_disk_io_context()` in `include/cucascade/cudf/disk_io_context.hpp`). The built-in
+  GPU/HOST <-> DISK converters use it to write and read files under the space's mount path.
 
 ---
 
@@ -376,9 +492,16 @@ Each memory space has configurable thresholds that control when data should move
 
 ```cpp
 gpu_memory_space_config config;
-config.downgrade_trigger_fraction = 0.85;  // Start downgrading at 85% usage
-config.downgrade_stop_fraction = 0.65;     // Stop downgrading at 65% usage
+config.downgrade_trigger_fraction = 0.85;
+config.downgrade_stop_fraction = 0.65;
 ```
+
+Both fractions are multiplied by `memory_capacity` and compared against the bytes in use,
+`memory_capacity - get_available_memory()` (the bytes reserved or allocated in the space).
+`should_downgrade_memory()` is true when usage is at least `downgrade_trigger_fraction *
+memory_capacity`, `should_stop_downgrading_memory()` is true when it is at most
+`downgrade_stop_fraction * memory_capacity`, and `get_amount_to_downgrade()` returns how far usage
+is above the stop threshold.
 
 The application queries these thresholds:
 
@@ -393,7 +516,7 @@ if (!gpu_space.should_stop_downgrading_memory()) {
 }
 ```
 
-The gap between trigger (85%) and stop (65%) creates a **hysteresis band** that prevents thrashing -- data isn't immediately moved back when usage briefly drops below the trigger.
+The gap between the trigger and stop thresholds creates a **hysteresis band** that prevents thrashing -- data isn't immediately moved back when usage briefly drops below the trigger.
 
 ---
 
@@ -404,37 +527,49 @@ The gap between trigger (85%) and stop (65%) creates a **hysteresis band** that 
 The `notification_channel` enables efficient waiting for memory to become available:
 
 ```
-reservation_aware_resource_adaptor          memory_reservation_manager
+tier allocator (GPU/HOST/DISK)              memory_space::make_reservation()
          |                                            |
          | reserve() creates arena with               |
-         | event_notifier attached                     |
-         |                                            |
-         | ... time passes ...                        | request_reservation()
-         |                                            | blocks on condition_variable
+         | event_notifier attached                    |
+         |                                            | create scoped_waiter
+         | ... time passes ...                        | reservation attempt fails
+         |                                            | scoped_waiter::wait()
          | reservation released                       |
          | -> arena destructor                        |
-         | -> event_notifier::~event_notifier()       |
-         | -> notification_channel::notify()           |
-         |                                  --------> | condition_variable wakes up
+         | -> notify_on_exit::~notify_on_exit()       |
+         | -> event_notifier::post()                  |
+         | -> notification_channel::notify()          |
+         |                                  --------> | every waiter wakes up
          |                                            | retries reservation request
 ```
 
+`memory_reservation_manager::request_reservation()` blocks in `memory_space::make_reservation()`
+of each candidate space; it returns `nullptr` when the strategy yields no candidate or every
+candidate shuts down.
+
 Key types:
-- `notification_channel` -- shared channel with mutex/CV, supports `wait()` and `shutdown()`
-- `event_notifier` -- lightweight handle that calls `notify()` on the channel when destroyed
-- `notify_on_exit` -- RAII wrapper that invokes the notifier in its destructor
-- `wait_status` -- `IDLE` (spurious), `NOTIFIED` (reservation freed), `SHUTDOWN` (system stopping)
+- `notification_channel` -- shared channel with mutex/CV; `notify()` wakes every waiter, `shutdown()` stops the channel
+- `notification_channel::scoped_waiter` -- a blocking caller's handle: create it before checking for memory, then call `wait()` after each failed check
+- `event_notifier` -- lightweight handle whose `post()` calls `notify()` on the channel; it counts as an active notifier until destroyed
+- `notify_on_exit` -- RAII wrapper that calls the notifier's `post()` in its destructor
+- `wait_status` -- `IDLE` (no outstanding reservation can notify), `NOTIFIED` (reservation freed), `SHUTDOWN` (system stopping)
 
 ---
 
 ## Stream Pool
 
+Each GPU `memory_space` owns an `rmm::cuda_stream_pool` of **16 non-blocking streams**.
+`memory_space::acquire_stream()` returns a `cuda::stream_ref` from that pool. The streams are
+shared, not lent exclusively, and nothing is returned to the pool. HOST and DISK spaces have no
+stream pool, and `acquire_stream()` throws for them.
+
 **File**: `include/cucascade/memory/stream_pool.hpp`
 
-The `exclusive_stream_pool` pre-allocates CUDA streams and lends them via RAII `borrowed_stream` handles:
+For exclusive use, the standalone `exclusive_stream_pool` pre-allocates CUDA streams (default:
+16) and lends them via RAII `borrowed_stream` handles. `memory_space` does not use it:
 
 ```cpp
-auto stream = pool.acquire_stream(stream_acquire_policy::BLOCK);
+auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::BLOCK);
 // Use stream for GPU operations
 // stream auto-returned to pool when handle goes out of scope
 ```
@@ -443,8 +578,6 @@ auto stream = pool.acquire_stream(stream_acquire_policy::BLOCK);
 |--------|----------|
 | `BLOCK` | Wait on condition variable until a stream is available |
 | `GROW` | Create a new stream if the pool is empty |
-
-Default pool size: **16 streams** per memory space.
 
 ---
 
@@ -459,13 +592,17 @@ Default pool size: **16 streams** per memory space.
 | `include/cucascade/memory/memory_reservation.hpp` | `reservation`, `reserved_arena`, limit policies |
 | `include/cucascade/memory/reservation_aware_resource_adaptor.hpp` | GPU allocator with per-stream tracking |
 | `include/cucascade/memory/fixed_size_host_memory_resource.hpp` | Block-based pinned host allocator |
+| `include/cucascade/memory/pinned_host_pool_memory_resource.hpp` | The HostNuma pinned pool handle |
+| `include/cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp` | Shared state behind the pinned host pool handle |
 | `include/cucascade/memory/disk_access_limiter.hpp` | Disk tier reservation tracker |
 | `include/cucascade/memory/notification_channel.hpp` | Cross-reservation signaling |
-| `include/cucascade/memory/stream_pool.hpp` | CUDA stream pool with RAII borrowing |
+| `include/cucascade/memory/stream_pool.hpp` | `exclusive_stream_pool` with RAII borrowing |
 | `include/cucascade/memory/oom_handling_policy.hpp` | OOM handling strategies |
 | `include/cucascade/memory/error.hpp` | `MemoryError` enum, `cucascade_out_of_memory` exception |
 | `include/cucascade/memory/numa_region_pinned_host_allocator.hpp` | NUMA-aware pinned host allocation |
-| `include/cucascade/memory/host_table.hpp` | `host_table_allocation` + `column_metadata` for direct-copy host representations |
-| `include/cucascade/memory/host_table_packed.hpp` | `host_table_packed_allocation` for packed (cudf::pack) host representations |
+| `include/cucascade/memory/column_metadata.hpp` | `column_metadata` shared by host and disk table layouts |
+| `include/cucascade/cudf/host_table.hpp` | `host_table_allocation` for direct-copy host representations |
+| `include/cucascade/cudf/host_table_packed.hpp` | `host_table_packed_allocation` for packed (cudf::pack) host representations |
 | `include/cucascade/memory/null_device_memory_resource.hpp` | No-op resource for disk tier |
+| `include/cucascade/cudf/disk_io_context.hpp` | Builds and shares the io contexts DISK memory spaces use |
 | `include/cucascade/utils/atomics.hpp` | `atomic_peak_tracker`, `atomic_bounded_counter` |

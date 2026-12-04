@@ -18,6 +18,7 @@
 /**
  * Test Tags:
  * [memory_space] - Basic memory space functionality tests
+ * [blocking_reservation] - Blocking reservation tests
  * [threading] - Multi-threaded tests
  * [gpu] - GPU-specific tests requiring CUDA
  * [.multi-device] - Tests requiring multiple GPU devices (hidden by default)
@@ -29,6 +30,8 @@
  * - Run all tests: ./test_executable "[memory_space]"
  */
 
+#include "utils/detached_task.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/test_memory_resources.hpp"
 
 #include <cucascade/memory/common.hpp>
@@ -47,7 +50,9 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <cstddef>
 #include <cstdlib>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <vector>
@@ -665,6 +670,10 @@ SCENARIO("Reservation Overflow Policy", "[memory_space][.overflow_policy]")
 
 SCENARIO("Reservation On Multi Gpu System", "[memory_space][.multi-device]")
 {
+  int device_count = 0;
+  REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
+  if (device_count < 2) { CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices"); }
+
   auto manager = createDualGpuMemoryManager();
 
   auto gpu_device_0 = manager->get_memory_space(Tier::GPU, 0);
@@ -792,4 +801,228 @@ SCENARIO("Host Reservation", "[memory_space][host_reservation]")
       }
     }
   }
+}
+
+//===----------------------------------------------------------------------===//
+// Blocking reservations
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+using cucascade::test::becomes_ready;
+using cucascade::test::run_detached;
+using cucascade::test::stays_blocked;
+
+constexpr std::size_t wait_block_size = 1UL << 20;
+constexpr std::size_t wait_capacity   = 8 * wait_block_size;
+
+host_memory_space_config make_wait_host_config()
+{
+  return cucascade::test::malloc_host_space_config(0, wait_capacity, wait_block_size, 4);
+}
+
+std::shared_ptr<memory_reservation_manager> make_host_only_manager()
+{
+  std::vector<memory_space_config> configs;
+  configs.emplace_back(make_wait_host_config());
+  return std::make_shared<memory_reservation_manager>(std::move(configs));
+}
+
+/**
+ * A reservation made on a detached thread, with shared ownership of the manager or memory space
+ * it came from, so that it is released before its memory space is destroyed even if the test
+ * gives up on the thread.
+ */
+struct held_reservation {
+  std::shared_ptr<void> owner;
+  std::unique_ptr<reservation> res;  // Declared after owner so that it is destroyed first.
+};
+
+template <typename Strategy>
+std::future<held_reservation> request_detached(std::shared_ptr<memory_reservation_manager> manager,
+                                               Strategy strategy,
+                                               std::size_t size)
+{
+  return run_detached([manager = std::move(manager), strategy = std::move(strategy), size] {
+    return held_reservation{manager, manager->request_reservation(strategy, size)};
+  });
+}
+
+std::future<held_reservation> make_reservation_detached(std::shared_ptr<memory_space> space,
+                                                        std::size_t size)
+{
+  return run_detached([space = std::move(space), size] {
+    return held_reservation{space, space->make_reservation(size)};
+  });
+}
+
+}  // namespace
+
+TEST_CASE("request_reservation returns nullptr when no memory space is a candidate",
+          "[memory_space][blocking_reservation]")
+{
+  auto manager = make_host_only_manager();
+  memory_space_id const host_id{Tier::HOST, 0};
+  std::future<held_reservation> result;
+
+  SECTION("downgrade")
+  {
+    result = request_detached(
+      manager, any_memory_space_to_downgrade{host_id, Tier::DISK}, wait_block_size);
+  }
+  SECTION("upgrade")
+  {
+    result =
+      request_detached(manager, any_memory_space_to_upgrade{host_id, Tier::GPU}, wait_block_size);
+  }
+  SECTION("unknown specific memory space")
+  {
+    result = request_detached(manager, specific_memory_space{Tier::HOST, 1}, wait_block_size);
+  }
+  SECTION("tier without memory spaces")
+  {
+    result = request_detached(manager, any_memory_space_in_tier{Tier::DISK}, wait_block_size);
+  }
+  SECTION("preferred tier without memory spaces")
+  {
+    result = request_detached(manager,
+                              any_memory_space_in_tier_with_preference{Tier::GPU, std::size_t{0}},
+                              wait_block_size);
+  }
+  SECTION("tiers without memory spaces")
+  {
+    result = request_detached(manager,
+                              any_memory_space_in_tiers{std::vector<Tier>{Tier::GPU, Tier::DISK}},
+                              wait_block_size);
+  }
+
+  REQUIRE(becomes_ready(result));
+  CHECK(result.get().res == nullptr);
+}
+
+TEST_CASE("request_reservation grants a reservation that fits immediately",
+          "[memory_space][blocking_reservation]")
+{
+  auto manager = make_host_only_manager();
+
+  auto specific = request_detached(manager, specific_memory_space{Tier::HOST, 0}, wait_block_size);
+  REQUIRE(becomes_ready(specific));
+  auto specific_res = specific.get().res;
+  REQUIRE(specific_res != nullptr);
+  CHECK(specific_res->tier() == Tier::HOST);
+  CHECK(specific_res->size() == wait_block_size);
+
+  auto any = request_detached(manager, any_memory_space_in_tier{Tier::HOST}, 2 * wait_block_size);
+  REQUIRE(becomes_ready(any));
+  auto any_res = any.get().res;
+  REQUIRE(any_res != nullptr);
+  CHECK(any_res->tier() == Tier::HOST);
+  CHECK(any_res->size() == 2 * wait_block_size);
+
+  CHECK(manager->get_memory_space(Tier::HOST, 0)->get_available_memory() ==
+        wait_capacity - 3 * wait_block_size);
+}
+
+TEST_CASE("manager shutdown wakes every blocked request_reservation",
+          "[memory_space][blocking_reservation][threading]")
+{
+  constexpr int num_waiters = 4;
+  auto manager              = make_host_only_manager();
+  auto full = manager->get_memory_space(Tier::HOST, 0)->make_reservation_or_null(wait_capacity);
+  REQUIRE(full != nullptr);
+
+  std::vector<std::future<held_reservation>> results;
+  for (int i = 0; i < num_waiters; ++i) {
+    if (i % 2 == 0) {
+      results.push_back(
+        request_detached(manager, specific_memory_space{Tier::HOST, 0}, wait_block_size));
+    } else {
+      results.push_back(
+        request_detached(manager, any_memory_space_in_tier{Tier::HOST}, wait_block_size));
+    }
+  }
+  for (auto& result : results) {
+    CHECK(stays_blocked(result));
+  }
+
+  manager->shutdown();
+  for (auto& result : results) {
+    REQUIRE(becomes_ready(result));
+    CHECK(result.get().res == nullptr);
+  }
+}
+
+TEST_CASE("make_reservation wakes a blocked caller that fits behind one that does not",
+          "[memory_space][blocking_reservation][threading]")
+{
+  auto space = std::make_shared<memory_space>(make_wait_host_config());
+  // Held throughout so that waiters are woken by releases rather than by having no
+  // outstanding reservation to wait for.
+  auto anchor = space->make_reservation_or_null(wait_block_size);
+  auto rest   = space->make_reservation_or_null(wait_capacity - 2 * wait_block_size);
+  auto small  = space->make_reservation_or_null(wait_block_size);
+  REQUIRE(anchor != nullptr);
+  REQUIRE(rest != nullptr);
+  REQUIRE(small != nullptr);
+
+  auto large = make_reservation_detached(space, wait_capacity);
+  CHECK(stays_blocked(large));
+  auto fits = make_reservation_detached(space, wait_block_size);
+  CHECK(stays_blocked(fits));
+
+  // Frees enough for the second caller only.
+  small.reset();
+  REQUIRE(becomes_ready(fits));
+  auto fits_res = fits.get().res;
+  REQUIRE(fits_res != nullptr);
+  CHECK(fits_res->size() == wait_block_size);
+  CHECK(stays_blocked(large));
+
+  fits_res.reset();
+  rest.reset();
+  anchor.reset();
+  REQUIRE(becomes_ready(large));
+  auto large_res = large.get().res;
+  REQUIRE(large_res != nullptr);
+  CHECK(large_res->size() == wait_capacity);
+}
+
+TEST_CASE("request_reservation grants available memory to a caller that already holds some",
+          "[memory_space][blocking_reservation][threading]")
+{
+  auto manager = make_host_only_manager();
+  specific_memory_space const host{Tier::HOST, 0};
+
+  // A holds one block while B blocks waiting for all of them.
+  auto a_first = request_detached(manager, host, wait_block_size);
+  REQUIRE(becomes_ready(a_first));
+  auto a_first_res = a_first.get().res;
+  REQUIRE(a_first_res != nullptr);
+  auto b = request_detached(manager, host, wait_capacity);
+  CHECK(stays_blocked(b));
+
+  // A asks for one more block while seven are free: it must not wait for B.
+  auto a_second = request_detached(manager, host, wait_block_size);
+  REQUIRE(becomes_ready(a_second));
+  auto a_second_res = a_second.get().res;
+  REQUIRE(a_second_res != nullptr);
+  CHECK(a_second_res->size() == wait_block_size);
+  CHECK(stays_blocked(b));
+
+  a_first_res.reset();
+  a_second_res.reset();
+  REQUIRE(becomes_ready(b));
+  auto b_res = b.get().res;
+  REQUIRE(b_res != nullptr);
+  CHECK(b_res->size() == wait_capacity);
+}
+
+TEST_CASE("make_reservation_upto rounds host reservations up to a whole block", "[memory_space]")
+{
+  memory_space space{make_wait_host_config()};
+
+  auto res = space.make_reservation_upto(1);
+  REQUIRE(res != nullptr);
+  CHECK(res->size() == wait_block_size);
+  CHECK(space.get_available_memory() == wait_capacity - wait_block_size);
 }

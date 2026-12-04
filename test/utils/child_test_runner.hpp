@@ -29,6 +29,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -108,7 +109,7 @@ class scoped_test_environment {
 class child_test_runner {
  public:
   child_test_runner(std::string const& test_name,
-                    std::initializer_list<environment_override> overrides)
+                    std::vector<environment_override> const& overrides)
     : _log(std::tmpfile(), &std::fclose)
   {
     if (!_log) { throw std::system_error(errno, std::generic_category(), "creating child log"); }
@@ -200,7 +201,7 @@ class child_test_runner {
   }
 
   static std::vector<std::string> child_environment(
-    std::initializer_list<environment_override> overrides)
+    std::vector<environment_override> const& overrides)
   {
     std::vector<std::string> result;
     for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
@@ -248,20 +249,37 @@ class child_test_runner {
   child_owner _child;
 };
 
-/// Runs the current test case in a child that sees @p marker set to "1".
+/// How a reaped child ended, from its raw waitpid() status, for failure messages: a child that
+/// dies by a signal (e.g. during static destruction, after its own checks passed) prints nothing.
+inline std::string describe_exit_status(int status)
+{
+  if (WIFEXITED(status)) { return "exited with status " + std::to_string(WEXITSTATUS(status)); }
+  if (WIFSIGNALED(status)) {
+    return "killed by signal " + std::to_string(WTERMSIG(status)) + " (" +
+           ::strsignal(WTERMSIG(status)) + ")";
+  }
+  return "wait status " + std::to_string(status);
+}
+
+/// Runs the current test case in a child that sees @p marker set to "1" and
+/// the extra @p overrides applied.
 /// In the parent it waits for the child, asserts that it passed and returns
 /// true so the caller returns; in the child (marker already "1") it returns
 /// false and the caller runs the test body.
-inline bool run_in_child(char const* marker, std::chrono::milliseconds timeout)
+inline bool run_in_child(char const* marker,
+                         std::chrono::milliseconds timeout,
+                         std::initializer_list<environment_override> overrides = {})
 {
   if (auto const* value = std::getenv(marker); value != nullptr && std::string_view{value} == "1") {
     return false;
   }
-  child_test_runner child{Catch::getResultCapture().getCurrentTestName(),
-                          {{marker, std::string{"1"}}}};
+  std::vector<environment_override> environment{{marker, std::string{"1"}}};
+  environment.insert(environment.end(), overrides.begin(), overrides.end());
+  child_test_runner child{Catch::getResultCapture().getCurrentTestName(), environment};
   bool const finished = child.wait_for(timeout);
   if (!finished) { child.stop(); }
   INFO(child.output());
+  INFO(describe_exit_status(child.status()));
   REQUIRE(finished);
   REQUIRE(WIFEXITED(child.status()));
   REQUIRE(WEXITSTATUS(child.status()) == 0);
