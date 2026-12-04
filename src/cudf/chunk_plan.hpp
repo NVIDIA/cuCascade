@@ -29,7 +29,10 @@
 
 #include <rmm/aligned.hpp>
 
+#include <unistd.h>
+
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -47,27 +50,46 @@ struct source_span {
 };
 
 /**
- * @brief Host page size. Measured: a host-to-destination copy runs about a quarter slower when its
- * piece does not start on a host page boundary; the source-to-host copy does not care.
+ * @brief Runtime host OS page size, queried once via `sysconf(_SC_PAGESIZE)`.
+ *
+ * Host-to-destination DMA runs measurably slower when a large piece does not start on a host page
+ * boundary; querying the OS page size avoids assuming 4 KiB pages (e.g. on 64 KiB Grace/ARM64
+ * kernels).
  */
-inline constexpr std::size_t host_page_bytes = 4096;
+[[nodiscard]] inline std::size_t host_page_bytes() noexcept
+{
+  static std::size_t const page_bytes = []() noexcept -> std::size_t {
+    long const queried = ::sysconf(_SC_PAGESIZE);
+    if (queried <= 0) { return 4096; }
+    auto const size = static_cast<std::size_t>(queried);
+    return std::has_single_bit(size) ? size : 4096;
+  }();
+  return page_bytes;
+}
 
 /**
- * @brief Smallest piece that is moved to a page boundary, so that the padding (4KiB) is at most an
- * eighth of the bytes it aligns.
+ * @brief Smallest piece (in host pages) moved to a page boundary, keeping worst-case alignment
+ * padding below an eighth of the bytes it aligns on any host page size.
  */
-inline constexpr std::size_t aligned_piece_min_bytes = 32 * 1024;
+inline constexpr std::size_t aligned_piece_min_pages = 8;
+
+[[nodiscard]] inline std::size_t aligned_piece_min_bytes(
+  std::size_t page_bytes = host_page_bytes()) noexcept
+{
+  return aligned_piece_min_pages * page_bytes;
+}
 
 /**
  * @brief Staging bytes that page alignment can add to @p spans staged in one slot of page-aligned
  * runs.
  */
 [[nodiscard]] inline std::size_t alignment_padding_bound(
-  std::span<source_span const> spans) noexcept
+  std::span<source_span const> spans, std::size_t page_bytes = host_page_bytes()) noexcept
 {
-  auto const aligned = std::ranges::count_if(
-    spans, [](source_span const& span) { return span.size >= aligned_piece_min_bytes; });
-  return static_cast<std::size_t>(aligned) * (host_page_bytes - 1);
+  std::size_t const min_bytes = aligned_piece_min_bytes(page_bytes);
+  auto const aligned          = std::ranges::count_if(
+    spans, [min_bytes](source_span const& span) { return span.size >= min_bytes; });
+  return static_cast<std::size_t>(aligned) * (page_bytes - 1);
 }
 
 /**
@@ -150,7 +172,8 @@ struct piece {
  *
  * Chunk c uses slot c % depth. A chunk takes source bytes in stream order until its slot is full; a
  * piece ends where its source span or its host run ends. Every piece of at least
- * `aligned_piece_min_bytes` starts on a host page boundary, which leaves small gaps in the slot.
+ * `aligned_piece_min_bytes(page_bytes)` starts on a host page boundary, which leaves small gaps in
+ * the slot.
  *
  * Every source byte is staged exactly once, the pieces of a chunk do not overlap, and every chunk
  * stages at least one byte.
@@ -160,18 +183,22 @@ class chunk_plan {
   /**
    * @param spans Leaf buffers of the table in byte-stream order, none of them empty
    * @param slots Staging slots to lay the chunks out in; at least one, none of them empty
+   * @param page_bytes Host OS page size in bytes (power of two)
    */
-  chunk_plan(std::span<source_span const> spans, staging_slot_layout const& slots)
+  chunk_plan(std::span<source_span const> spans,
+             staging_slot_layout const& slots,
+             std::size_t page_bytes = host_page_bytes())
   {
-    std::size_t span   = 0;
-    std::size_t offset = 0;  // bytes of spans[span] already planned
+    std::size_t const min_aligned = aligned_piece_min_bytes(page_bytes);
+    std::size_t span              = 0;
+    std::size_t offset            = 0;  // bytes of spans[span] already planned
     while (span < spans.size()) {
       std::size_t const slot = _chunk_first_piece.size() % slots.get_depth();
       _chunk_first_piece.push_back(_pieces.size());
       for (std::span<std::byte> run : slots.get_runs(slot)) {
         while (span < spans.size()) {
           std::size_t const remaining = spans[span].size - offset;
-          if (remaining >= aligned_piece_min_bytes) { run = skip_to_page_boundary(run); }
+          if (remaining >= min_aligned) { run = skip_to_page_boundary(run, page_bytes); }
           if (run.empty()) { break; }
           std::size_t const take = std::min(remaining, run.size());
           _pieces.push_back({span, offset, run.data(), take});
@@ -203,10 +230,11 @@ class chunk_plan {
    * @brief @p run from its first page boundary on, or @p run itself when the boundary is its end or
    * beyond, so that a chunk always stages at least one byte.
    */
-  [[nodiscard]] static std::span<std::byte> skip_to_page_boundary(std::span<std::byte> run) noexcept
+  [[nodiscard]] static std::span<std::byte> skip_to_page_boundary(std::span<std::byte> run,
+                                                                  std::size_t page_bytes) noexcept
   {
     auto const address        = reinterpret_cast<std::uintptr_t>(run.data());
-    std::size_t const padding = rmm::align_up(address, host_page_bytes) - address;
+    std::size_t const padding = rmm::align_up(address, page_bytes) - address;
     return padding < run.size() ? run.subspan(padding) : run;
   }
 

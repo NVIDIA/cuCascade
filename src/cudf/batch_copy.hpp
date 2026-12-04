@@ -31,10 +31,17 @@ namespace cucascade {
  * @brief Accumulates (dst, src, size) copy operations for a single cudaMemcpyBatchAsync call.
  *
  * Collect all copies first, then call flush() once to submit them all to the GPU in one driver
- * call.
+ * call. Call reserve() up front when async GPU work is in flight so add() does not allocate.
  */
 class batch_copy_accumulator {
  public:
+  void reserve(std::size_t count)
+  {
+    _dsts.reserve(count);
+    _srcs.reserve(count);
+    _sizes.reserve(count);
+  }
+
   void add(void* dst, const void* src, std::size_t size)
   {
     if (size == 0 || src == nullptr || dst == nullptr) { return; }

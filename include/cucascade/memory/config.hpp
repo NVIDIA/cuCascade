@@ -19,6 +19,9 @@
 
 #include <cucascade/memory/common.hpp>
 
+#include <cstddef>
+#include <optional>
+#include <string>
 #include <variant>
 
 namespace cucascade {
@@ -40,6 +43,8 @@ struct gpu_memory_space_config {
   std::size_t memory_capacity{0};
   bool per_stream_reservation{true};
   DeviceMemoryResourceFactoryFn mr_factory_fn{nullptr};
+  std::optional<int> preferred_host_id{};  ///< Device id of the HOST memory_space paired with this
+                                           ///< GPU; nullopt resolves from topology_discovery.
 
   [[nodiscard]] Tier tier() const { return Tier::GPU; }
 

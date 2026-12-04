@@ -348,19 +348,21 @@ pack or unpack the table. The bytes take one of two copy routes:
   that the source-to-host copy of one chunk overlaps the host-to-destination copy of another. The
   staging slots are reserved from a HOST memory space for the duration of the conversion.
 
-`register_builtin_converters(registry, config)` takes a `cross_gpu_copy_config` with the chunk
-size, the pipeline depth (number of staging slots) and the route selection. By default the route is
-chosen per device pair: the peer route when a byte-verified peer copy between the two GPUs works,
-the host-staged route otherwise. `copy_route_selection::peer` and
-`copy_route_selection::host_staged` force one route.
+`register_builtin_converters(registry, manager, config)` takes the `memory_reservation_manager`
+providing HOST staging spaces and an optional `cross_gpu_copy_config` with the chunk size, the
+pipeline depth (number of staging slots) and the route selection. By default the route is chosen
+per device pair: the peer route when a byte-verified peer copy between the two GPUs works, the
+host-staged route otherwise. `copy_route_selection::peer` and `copy_route_selection::host_staged`
+force one route.
 
 ```cpp
 // Defaults: automatic route, 8 MiB chunks, 4 staging slots.
-register_builtin_converters(registry);
+register_builtin_converters(registry, manager);
 
 // Always stage through host memory, with 16 MiB chunks.
 register_builtin_converters(
     registry,
+    manager,
     {.chunk_size_bytes = 16ULL << 20, .route = copy_route_selection::host_staged});
 ```
 

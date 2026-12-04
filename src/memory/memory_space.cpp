@@ -358,11 +358,6 @@ size_t memory_space::get_total_reserved_memory() const
 
 size_t memory_space::get_max_memory() const noexcept { return _memory_limit; }
 
-memory_reservation_manager* memory_space::get_reservation_manager() const noexcept
-{
-  return _reservation_manager;
-}
-
 rmm::device_async_resource_ref memory_space::get_default_allocator() const noexcept
 {
   return std::visit(

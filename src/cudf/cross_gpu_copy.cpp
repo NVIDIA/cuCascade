@@ -43,6 +43,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/cmath>
 #include <cuda_runtime_api.h>
 #include <nvtx3/nvtx3.hpp>
 
@@ -67,23 +68,7 @@ namespace {
 using detail::source_span;
 using nvtx_scope = nvtx3::scoped_range_in<libcucascade_domain>;
 
-enum class copy_route { peer, host_staged };
-
-/**
- * @brief The copy of one leaf buffer: `size` bytes at `src` on the source GPU go to `dst` on the
- * destination GPU.
- */
-struct leaf_copy {
-  std::byte const* src;
-  std::byte* dst;
-  std::size_t size;
-};
-
-/**
- * @brief Receives each leaf copy when its destination buffer is allocated, in byte-stream order.
- */
-template <typename Sink>
-concept leaf_copy_sink = requires(Sink& sink, leaf_copy const& copy) { sink(copy); };
+enum class copy_route { PEER, HOST_STAGED };
 
 /**
  * @brief The two GPUs of a host-staged pipeline and the stream each of its legs runs on.
@@ -100,71 +85,52 @@ struct copy_endpoints {
                                       int dst_device)
 {
   switch (selection) {
-    case copy_route_selection::host_staged: return copy_route::host_staged;
+    case copy_route_selection::host_staged: return copy_route::HOST_STAGED;
     case copy_route_selection::peer:
       if (!memory::probe_peer_dma_works(src_device, dst_device)) {
         CUCASCADE_FAIL("peer route forced, but peer DMA from GPU " + std::to_string(src_device) +
                        " to GPU " + std::to_string(dst_device) + " failed verification");
       }
-      return copy_route::peer;
+      return copy_route::PEER;
     case copy_route_selection::automatic: break;
   }
-  return memory::probe_peer_dma_works(src_device, dst_device) ? copy_route::peer
-                                                              : copy_route::host_staged;
+  return memory::probe_peer_dma_works(src_device, dst_device) ? copy_route::PEER
+                                                              : copy_route::HOST_STAGED;
 }
 
 /**
- * @brief Best-effort drain on an error path; a second failure must not replace the original
- * exception or stay pending.
+ * @brief Drain @p stream on its owning @p device_id during unwinding so in-flight copies complete
+ * before buffers or staging blocks are released.
  */
-void drain_after_failure(::cuda::stream_ref stream) noexcept
+void drain_after_failure(int device_id, ::cuda::stream_ref stream) noexcept
 {
-  if (cudaStreamSynchronize(stream.get()) != cudaSuccess) { std::ignore = cudaGetLastError(); }
+  int previous_device = -1;
+  bool const switched = cudaGetDevice(&previous_device) == cudaSuccess &&
+                        previous_device != device_id && cudaSetDevice(device_id) == cudaSuccess;
+  cudaError_t const status = cudaStreamSynchronize(stream.get());
+  if (status != cudaSuccess) { std::ignore = cudaGetLastError(); }
+  CUCASCADE_ASSERT_CUDA_SUCCESS(status);
+  if (switched) { CUCASCADE_ASSERT_CUDA_SUCCESS(cudaSetDevice(previous_device)); }
 }
 
 /**
- * @brief Whether @p col is a strings column whose chars buffer must be copied, which needs its
- * size.
+ * @brief Whether @p col is a childless STRING or DICTIONARY32 column (`cudf::make_empty_column`
+ * produces these with 0 rows; `cudf::empty_like` in cudf 26.10 also produces childless empty
+ * DICTIONARY32 columns). Non-empty ones are rejected during validation.
  */
+[[nodiscard]] bool is_childless_compound(cudf::column_view const& col) noexcept
+{
+  cudf::type_id const id = col.type().id();
+  return (id == cudf::type_id::STRING || id == cudf::type_id::DICTIONARY32) &&
+         col.num_children() == 0;
+}
+
 [[nodiscard]] bool has_chars(cudf::column_view const& col) noexcept
 {
-  return col.type().id() == cudf::type_id::STRING && col.num_children() >= 1 && col.size() > 0 &&
+  return col.type().id() == cudf::type_id::STRING && col.num_children() == 1 && col.size() > 0 &&
          col.head() != nullptr;
 }
 
-/**
- * @brief Whether @p col is a STRING column without an offsets child. cudf produces these for empty
- * results only, and validate_source_column() rejects one that has rows, so it is rebuilt as an
- * empty column and copies nothing.
- */
-[[nodiscard]] bool is_degenerate_string(cudf::column_view const& col) noexcept
-{
-  return col.type().id() == cudf::type_id::STRING && col.num_children() < 1;
-}
-
-/**
- * @brief Throw std::invalid_argument if a column in @p col's tree cannot be copied buffer by
- * buffer: a sliced view, whose rows start inside its buffers, or a strings column that has rows but
- * no offsets child.
- */
-void validate_source_column(cudf::column_view const& col)
-{
-  if (col.offset() != 0) {
-    CUCASCADE_FAIL("copy_table_to_gpu: a sliced column view (non-zero offset) is not supported",
-                   std::invalid_argument);
-  }
-  if (is_degenerate_string(col) && col.size() > 0) {
-    CUCASCADE_FAIL("copy_table_to_gpu: STRING column with rows must have an offsets child",
-                   std::invalid_argument);
-  }
-  for (auto child = col.child_begin(); child != col.child_end(); ++child) {
-    validate_source_column(*child);
-  }
-}
-
-/**
- * @brief Bytes of @p col's null mask that are copied: the words that hold its bits.
- */
 [[nodiscard]] std::size_t null_mask_bytes(cudf::column_view const& col) noexcept
 {
   return col.nullable() ? static_cast<std::size_t>(cudf::num_bitmask_words(col.size())) *
@@ -172,22 +138,13 @@ void validate_source_column(cudf::column_view const& col)
                         : 0;
 }
 
-/**
- * @brief Bytes of the data buffer of a fixed-width (or fixed-point) column.
- */
 [[nodiscard]] std::size_t fixed_width_bytes(cudf::column_view const& col)
 {
-  return col.head() == nullptr ? 0
-                               : static_cast<std::size_t>(col.size()) * cudf::size_of(col.type());
+  return (col.head() == nullptr || col.size() <= 0)
+           ? 0
+           : static_cast<std::size_t>(col.size()) * cudf::size_of(col.type());
 }
 
-/**
- * @brief Whether the copy of @p col descends into its children; fixed-width columns have none to
- * copy.
- *
- * This is the only place that decides it: every walk over a column tree asks here, so that all of
- * them visit the same leaf buffers in the same order.
- */
 [[nodiscard]] bool copies_children(cudf::column_view const& col) noexcept
 {
   switch (col.type().id()) {
@@ -200,39 +157,138 @@ void validate_source_column(cudf::column_view const& col)
 }
 
 /**
- * @brief Address and width of the last offset of a strings column, which equals its chars size.
+ * @brief Pending last-offset read for a STRING column whose chars buffer size is learned on GPU.
  */
-struct last_offset {
-  std::byte const* address;
-  std::size_t width;
+struct pending_chars_span {
+  std::size_t span_index;       ///< Placeholder index in `source_table_plan::spans`
+  std::byte const* offset_ptr;  ///< Device address of `offsets[col.size()]`
+  std::size_t offset_width;     ///< `sizeof(int32_t)` or `sizeof(int64_t)`
 };
 
 /**
- * @brief Collect the last offset of every strings column in @p col's tree, in the order
- * table_builder::build_column() and collect_source_spans() consume them.
+ * @brief Result of the single pre-allocation walk over the source table view.
  */
-void collect_last_offsets(cudf::column_view const& col, std::vector<last_offset>& out)
+struct source_table_plan {
+  std::vector<source_span> spans;
+  std::vector<pending_chars_span> pending;
+  std::vector<std::size_t> chars_sizes;
+  std::size_t total_bytes{0};
+};
+
+/**
+ * @brief Validate @p col and append its leaf buffers in the exact order `table_builder` visits
+ * them.
+ */
+void validate_and_plan_column(cudf::column_view const& col, source_table_plan& plan)
 {
-  if (has_chars(col)) {
-    cudf::column_view const offsets = col.child(0);
-    std::size_t const width         = cudf::size_of(offsets.type());
-    out.push_back({static_cast<std::byte const*>(offsets.head()) +
-                     static_cast<std::size_t>(offsets.size() - 1) * width,
-                   width});
+  if (col.offset() != 0) {
+    CUCASCADE_FAIL("copy_table_to_gpu: a sliced column view (non-zero offset) is not supported",
+                   std::invalid_argument);
   }
-  if (!copies_children(col)) { return; }
+  if (col.size() < 0) {
+    CUCASCADE_FAIL("copy_table_to_gpu: negative column size", std::invalid_argument);
+  }
+
+  auto add_span = [&plan](void const* src, std::size_t size) {
+    if (size > 0 && src != nullptr) {
+      plan.spans.push_back({static_cast<std::byte const*>(src), size});
+      plan.total_bytes += size;
+    }
+  };
+
+  if (is_childless_compound(col)) {
+    if (col.size() > 0) {
+      CUCASCADE_FAIL(
+        "copy_table_to_gpu: non-empty STRING or DICTIONARY32 column must have children",
+        std::invalid_argument);
+    }
+    return;
+  }
+
+  switch (col.type().id()) {
+    case cudf::type_id::STRING: {
+      if (col.num_children() != 1) {
+        CUCASCADE_FAIL("copy_table_to_gpu: STRING column must have exactly one child (offsets)",
+                       std::invalid_argument);
+      }
+      cudf::column_view const offsets = col.child(0);
+      if (offsets.offset() != 0) {
+        CUCASCADE_FAIL("copy_table_to_gpu: a sliced column view (non-zero offset) is not supported",
+                       std::invalid_argument);
+      }
+      cudf::type_id const offset_type = offsets.type().id();
+      if (offset_type != cudf::type_id::INT32 && offset_type != cudf::type_id::INT64) {
+        CUCASCADE_FAIL("copy_table_to_gpu: STRING offsets child must be INT32 or INT64",
+                       std::invalid_argument);
+      }
+      if (col.size() > 0) {
+        if (static_cast<std::int64_t>(offsets.size()) !=
+              static_cast<std::int64_t>(col.size()) + 1 ||
+            offsets.head() == nullptr) {
+          CUCASCADE_FAIL(
+            "copy_table_to_gpu: STRING offsets child must have size + 1 elements and non-null data",
+            std::invalid_argument);
+        }
+      } else if (offsets.size() < 0 || offsets.size() > 1 ||
+                 (offsets.size() == 1 && offsets.head() == nullptr)) {
+        CUCASCADE_FAIL("copy_table_to_gpu: empty STRING offsets child must have 0 or 1 element",
+                       std::invalid_argument);
+      }
+      break;
+    }
+    case cudf::type_id::LIST:
+      if (col.num_children() != 2) {
+        CUCASCADE_FAIL("copy_table_to_gpu: LIST column must have two children (offsets, values)",
+                       std::invalid_argument);
+      }
+      break;
+    case cudf::type_id::DICTIONARY32:
+      if (col.num_children() != 2) {
+        CUCASCADE_FAIL(
+          "copy_table_to_gpu: DICTIONARY32 column must have two children (indices, keys)",
+          std::invalid_argument);
+      }
+      break;
+    default: break;
+  }
+
+  add_span(col.null_mask(), null_mask_bytes(col));
+
+  if (!copies_children(col)) {
+    add_span(col.head(), fixed_width_bytes(col));
+    return;
+  }
+
+  if (has_chars(col)) {
+    auto const offsets = col.child(0);
+    auto const width =
+      offsets.type().id() == cudf::type_id::INT32 ? sizeof(std::int32_t) : sizeof(std::int64_t);
+    auto const last_idx  = static_cast<std::size_t>(col.size());
+    auto const span_slot = plan.spans.size();
+    plan.spans.push_back({static_cast<std::byte const*>(col.head()), 0});
+    plan.pending.push_back(
+      {.span_index   = span_slot,
+       .offset_ptr   = static_cast<std::byte const*>(offsets.head()) + last_idx * width,
+       .offset_width = width});
+  }
+
   for (cudf::size_type i = 0; i < col.num_children(); ++i) {
-    collect_last_offsets(col.child(i), out);
+    validate_and_plan_column(col.child(i), plan);
   }
 }
 
+[[nodiscard]] source_table_plan plan_source_table(cudf::table_view const& view)
+{
+  source_table_plan plan;
+  for (cudf::column_view const& col : view) {
+    validate_and_plan_column(col, plan);
+  }
+  return plan;
+}
+
 /**
- * @brief The source table and a stream on the source GPU that reads it, ordered after the source's
- * writer once, on first use.
- *
- * The stream comes from the source memory_space's stream pool. Both the planning read and the
- * source-to-host leg of the host-staged route read through it, so whichever runs first pays for the
- * ordering.
+ * @brief Stream on the source GPU that reads the source table, ordered after its writer once on
+ * first use.
  */
 class source_reader {
  public:
@@ -246,15 +302,8 @@ class source_reader {
 
   [[nodiscard]] gpu_table_representation const& get_source() const noexcept { return _source; }
 
-  /**
-   * @brief The reading stream as it is, ordered after the source's writer or not; only for
-   * draining it after a failure.
-   */
   [[nodiscard]] ::cuda::stream_ref get_stream_without_ordering() const noexcept { return _stream; }
 
-  /**
-   * @brief The reading stream, ordered after the source's writer.
-   */
   [[nodiscard]] ::cuda::stream_ref get_ordered_stream()
   {
     if (!_ordered) {
@@ -272,22 +321,67 @@ class source_reader {
 };
 
 /**
- * @brief Read the chars size of every strings column in @p view, the source table, with one batched
- * device-to-host copy and one sync.
- *
- * @return The chars sizes in the order collect_last_offsets() visits the strings columns
+ * @brief Issue one batched D2H read of every pending STRING last-offset into caller-provided
+ * 8-byte pinned scratch slots, then patch `plan.chars_sizes`, `plan.spans`, and `plan.total_bytes`.
  */
-[[nodiscard]] std::vector<std::size_t> read_chars_sizes(source_reader& reader,
-                                                        cudf::table_view const& view)
+template <typename SlotAt>
+void read_offsets_into_plan(source_reader& reader, SlotAt&& slot_at, source_table_plan& plan)
 {
-  std::vector<last_offset> offsets;
-  for (cudf::column_view const& col : view) {
-    collect_last_offsets(col, offsets);
-  }
-  if (offsets.empty()) { return {}; }
+  std::size_t const count = plan.pending.size();
+  plan.chars_sizes.reserve(count);
 
-  constexpr std::size_t entry_bytes             = sizeof(std::int64_t);
-  std::size_t const bytes                       = offsets.size() * entry_bytes;
+  batch_copy_accumulator batch;
+  batch.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    batch.add(slot_at(i), plan.pending[i].offset_ptr, plan.pending[i].offset_width);
+  }
+
+  ::cuda::stream_ref const stream = reader.get_ordered_stream();
+  int const src_device            = reader.get_source().get_device_id();
+  try {
+    rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{src_device}};
+    batch.flush(stream, cudaMemcpySrcAccessOrderStream);
+    stream.sync();
+  } catch (...) {
+    drain_after_failure(src_device, stream);
+    throw;
+  }
+
+  for (std::size_t i = 0; i < count; ++i) {
+    std::int64_t value       = 0;
+    std::byte const* scratch = slot_at(i);
+    if (plan.pending[i].offset_width == sizeof(std::int32_t)) {
+      std::int32_t narrow = 0;
+      std::memcpy(&narrow, scratch, sizeof(narrow));
+      value = narrow;
+    } else {
+      std::memcpy(&value, scratch, sizeof(value));
+    }
+    if (value < 0) {
+      CUCASCADE_FAIL("copy_table_to_gpu: STRING column has negative chars offset",
+                     std::invalid_argument);
+    }
+    auto const chars_bytes = static_cast<std::size_t>(value);
+    plan.chars_sizes.push_back(chars_bytes);
+    plan.spans[plan.pending[i].span_index].size = chars_bytes;
+    plan.total_bytes += chars_bytes;
+  }
+  std::erase_if(plan.spans, [](source_span const& span) { return span.size == 0; });
+}
+
+/**
+ * @brief Peer-route chars-size readback: allocates pinned scratch on the source GPU context so
+ * HOST memory_spaces are untouched and no cross-context pinned mapping is needed.
+ */
+void resolve_chars_sizes_on_peer(source_reader& reader, source_table_plan& plan)
+{
+  if (plan.pending.empty()) { return; }
+
+  constexpr std::size_t entry_bytes = sizeof(std::int64_t);
+  std::size_t const bytes           = plan.pending.size() * entry_bytes;
+
+  // Guard outlives `scratch` so both allocation and deallocation run on the source GPU context.
+  rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{reader.get_source().get_device_id()}};
   rmm::host_device_async_resource_ref pinned_mr = cudf::get_pinned_memory_resource();
   auto release                                  = [pinned_mr, bytes](void* p) mutable noexcept {
     pinned_mr.deallocate_sync(p, bytes, entry_bytes);
@@ -295,144 +389,163 @@ class source_reader {
   std::unique_ptr<void, decltype(release)> scratch{pinned_mr.allocate_sync(bytes, entry_bytes),
                                                    release};
   auto* const host = static_cast<std::byte*>(scratch.get());
-
-  ::cuda::stream_ref const stream = reader.get_ordered_stream();
-  try {
-    rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{reader.get_source().get_device_id()}};
-    batch_copy_accumulator batch;
-    for (std::size_t i = 0; i < offsets.size(); ++i) {
-      batch.add(host + i * entry_bytes, offsets[i].address, offsets[i].width);
-    }
-    batch.flush(stream, cudaMemcpySrcAccessOrderStream);
-    stream.sync();
-  } catch (...) {
-    // Drain before the pinned scratch the copies write into is freed.
-    drain_after_failure(stream);
-    throw;
-  }
-
-  std::vector<std::size_t> sizes;
-  sizes.reserve(offsets.size());
-  for (std::size_t i = 0; i < offsets.size(); ++i) {
-    std::int64_t value = 0;
-    if (offsets[i].width == sizeof(std::int32_t)) {
-      std::int32_t narrow = 0;
-      std::memcpy(&narrow, host + i * entry_bytes, sizeof(narrow));
-      value = narrow;
-    } else {
-      std::memcpy(&value, host + i * entry_bytes, sizeof(value));
-    }
-    sizes.push_back(static_cast<std::size_t>(std::max<std::int64_t>(value, 0)));
-  }
-  return sizes;
+  read_offsets_into_plan(
+    reader, [host](std::size_t i) noexcept { return host + i * entry_bytes; }, plan);
 }
 
 /**
- * @brief Hands out the chars sizes of strings columns in the order they were collected.
+ * @brief Host-staged chars-size readback: stages offsets through reserved blocks from @p
+ * host_space, avoiding cudf's global unreserved pinned resource.
  */
-class chars_size_cursor {
- public:
-  explicit chars_size_cursor(std::span<std::size_t const> sizes) noexcept : _sizes{sizes} {}
+void resolve_chars_sizes_on_host_staged(source_reader& reader,
+                                        memory::memory_space& host_space,
+                                        source_table_plan& plan)
+{
+  if (plan.pending.empty()) { return; }
 
-  [[nodiscard]] std::size_t next()
-  {
-    if (_next >= _sizes.size()) {
-      CUCASCADE_FAIL("copy_table_to_gpu: strings column without a planned chars size");
+  auto* const pool = host_space.get_memory_resource_of<memory::Tier::HOST>();
+  if (pool == nullptr) { CUCASCADE_FAIL("host-staged route needs a HOST-tier memory_space"); }
+
+  constexpr std::size_t entry_bytes   = sizeof(std::int64_t);
+  std::size_t const block_size        = pool->get_block_size();
+  std::size_t const entries_per_block = block_size / entry_bytes;
+  if (entries_per_block == 0) {
+    CUCASCADE_FAIL("host-staged route: HOST block size is smaller than an 8-byte offset");
+  }
+  std::size_t const needed_blocks = ::cuda::ceil_div(plan.pending.size(), entries_per_block);
+  std::size_t const reserve_bytes = needed_blocks * block_size;
+
+  // Declared before `blocks` so `blocks` returns to `reservation` before `reservation` releases.
+  std::unique_ptr<memory::reservation> reservation;
+  memory::fixed_multiple_blocks_allocation blocks;
+  if (reserve_bytes <= host_space.get_max_memory()) {
+    reservation = host_space.make_reservation_or_null(reserve_bytes);
+    if (reservation) {
+      try {
+        blocks = pool->allocate_multiple_blocks(reserve_bytes, reservation.get());
+      } catch (std::bad_alloc const&) {
+        reservation.reset();
+      }
     }
-    return _sizes[_next++];
+  }
+  if (!reservation) {
+    throw memory::cucascade_out_of_memory(
+      "host-staged route: HOST memory_space cannot reserve scratch for strings offsets",
+      memory::MemoryError::LIMIT_EXCEEDED,
+      reserve_bytes,
+      pool->get_total_allocated_bytes(),
+      nullptr);
   }
 
- private:
-  std::span<std::size_t const> _sizes;
-  std::size_t _next{0};
+  read_offsets_into_plan(
+    reader,
+    [&blocks, entries_per_block](std::size_t i) noexcept {
+      return blocks->at(i / entries_per_block).data() + (i % entries_per_block) * entry_bytes;
+    },
+    plan);
+}
+
+struct built_table {
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  std::vector<std::byte*> destinations;
 };
 
 /**
- * @brief Append the leaf buffers of @p col's tree in the order table_builder::build_column() hands
- * their leaf copies to its sink.
+ * @brief Alternates destination allocations on the peer route with `cudaMemcpyPeerAsync` into
+ * already-owned columns so copies overlap later allocations without writing into an unowned column.
  */
-void collect_source_spans(cudf::column_view const& col,
-                          chars_size_cursor& chars,
-                          std::vector<source_span>& out)
-{
-  auto add = [&out](void const* src, std::size_t size) {
-    if (size > 0 && src != nullptr) { out.push_back({static_cast<std::byte const*>(src), size}); }
-  };
-  if (is_degenerate_string(col)) { return; }
-  add(col.null_mask(), null_mask_bytes(col));
-  if (has_chars(col)) { add(col.head(), chars.next()); }
-  if (!copies_children(col)) {
-    add(col.head(), fixed_width_bytes(col));
-    return;
+class peer_copy_scheduler {
+ public:
+  peer_copy_scheduler(std::span<source_span const> spans,
+                      std::vector<std::byte*> const& destinations,
+                      int src_device,
+                      int dst_device,
+                      ::cuda::stream_ref stream) noexcept
+    : _spans{spans},
+      _destinations{destinations},
+      _src_device{src_device},
+      _dst_device{dst_device},
+      _stream{stream}
+  {
   }
-  for (cudf::size_type i = 0; i < col.num_children(); ++i) {
-    collect_source_spans(col.child(i), chars, out);
+
+  void mark_owned_up_to(std::size_t count) noexcept { _startable = count; }
+
+  void on_destination_recorded()
+  {
+    if (_started < _startable) { start_next(); }
   }
-}
+
+  void flush_remaining()
+  {
+    while (_started < _destinations.size()) {
+      start_next();
+    }
+  }
+
+ private:
+  void start_next()
+  {
+    source_span const& span = _spans[_started];
+    CUCASCADE_CUDA_TRY(cudaMemcpyPeerAsync(
+      _destinations[_started], _dst_device, span.src, _src_device, span.size, _stream.get()));
+    ++_started;
+  }
+
+  std::span<source_span const> _spans;
+  std::vector<std::byte*> const& _destinations;
+  int _src_device;
+  int _dst_device;
+  ::cuda::stream_ref _stream;
+  std::size_t _started{0};
+  std::size_t _startable{0};
+};
 
 /**
- * @brief Builds the columns of the destination table one at a time, allocating every buffer on the
- * destination GPU and handing the leaf copy that fills each one to a sink.
- *
- * Only cudf factories that launch no work are used, so a column is assembled before its buffers
- * are written. The builder enqueues nothing either. A column that fails part-way frees the
- * buffers it has allocated while the stack unwinds, so a sink must not start a copy into a column
- * before build_column() has returned it.
+ * @brief Allocates destination columns on the destination GPU without launching GPU kernels,
+ * recording each non-empty destination buffer address alongside `source_table_plan::spans`.
  */
-template <leaf_copy_sink Sink>
 class table_builder {
  public:
-  /**
-   * @param chars_sizes Chars size of every strings column of the table, as read_chars_sizes()
-   * returns them
-   * @param stream Stream on the destination GPU that allocates the buffers
-   * @param mr Allocator of the destination buffers
-   * @param sink Receives the leaf copies of each column while build_column() builds it
-   */
-  table_builder(std::span<std::size_t const> chars_sizes,
+  table_builder(source_table_plan const& plan,
                 ::cuda::stream_ref stream,
                 rmm::device_async_resource_ref mr,
-                Sink& sink)
-    : _chars{chars_sizes}, _stream{stream}, _mr{mr}, _sink{sink}
+                std::vector<std::byte*>& destinations,
+                peer_copy_scheduler* peer_scheduler = nullptr) noexcept
+    : _plan{plan},
+      _stream{stream},
+      _mr{mr},
+      _destinations{destinations},
+      _peer_scheduler{peer_scheduler}
   {
   }
 
-  /**
-   * @brief Build the destination column of @p src, a column of the source table or one of its
-   * descendants. The top-level columns must be built in table order.
-   */
   [[nodiscard]] std::unique_ptr<cudf::column> build_column(cudf::column_view const& src)
   {
-    if (is_degenerate_string(src)) {
-      return cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING});
-    }
+    if (is_childless_compound(src)) { return cudf::make_empty_column(src.type()); }
 
     auto null_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr);
     if (src.nullable()) {
       null_mask = cudf::create_null_mask(src.size(), cudf::mask_state::UNINITIALIZED, _stream, _mr);
-      add_leaf_copy(src.null_mask(), null_mask.data(), null_mask_bytes(src));
+      record_destination(src.null_mask(), null_mask.data(), null_mask_bytes(src));
     }
     cudf::size_type const null_count = src.nullable() ? src.null_count() : 0;
 
     if (!copies_children(src)) {
-      rmm::device_buffer data = allocate_and_add_leaf_copy(src.head(), fixed_width_bytes(src));
+      rmm::device_buffer data = allocate_leaf(src.head(), fixed_width_bytes(src));
       return std::make_unique<cudf::column>(
         src.type(), src.size(), std::move(data), std::move(null_mask), null_count);
     }
 
     switch (src.type().id()) {
       case cudf::type_id::STRING: {
-        std::size_t const chars_size = has_chars(src) ? _chars.next() : 0;
-        rmm::device_buffer chars     = allocate_and_add_leaf_copy(src.head(), chars_size);
+        std::size_t const chars_size = has_chars(src) ? next_chars_size() : 0;
+        rmm::device_buffer chars     = allocate_leaf(src.head(), chars_size);
         auto offsets                 = build_column(src.child(0));
         return cudf::make_strings_column(
           src.size(), std::move(offsets), std::move(chars), null_count, std::move(null_mask));
       }
       case cudf::type_id::LIST: {
-        if (src.num_children() < 2) {
-          CUCASCADE_FAIL("copy_table_to_gpu: LIST column must have two children (offsets, values)",
-                         std::invalid_argument);
-        }
         auto offsets = build_column(src.child(0));
         auto values  = build_column(src.child(1));
         return cudf::make_lists_column(
@@ -452,11 +565,6 @@ class table_builder {
                                               std::move(fields));
       }
       case cudf::type_id::DICTIONARY32: {
-        if (src.num_children() < 2) {
-          CUCASCADE_FAIL(
-            "copy_table_to_gpu: DICTIONARY32 column must have two children (indices, keys)",
-            std::invalid_argument);
-        }
         // Child order is [0] = indices, [1] = keys; make_dictionary_column takes keys first.
         auto indices = build_column(src.child(0));
         auto keys    = build_column(src.child(1));
@@ -465,42 +573,69 @@ class table_builder {
       }
       default:
         CUCASCADE_FAIL(
-          "copy_table_to_gpu: no rule to rebuild a column type whose children are "
-          "copied");
+          "copy_table_to_gpu: no rule to rebuild a column type whose children are copied");
     }
   }
 
  private:
-  void add_leaf_copy(void const* src, void* dst, std::size_t size)
+  [[nodiscard]] std::size_t next_chars_size()
   {
-    if (size == 0 || src == nullptr) { return; }
-    _sink(leaf_copy{static_cast<std::byte const*>(src), static_cast<std::byte*>(dst), size});
+    if (_next_chars >= _plan.chars_sizes.size()) {
+      CUCASCADE_FAIL("copy_table_to_gpu: strings column without a planned chars size");
+    }
+    return _plan.chars_sizes[_next_chars++];
   }
 
-  [[nodiscard]] rmm::device_buffer allocate_and_add_leaf_copy(void const* src, std::size_t size)
+  void record_destination(void const* src, void* dst, std::size_t size)
+  {
+    if (size == 0 || src == nullptr) { return; }
+    std::size_t const i = _destinations.size();
+    if (i >= _plan.spans.size() || _plan.spans[i].src != src || _plan.spans[i].size != size) {
+      CUCASCADE_FAIL("copy_table_to_gpu: destination buffers do not match the planned byte stream");
+    }
+    _destinations.push_back(static_cast<std::byte*>(dst));
+    if (_peer_scheduler != nullptr) { _peer_scheduler->on_destination_recorded(); }
+  }
+
+  [[nodiscard]] rmm::device_buffer allocate_leaf(void const* src, std::size_t size)
   {
     rmm::device_buffer buffer{size, _stream, _mr};
-    add_leaf_copy(src, buffer.data(), size);
+    record_destination(src, buffer.data(), size);
     return buffer;
   }
 
-  chars_size_cursor _chars;
+  source_table_plan const& _plan;
+  std::size_t _next_chars{0};
   ::cuda::stream_ref _stream;
   rmm::device_async_resource_ref _mr;
-  Sink& _sink;
+  std::vector<std::byte*>& _destinations;
+  peer_copy_scheduler* _peer_scheduler{nullptr};
 };
 
+[[nodiscard]] built_table build_table(cudf::table_view const& view,
+                                      source_table_plan const& plan,
+                                      memory::memory_space const& target,
+                                      ::cuda::stream_ref target_stream)
+{
+  built_table out;
+  out.columns.reserve(static_cast<std::size_t>(view.num_columns()));
+  out.destinations.reserve(plan.spans.size());
+
+  table_builder builder{plan, target_stream, target.get_default_allocator(), out.destinations};
+  for (cudf::column_view const& col : view) {
+    out.columns.push_back(builder.build_column(col));
+  }
+  if (out.destinations.size() != plan.spans.size()) {
+    CUCASCADE_FAIL("copy_table_to_gpu: destination buffers do not match the planned byte stream");
+  }
+  return out;
+}
+
 /**
- * @brief Pinned HOST memory that holds the staging slots of one host-staged pipeline: HOST pool
- * blocks held under a HOST reservation that the pipeline took for itself, cut into slots as
- * detail::staging_slot_layout describes.
+ * @brief Pinned HOST memory that holds the staging slots of one host-staged pipeline.
  */
 class staging_memory {
  public:
-  /**
-   * @brief Reserve and allocate up to @p max_depth slots of @p slot_bytes from @p host_space,
-   * falling back to fewer slots as cross_gpu_copy_config describes.
-   */
   staging_memory(memory::memory_space& host_space, std::size_t slot_bytes, std::size_t max_depth)
   {
     nvtx_scope const range{"convert:gpu_to_gpu:acquire_staging"};
@@ -510,7 +645,9 @@ class staging_memory {
 
     std::size_t held_depth = 0;
     for (std::size_t depth = max_depth; depth > 0 && !_reservation; --depth) {
-      std::size_t const bytes = rmm::align_up(depth * slot_bytes, block_size);
+      std::size_t const raw_bytes = depth * slot_bytes;
+      if (raw_bytes > host_space.get_max_memory()) { continue; }
+      std::size_t const bytes = rmm::align_up(raw_bytes, block_size);
       if (bytes > host_space.get_max_memory()) { continue; }
       _reservation = host_space.make_reservation_or_null(bytes);
       if (!_reservation) { continue; }
@@ -518,15 +655,17 @@ class staging_memory {
         _blocks    = pool->allocate_multiple_blocks(bytes, _reservation.get());
         held_depth = depth;
       } catch (std::bad_alloc const&) {
-        // The pool could not grow to back the reservation; treat it like a failed reservation.
         _reservation.reset();
       }
     }
     if (!_reservation) {
+      std::size_t const min_bytes = slot_bytes <= host_space.get_max_memory()
+                                      ? rmm::align_up(slot_bytes, block_size)
+                                      : slot_bytes;
       throw memory::cucascade_out_of_memory(
         "host-staged route: HOST memory_space cannot reserve and allocate one staging slot",
         memory::MemoryError::LIMIT_EXCEEDED,
-        rmm::align_up(slot_bytes, block_size),
+        min_bytes,
         pool->get_total_allocated_bytes(),
         nullptr);
     }
@@ -545,15 +684,6 @@ class staging_memory {
 
 /**
  * @brief Host-staged pipeline over a table's leaf buffers taken as one byte stream.
- *
- * Chunk c of the detail::chunk_plan goes through slot c % depth. Its source-to-host leg runs on the
- * source stream after the slot's previous "drained" event and records "filled"; its
- * host-to-destination leg runs on the target stream after "filled" and records "drained". Each leg
- * is one batched copy with one piece per leaf buffer and host run the chunk touches.
- *
- * The source-to-host leg needs only the source buffers, so prefill() can start the first chunks
- * before the destination buffers are allocated, hiding that allocation behind the copies. finish()
- * starts any chunk that prefill() did not.
  */
 class host_staged_pipeline {
  public:
@@ -562,6 +692,13 @@ class host_staged_pipeline {
                        copy_endpoints const& endpoints)
     : _spans{spans}, _plan{spans, slots}, _depth{slots.get_depth()}, _endpoints{endpoints}
   {
+    std::size_t max_pieces = 0;
+    for (std::size_t c = 0; c < _plan.get_chunk_count(); ++c) {
+      max_pieces = std::max(max_pieces, _plan.get_pieces(c).size());
+    }
+    // Pre-allocate before any async copy is submitted so fill_next / drain_next never allocate.
+    _batch.reserve(max_pieces);
+
     _filled.reserve(_depth);
     _drained.reserve(_depth);
     {
@@ -578,9 +715,6 @@ class host_staged_pipeline {
 
   [[nodiscard]] std::size_t get_chunk_count() const noexcept { return _plan.get_chunk_count(); }
 
-  /**
-   * @brief Start the source-to-host leg of every chunk that has a free staging slot.
-   */
   void prefill()
   {
     while (_filled_chunks < std::min(_depth, get_chunk_count())) {
@@ -588,18 +722,12 @@ class host_staged_pipeline {
     }
   }
 
-  /**
-   * @brief Run every remaining leg and wait until the last chunk has drained.
-   *
-   * @param destinations Destination address of each source span, in the same order
-   */
   void finish(std::span<std::byte* const> destinations)
   {
     std::size_t const chunks = get_chunk_count();
     while (_drained_chunks < chunks) {
       if (_filled_chunks == _drained_chunks) { fill_next(); }
       drain_next(destinations);
-      // The slot just drained is the one the next unfilled chunk uses.
       if (_filled_chunks < chunks) { fill_next(); }
     }
     if (chunks > 0) { _drained[(chunks - 1) % _depth].synchronize(); }
@@ -643,17 +771,14 @@ class host_staged_pipeline {
   std::size_t _drained_chunks{0};
 };
 
-/**
- * @brief HOST memory_space to stage through, chosen as cross_gpu_copy_config describes.
- */
-[[nodiscard]] memory::memory_space& find_staging_space(memory::memory_space const& target)
+[[nodiscard]] memory::memory_space& find_staging_space(
+  memory::memory_reservation_manager* reservation_manager, int dst_device)
 {
-  memory::memory_reservation_manager* const manager = target.get_reservation_manager();
   memory::memory_space* const host_space =
-    manager != nullptr ? manager->get_host_memory_space_near_gpu(target.get_device_id()) : nullptr;
+    reservation_manager != nullptr ? reservation_manager->get_host_memory_space_near_gpu(dst_device)
+                                   : nullptr;
   if (host_space == nullptr) {
-    CUCASCADE_FAIL(
-      "host-staged route needs a HOST memory_space in the target's reservation manager");
+    CUCASCADE_FAIL("host-staged route needs a memory_reservation_manager with a HOST memory_space");
   }
   return *host_space;
 }
@@ -661,6 +786,7 @@ class host_staged_pipeline {
 //===----------PEER ROUTE----------===//
 [[nodiscard]] std::unique_ptr<cudf::table> copy_over_peer_route(source_reader& reader,
                                                                 cudf::table_view const& view,
+                                                                source_table_plan& plan,
                                                                 memory::memory_space const& target,
                                                                 ::cuda::stream_ref target_stream)
 {
@@ -669,27 +795,19 @@ class host_staged_pipeline {
   int const src_device                   = source.get_device_id();
   int const dst_device                   = target.get_device_id();
 
-  // Planning ends when every destination buffer is allocated.
   std::optional<nvtx_scope> plan_range{std::in_place, "convert:gpu_to_gpu:plan"};
-  std::vector<std::size_t> const chars_sizes = read_chars_sizes(reader, view);
+  resolve_chars_sizes_on_peer(reader, plan);
 
-  std::vector<leaf_copy> copies;
-  std::size_t started   = 0;  // Copies already submitted
-  std::size_t startable = 0;  // Copies belonging to fully built, owned columns
-  auto start_next_copy  = [&] {
-    leaf_copy const& copy = copies[started];
-    CUCASCADE_CUDA_TRY(cudaMemcpyPeerAsync(
-      copy.dst, dst_device, copy.src, src_device, copy.size, target_stream.get()));
-    ++started;
-  };
+  if (plan.spans.empty()) {
+    built_table built = build_table(view, plan, target, target_stream);
+    return std::make_unique<cudf::table>(std::move(built.columns));
+  }
 
-  // Each buffer that is allocated starts one copy into an earlier, finished column, so copies
-  // and allocations alternate and overlap.
-  auto record_copy = [&](leaf_copy const& copy) {
-    copies.push_back(copy);
-    if (started < startable) { start_next_copy(); }
-  };
-  table_builder builder{chars_sizes, target_stream, target.get_default_allocator(), record_copy};
+  std::vector<std::byte*> destinations;
+  destinations.reserve(plan.spans.size());
+  peer_copy_scheduler scheduler{plan.spans, destinations, src_device, dst_device, target_stream};
+  table_builder builder{
+    plan, target_stream, target.get_default_allocator(), destinations, &scheduler};
 
   std::vector<std::unique_ptr<cudf::column>> columns;  // Owned, finished columns
   columns.reserve(static_cast<std::size_t>(view.num_columns()));
@@ -697,15 +815,16 @@ class host_staged_pipeline {
     source.wait_for_writer(target_stream);
     for (cudf::column_view const& col : view) {
       columns.push_back(builder.build_column(col));
-      startable = copies.size();
+      scheduler.mark_owned_up_to(destinations.size());
+    }
+    if (destinations.size() != plan.spans.size()) {
+      CUCASCADE_FAIL("copy_table_to_gpu: destination buffers do not match the planned byte stream");
     }
     plan_range.reset();
-    while (started < copies.size()) {
-      start_next_copy();
-    }
+    scheduler.flush_remaining();
     target_stream.sync();
   } catch (...) {
-    drain_after_failure(target_stream);
+    drain_after_failure(dst_device, target_stream);
     throw;
   }
   return std::make_unique<cudf::table>(std::move(columns));
@@ -715,82 +834,54 @@ class host_staged_pipeline {
 [[nodiscard]] std::unique_ptr<cudf::table> copy_over_host_staged_route(
   source_reader& reader,
   cudf::table_view const& view,
+  source_table_plan& plan,
   memory::memory_space const& target,
   ::cuda::stream_ref target_stream,
-  cross_gpu_copy_config const& config)
+  cross_gpu_copy_config const& config,
+  memory::memory_reservation_manager* reservation_manager)
 {
   nvtx_scope const range{"convert:gpu_to_gpu:host_staged_route"};
-  // Planning ends when every destination buffer is allocated, which is after the first chunks
-  // have been started on their way to HOST memory.
-  std::optional<nvtx_scope> plan_range{std::in_place, "convert:gpu_to_gpu:plan"};
-  std::vector<std::size_t> const chars_sizes = read_chars_sizes(reader, view);
+  memory::memory_space& host_space =
+    find_staging_space(reservation_manager, target.get_device_id());
 
-  std::vector<source_span> spans;
   {
-    chars_size_cursor chars{chars_sizes};
-    for (cudf::column_view const& col : view) {
-      collect_source_spans(col, chars, spans);
-    }
-  }
-  std::size_t total_bytes = 0;
-  for (source_span const& span : spans) {
-    total_bytes += span.size;
+    nvtx_scope const plan_range{"convert:gpu_to_gpu:plan"};
+    resolve_chars_sizes_on_host_staged(reader, host_space, plan);
   }
 
-  std::vector<std::byte*> destinations;
-  destinations.reserve(spans.size());
-  auto record_destination = [&](leaf_copy const& copy) {
-    std::size_t const i = destinations.size();
-    if (i >= spans.size() || spans[i].src != copy.src || spans[i].size != copy.size) {
-      CUCASCADE_FAIL("copy_table_to_gpu: destination buffers do not match the planned byte stream");
-    }
-    destinations.push_back(copy.dst);
-  };
-  table_builder builder{
-    chars_sizes, target_stream, target.get_default_allocator(), record_destination};
-
-  std::vector<std::unique_ptr<cudf::column>> columns;  // Owned, finished columns
-  columns.reserve(static_cast<std::size_t>(view.num_columns()));
-  auto build_columns = [&] {
-    for (cudf::column_view const& col : view) {
-      columns.push_back(builder.build_column(col));
-    }
-    if (destinations.size() != spans.size()) {
-      CUCASCADE_FAIL("copy_table_to_gpu: destination buffers do not match the planned byte stream");
-    }
-  };
-  if (total_bytes == 0) {
-    build_columns();
-    return std::make_unique<cudf::table>(std::move(columns));
+  if (plan.total_bytes == 0) {
+    built_table built = build_table(view, plan, target, target_stream);
+    return std::make_unique<cudf::table>(std::move(built.columns));
   }
 
-  memory::memory_space& host_space = find_staging_space(target);
-  std::size_t const staged_bytes   = total_bytes + detail::alignment_padding_bound(spans);
-  std::size_t const slot_bytes     = std::min(config.chunk_size_bytes, staged_bytes);
-  std::size_t const max_chunks     = ::cuda::ceil_div(staged_bytes, slot_bytes);
+  std::size_t const staged_bytes = plan.total_bytes + detail::alignment_padding_bound(plan.spans);
+  std::size_t const slot_bytes   = std::min(config.chunk_size_bytes, staged_bytes);
+  std::size_t const max_chunks   = ::cuda::ceil_div(staged_bytes, slot_bytes);
   staging_memory const staging{host_space, slot_bytes, std::min(config.pipeline_depth, max_chunks)};
 
+  built_table built;
   try {
     copy_endpoints const endpoints{.source_device      = reader.get_source().get_device_id(),
                                    .destination_device = target.get_device_id(),
                                    .source_stream      = reader.get_ordered_stream(),
                                    .target_stream      = target_stream};
-    host_staged_pipeline pipeline{spans, staging.get_layout(), endpoints};
+    host_staged_pipeline pipeline{plan.spans, staging.get_layout(), endpoints};
+
+    // A single chunk is filled and drained back to back in finish(): prefilling it before
+    // build_table lets the fill complete early so the multi-piece drain is submitted onto an idle
+    // target stream piece by piece, which runs slower on small tables.
     if (pipeline.get_chunk_count() > 1) { pipeline.prefill(); }
-    build_columns();
-    plan_range.reset();
+    built = build_table(view, plan, target, target_stream);
 
     nvtx_scope const pipeline_range{"convert:gpu_to_gpu:host_staged_pipeline"};
-    pipeline.finish(destinations);
+    pipeline.finish(built.destinations);
   } catch (...) {
-    // Drain both legs before
-    //  a) `columns` frees the destination buffers they write, and
-    //  b) `staging` returns the staging memory they use to the HOST pool.
-    drain_after_failure(reader.get_stream_without_ordering());
-    drain_after_failure(target_stream);
+    // Drain both legs before `built` frees destination buffers and `staging` returns HOST blocks.
+    drain_after_failure(reader.get_source().get_device_id(), reader.get_stream_without_ordering());
+    drain_after_failure(target.get_device_id(), target_stream);
     throw;
   }
-  return std::make_unique<cudf::table>(std::move(columns));
+  return std::make_unique<cudf::table>(std::move(built.columns));
 }
 
 }  // namespace
@@ -811,25 +902,26 @@ void validate_cross_gpu_copy_config(cross_gpu_copy_config const& config)
   }
 }
 
-std::unique_ptr<cudf::table> copy_table_to_gpu(gpu_table_representation const& source,
-                                               memory::memory_space const& target,
-                                               ::cuda::stream_ref target_stream,
-                                               cross_gpu_copy_config const& config)
+std::unique_ptr<cudf::table> copy_table_to_gpu(
+  gpu_table_representation const& source,
+  memory::memory_space const& target,
+  ::cuda::stream_ref target_stream,
+  cross_gpu_copy_config const& config,
+  memory::memory_reservation_manager* reservation_manager)
 {
   cudf::table_view const view = source.get_table_view();
-  for (cudf::column_view const& col : view) {
-    validate_source_column(col);
-  }
+  source_table_plan plan      = plan_source_table(view);
 
   int const dst_device   = target.get_device_id();
   copy_route const route = select_route(config.route, source.get_device_id(), dst_device);
 
   source_reader reader{source};
   rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{dst_device}};
-  if (route == copy_route::peer) {
-    return copy_over_peer_route(reader, view, target, target_stream);
+  if (route == copy_route::PEER) {
+    return copy_over_peer_route(reader, view, plan, target, target_stream);
   }
-  return copy_over_host_staged_route(reader, view, target, target_stream, config);
+  return copy_over_host_staged_route(
+    reader, view, plan, target, target_stream, config, reservation_manager);
 }
 
 }  // namespace cucascade

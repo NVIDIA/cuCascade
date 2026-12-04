@@ -223,17 +223,20 @@ class memory_reservation_manager {
   memory_space* get_memory_space(Tier tier, int32_t device_id);
 
   /**
-   * @brief Get the HOST memory_space to use for pinned host memory that GPU @p gpu_device_id
-   * copies to or from.
+   * @brief Get the HOST memory_space paired with GPU @p gpu_device_id for pinned host transfers.
    *
-   * That is the HOST space on the GPU's NUMA node: the one whose device id is gpu_numa_node() of
-   * the GPU. When this manager has no HOST space on that node, or the node is unknown, it is the
-   * first HOST space in the order the spaces were configured.
+   * Resolves the HOST space matched to @p gpu_device_id by
+   * `gpu_memory_space_config::preferred_host_id` (set by `reservation_manager_configurator` under
+   * both `use_numa_id_as_host_id()` and `use_gpu_id_as_host_id()`), or by the GPU's NUMA node from
+   * `topology_discovery` when `preferred_host_id` is unset. Falls back to the first configured HOST
+   * space when no matching HOST space exists.
    *
    * @param gpu_device_id CUDA device ordinal of the GPU
-   * @return The HOST space, or nullptr if this manager has no HOST space
+   * @return The selected HOST space, or nullptr if this manager has no HOST space
    */
-  [[nodiscard]] memory_space* get_host_memory_space_near_gpu(int gpu_device_id);
+  [[nodiscard]] const memory_space* get_host_memory_space_near_gpu(
+    int gpu_device_id) const noexcept;
+  [[nodiscard]] memory_space* get_host_memory_space_near_gpu(int gpu_device_id) noexcept;
 
   /**
    * Get all memory_spaces for a specific tier.
@@ -277,6 +280,7 @@ class memory_reservation_manager {
   std::unordered_map<memory_space_id, memory_space*> _memory_space_lookup;
   std::unordered_map<Tier, std::vector<memory_space*>> _tier_to_memory_spaces;
   std::unordered_map<Tier, std::vector<const memory_space*>> _const_tier_to_memory_spaces;
+  std::unordered_map<int, memory_space*> _gpu_to_host_space;
 
   // Helper method: attempts to select a space and immediately make a reservation
   // Returns a reservation when successful, or std::nullopt if none can satisfy the request

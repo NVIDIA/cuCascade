@@ -229,6 +229,9 @@ std::vector<memory_space_config> reservation_manager_configurator::build(
     config.downgrade_trigger_fraction = downgrade_fractions_per_gpu_.first;
     config.downgrade_stop_fraction    = downgrade_fractions_per_gpu_.second;
     config.per_stream_reservation     = _per_stream_gpu_reservation;
+    config.preferred_host_id = std::holds_alternative<bind_host_id_to_gpu_id>(_host_id_policy)
+                                 ? info.space_id
+                                 : info.numa_id;
     configs.emplace_back(config);
   };
 

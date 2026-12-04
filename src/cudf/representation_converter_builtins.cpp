@@ -479,7 +479,8 @@ std::unique_ptr<idata_representation> convert_gpu_to_gpu(
   const memory::memory_space* target_memory_space,
   ::cuda::stream_ref stream,
   [[maybe_unused]] memory::reservation* reservation,
-  cross_gpu_copy_config const& config)
+  cross_gpu_copy_config const& config,
+  memory::memory_reservation_manager* reservation_manager)
 {
   nvtx_scope convert_range{"convert:gpu_to_gpu"};
   // no sync on the caller's stream needed here: copy_table_to_gpu() orders its reads after the
@@ -500,7 +501,8 @@ std::unique_ptr<idata_representation> convert_gpu_to_gpu(
   // Target-bound stream from the target memory_space's stream pool: the destination buffers are
   // allocated and written on it.
   auto target_stream = target_memory_space->acquire_stream();
-  auto new_table     = copy_table_to_gpu(gpu_source, *target_memory_space, target_stream, config);
+  auto new_table =
+    copy_table_to_gpu(gpu_source, *target_memory_space, target_stream, config, reservation_manager);
 
   // The constructor records the writer event on target_stream, which readers on other streams wait
   // on.
@@ -1431,25 +1433,20 @@ static std::unique_ptr<idata_representation> convert_disk_to_gpu(
     std::move(new_table), *const_cast<memory::memory_space*>(target_memory_space), stream);
 }
 
-}  // namespace
-
-void register_builtin_converters(representation_converter_registry& registry)
-{
-  register_builtin_converters(registry, cross_gpu_copy_config{});
-}
-
-void register_builtin_converters(representation_converter_registry& registry,
-                                 cross_gpu_copy_config const& config)
+void register_builtin_converters_impl(representation_converter_registry& registry,
+                                      memory::memory_reservation_manager* reservation_manager,
+                                      cross_gpu_copy_config const& config)
 {
   validate_cross_gpu_copy_config(config);
 
   // GPU -> GPU (cross-device copy over the copy route selected by config)
   registry.register_converter<gpu_table_representation, gpu_table_representation>(
-    [config](const idata_representation& source,
-             const memory::memory_space* target_memory_space,
-             ::cuda::stream_ref stream,
-             memory::reservation* reservation) {
-      return convert_gpu_to_gpu(source, target_memory_space, stream, reservation, config);
+    [config, reservation_manager](const idata_representation& source,
+                                  const memory::memory_space* target_memory_space,
+                                  ::cuda::stream_ref stream,
+                                  memory::reservation* reservation) {
+      return convert_gpu_to_gpu(
+        source, target_memory_space, stream, reservation, config, reservation_manager);
     });
 
   // GPU -> HOST
@@ -1491,6 +1488,26 @@ void register_builtin_converters(representation_converter_registry& registry,
   // DISK -> GPU (backend resolved from source disk memory_space)
   registry.register_converter<disk_data_representation, gpu_table_representation>(
     convert_disk_to_gpu);
+}
+
+}  // namespace
+
+void register_builtin_converters(representation_converter_registry& registry)
+{
+  register_builtin_converters_impl(registry, nullptr, cross_gpu_copy_config{});
+}
+
+void register_builtin_converters(representation_converter_registry& registry,
+                                 cross_gpu_copy_config const& config)
+{
+  register_builtin_converters_impl(registry, nullptr, config);
+}
+
+void register_builtin_converters(representation_converter_registry& registry,
+                                 memory::memory_reservation_manager& reservation_manager,
+                                 cross_gpu_copy_config const& config)
+{
+  register_builtin_converters_impl(registry, &reservation_manager, config);
 }
 
 }  // namespace cucascade

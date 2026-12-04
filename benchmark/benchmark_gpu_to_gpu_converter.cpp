@@ -164,7 +164,7 @@ void DoSetup(const benchmark::State& state)
   }
 
   g_registry = std::make_unique<representation_converter_registry>();
-  register_builtin_converters(*g_registry);
+  register_builtin_converters(*g_registry, *g_manager);
 }
 
 void DoTeardown([[maybe_unused]] const benchmark::State& state)
@@ -341,6 +341,7 @@ void BM_ConvertGpuToGpuHostStaged(benchmark::State& state)
   if (skip_unless_set_up(state)) { return; }
   representation_converter_registry registry;
   register_builtin_converters(registry,
+                              *g_manager,
                               {.chunk_size_bytes = static_cast<std::size_t>(state.range(1)),
                                .pipeline_depth   = static_cast<std::size_t>(state.range(2)),
                                .route            = copy_route_selection::host_staged});
@@ -358,6 +359,7 @@ void BM_ConvertGpuToGpuHostStagedOneShot(benchmark::State& state)
   if (skip_unless_set_up(state)) { return; }
   representation_converter_registry registry;
   register_builtin_converters(registry,
+                              *g_manager,
                               {.chunk_size_bytes = std::numeric_limits<std::size_t>::max(),
                                .pipeline_depth   = 1,
                                .route            = copy_route_selection::host_staged});

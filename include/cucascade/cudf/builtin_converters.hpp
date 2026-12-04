@@ -23,6 +23,10 @@
 
 namespace cucascade {
 
+namespace memory {
+class memory_reservation_manager;
+}  // namespace memory
+
 /**
  * @brief Which copy route the cross-GPU converter uses to move a gpu_table_representation to
  * another GPU.
@@ -48,24 +52,19 @@ enum class copy_route_selection {
  * @brief Tuning for the cross-GPU (GPU -> GPU) converter registered by
  * register_builtin_converters().
  *
- * The host-staged pipeline moves a table's leaf buffers as one byte stream, cut into chunks. Each
- * chunk passes through one of `pipeline_depth` staging slots of `chunk_size_bytes` in pinned host
- * memory, so the source-to-host copy of one chunk overlaps the host-to-destination copy of another.
- * A chunk fills its staging slot except for gaps of less than a host page in front of leaf buffers
- * of 32 KiB or more: these start on a page boundary, where the host-to-destination copy is fastest.
- *
- * Each conversion reserves its staging slots (pipeline_depth x chunk_size_bytes, less for a table
- * smaller than that) from a HOST memory_space of the memory_reservation_manager that owns the
- * destination memory_space: the one on the destination GPU's NUMA node, or else the first HOST
- * memory_space of that manager, which is slower but correct. When the reservation or the allocation
- * behind it fails, the conversion retries with fewer staging slots, down to one, and throws
- * cucascade::memory::cucascade_out_of_memory if even one does not fit. It never waits for HOST
- * memory to be released. A host-staged conversion whose destination memory_space has no owning
+ * The host-staged pipeline moves a table's leaf buffers as one byte stream cut into chunks of
+ * chunk_size_bytes across pipeline_depth pinned staging slots, overlapping source-to-host and
+ * host-to-destination transfers. Each host-staged conversion reserves its staging slots from the
+ * HOST memory_space paired with the destination GPU in the memory_reservation_manager supplied to
+ * register_builtin_converters() (falling back to the first configured HOST space when no local HOST
+ * space exists). When the reservation or backing allocation fails, the conversion retries with
+ * fewer slots down to one and throws cucascade::memory::cucascade_out_of_memory without waiting if
+ * even one slot does not fit. A host-staged conversion registered without a
  * memory_reservation_manager, or whose manager has no HOST memory_space, throws
  * cucascade::logic_error.
  *
- * A usable configuration has a positive `chunk_size_bytes` and `pipeline_depth` whose product fits
- * in std::size_t.
+ * chunk_size_bytes and pipeline_depth must both be positive and their product must not overflow
+ * std::size_t.
  */
 struct cross_gpu_copy_config {
   static constexpr std::size_t default_chunk_size_bytes = 8ULL << 20;  ///< Default chunk size
@@ -77,13 +76,12 @@ struct cross_gpu_copy_config {
 };
 
 /**
- * @brief Initialize the cudf-backed built-in representation converters.
+ * @brief Initialize the cudf-backed built-in representation converters without a reservation
+ * manager for host-staged cross-GPU copies.
  *
  * Registers converters between all supported cudf-backed representation types (GPU, HOST, DISK).
  * Disk converters resolve the I/O backend from the disk memory_space at conversion time, so each
  * disk memory_space can use a different backend.
- *
- * This is provided by the cucascade-cudf library; the cudf-free core registry ships empty.
  *
  * Ordering: a converter reading a GPU source orders its reads after the source's writer event
  * (idata_representation::get_writer_event()); callers must not rely on the caller's stream for
@@ -92,25 +90,47 @@ struct cross_gpu_copy_config {
  * synchronizes the source device. A GPU result carries its own writer event, which readers on
  * other streams wait on.
  *
- * The cross-GPU converter uses a default-constructed cross_gpu_copy_config. It copies a table
- * buffer by buffer, so it throws std::invalid_argument for a source whose table view is sliced (a
- * column view with a non-zero offset) instead of copying the wrong rows.
+ * The cross-GPU converter uses a default-constructed cross_gpu_copy_config and rejects sliced
+ * source column views (non-zero offset) with std::invalid_argument. Because no
+ * memory_reservation_manager is supplied, cross-GPU conversions succeed over the peer route and
+ * throw cucascade::logic_error if the host-staged route is needed. Prefer the overload accepting a
+ * memory_reservation_manager when multi-GPU host staging may be used.
  *
  * @param registry The converter registry to register converters with.
  */
 void register_builtin_converters(representation_converter_registry& registry);
 
 /**
- * @brief Initialize the cudf-backed built-in representation converters, tuning the cross-GPU
- * converter with @p config.
+ * @brief Initialize the cudf-backed built-in representation converters with @p config and without a
+ * reservation manager for host-staged cross-GPU copies.
  *
- * Same as register_builtin_converters(representation_converter_registry&) otherwise.
+ * Same as register_builtin_converters(representation_converter_registry&), using @p config for the
+ * cross-GPU converter. Any conversion that selects the host-staged route throws
+ * cucascade::logic_error because no `memory_reservation_manager` is supplied.
  *
  * @param registry The converter registry to register converters with.
- * @param config Copy route and host-staged pipeline settings for the cross-GPU converter
- * @throws std::invalid_argument if @p config is not usable (see cross_gpu_copy_config)
+ * @param config Copy route and host-staged pipeline settings for the cross-GPU converter.
+ * @throws std::invalid_argument if @p config is invalid (see cross_gpu_copy_config).
  */
 void register_builtin_converters(representation_converter_registry& registry,
                                  cross_gpu_copy_config const& config);
+
+/**
+ * @brief Initialize the cudf-backed built-in representation converters, supplying @p
+ * reservation_manager for host-staged cross-GPU copies.
+ *
+ * Same as register_builtin_converters(representation_converter_registry&), using @p config and
+ * borrowing @p reservation_manager so host-staged cross-GPU conversions reserve staging memory from
+ * the HOST memory_space paired with the destination GPU. @p reservation_manager must outlive any
+ * cross-GPU conversion performed through @p registry.
+ *
+ * @param registry The converter registry to register converters with.
+ * @param reservation_manager Manager providing HOST staging spaces; borrowed by @p registry.
+ * @param config Copy route and host-staged pipeline settings for the cross-GPU converter.
+ * @throws std::invalid_argument if @p config is invalid (see cross_gpu_copy_config).
+ */
+void register_builtin_converters(representation_converter_registry& registry,
+                                 memory::memory_reservation_manager& reservation_manager,
+                                 cross_gpu_copy_config const& config = {});
 
 }  // namespace cucascade

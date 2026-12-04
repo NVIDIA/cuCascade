@@ -19,7 +19,6 @@
 #include "utils/cudf_test_utils.hpp"
 #include "utils/mixed_table.hpp"
 #include "utils/peer_access_utils.hpp"
-#include "utils/worker_group.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -30,6 +29,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
+#include <rmm/aligned.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
@@ -37,18 +37,25 @@
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
+#include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -63,11 +70,103 @@ using cucascade::gpu_table_representation;
 constexpr uint64_t kKiB = 1024ULL;
 constexpr uint64_t kMiB = 1024ULL * kKiB;
 
+std::size_t host_page_size() noexcept
+{
+  long const queried = ::sysconf(_SC_PAGESIZE);
+  if (queried <= 0) { return 4096; }
+  auto const size = static_cast<std::size_t>(queried);
+  return std::has_single_bit(size) ? size : 4096;
+}
+
 constexpr int kSourceDevice = 0;
 constexpr int kTargetDevice = 1;
 
 /// Deadline of every test that converts on several threads at once.
 constexpr std::chrono::seconds kConcurrentTimeout{60};
+
+/**
+ * @brief Run @p count workers concurrently behind a shared start gate with a bounded @p timeout.
+ *
+ * Each worker receives `(std::size_t index, auto& wait_for_start)` so per-thread CUDA device and
+ * stream setup can complete before all workers cross the start gate together. All workers are
+ * joined before returning or rethrowing; if any worker hangs past @p timeout, the process exits
+ * immediately rather than hanging the test suite or destroying stack state under a live thread.
+ */
+template <typename Result, typename Fn, typename OnStarted = void (*)() noexcept>
+std::vector<Result> run_concurrently(
+  std::size_t count,
+  std::chrono::seconds timeout,
+  Fn&& fn,
+  OnStarted&& on_started = +[]() noexcept {})
+{
+  auto const deadline = std::chrono::steady_clock::now() + timeout;
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::size_t ready_count = 0;
+  std::size_t done_count  = 0;
+  bool started            = false;
+  std::vector<Result> results(count);
+  std::vector<std::exception_ptr> errors(count);
+  std::vector<std::jthread> workers;
+  workers.reserve(count);
+
+  try {
+    for (std::size_t i = 0; i < count; ++i) {
+      workers.emplace_back([&, i] {
+        auto mark_done      = cucascade::utils::on_scope_exit([&]() noexcept {
+          std::scoped_lock const lock{mtx};
+          if (++done_count == count) { cv.notify_all(); }
+        });
+        auto wait_for_start = [&] {
+          std::unique_lock lock{mtx};
+          if (++ready_count == count) { cv.notify_all(); }
+          if (!cv.wait_until(lock, deadline, [&] { return started; })) {
+            throw std::runtime_error("run_concurrently: timed out waiting for start gate");
+          }
+        };
+        try {
+          results[i] = fn(i, wait_for_start);
+        } catch (...) {
+          errors[i] = std::current_exception();
+        }
+      });
+    }
+  } catch (...) {
+    {
+      std::scoped_lock const lock{mtx};
+      started = true;
+    }
+    cv.notify_all();
+    workers.clear();
+    throw;
+  }
+
+  {
+    std::unique_lock lock{mtx};
+    std::ignore =
+      cv.wait_until(lock, deadline, [&] { return ready_count == count || done_count > 0; });
+    started = true;
+  }
+  cv.notify_all();
+
+  on_started();
+
+  {
+    std::unique_lock lock{mtx};
+    if (!cv.wait_until(lock, deadline, [&] { return done_count == count; })) {
+      std::fprintf(stderr,
+                   "FATAL: concurrent test workers hung past %lld s timeout; terminating.\n",
+                   static_cast<long long>(timeout.count()));
+      std::_Exit(EXIT_FAILURE);
+    }
+  }
+  workers.clear();
+
+  for (auto const& err : errors) {
+    if (err) { std::rethrow_exception(err); }
+  }
+  return results;
+}
 
 // SKIP when the hardware cannot give the peer access asked for, FAIL on CUDA errors.
 void require_granted(pool_peer_access_result const& result)
@@ -179,7 +278,7 @@ class exhaustible_pinned_resource {
                   std::size_t,
                   std::size_t = alignof(std::max_align_t)) noexcept
   {
-    std::ignore = cudaFreeHost(p);
+    CUCASCADE_ASSERT_CUDA_SUCCESS(cudaFreeHost(p));
   }
 
   void* allocate_sync(std::size_t bytes, std::size_t alignment = alignof(std::max_align_t))
@@ -252,7 +351,9 @@ class adjacent_regions_pinned_resource {
    */
   struct arena {
     explicit arena(std::size_t bytes)
-      : memory{static_cast<std::byte*>(std::aligned_alloc(4096, bytes)), &std::free},
+      : memory{static_cast<std::byte*>(
+                 std::aligned_alloc(host_page_size(), rmm::align_up(bytes, host_page_size()))),
+               &std::free},
         remaining{bytes}
     {
       if (memory == nullptr) { throw std::bad_alloc{}; }
@@ -282,7 +383,7 @@ class adjacent_regions_pinned_resource {
                   std::size_t,
                   std::size_t = alignof(std::max_align_t)) noexcept
   {
-    std::ignore = cudaHostUnregister(p);
+    CUCASCADE_ASSERT_CUDA_SUCCESS(cudaHostUnregister(p));
   }
 
   void* allocate_sync(std::size_t bytes, std::size_t alignment = alignof(std::max_align_t))
@@ -538,24 +639,26 @@ std::unique_ptr<memory_reservation_manager> make_two_gpu_manager_with_recording_
 }
 
 /**
- * @brief Every stream of @p space's stream pool, which hands its streams out in turn.
+ * @brief Distinct streams sampled from @p space's stream pool without assuming scheduling order.
  */
 std::vector<cudaStream_t> pool_streams(memory_space const& space)
 {
-  std::vector<cudaStream_t> streams{space.acquire_stream().get()};
-  for (cudaStream_t next = space.acquire_stream().get(); next != streams.front();
-       next              = space.acquire_stream().get()) {
-    REQUIRE(streams.size() < 4096);
-    streams.push_back(next);
+  rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{space.get_device_id()}};
+  constexpr std::size_t kSamples = 64;
+  std::vector<cudaStream_t> streams;
+  for (std::size_t i = 0; i < kSamples; ++i) {
+    cudaStream_t const s = space.acquire_stream().get();
+    if (std::ranges::find(streams, s) == streams.end()) { streams.push_back(s); }
   }
   return streams;
 }
 
 /**
- * @brief Whether any of @p streams still has work enqueued.
+ * @brief Whether any of @p streams on @p device still has work enqueued.
  */
-bool any_stream_busy(std::span<cudaStream_t const> streams)
+bool any_stream_busy(int device, std::span<cudaStream_t const> streams)
 {
+  rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
   bool busy = false;
   for (cudaStream_t stream : streams) {
     cudaError_t const status = cudaStreamQuery(stream);
@@ -712,7 +815,7 @@ void check_conversions_wait_for_source_writer(cross_gpu_copy_config const& confi
   }
 
   cucascade::representation_converter_registry registry;
-  cucascade::register_builtin_converters(registry, config);
+  cucascade::register_builtin_converters(registry, manager, config);
 
   rmm::cuda_set_device_raii source_guard{rmm::cuda_device_id{kSourceDevice}};
   rmm::cuda_stream source_producer_stream{rmm::cuda_stream::flags::non_blocking};
@@ -749,36 +852,24 @@ void check_conversions_wait_for_source_writer(cross_gpu_copy_config const& confi
     std::move(source_table), *source_mem_space, source_producer_stream);
 
   // the writer event is behind the gate; conversion must honor it before copying.
-
-  // Declared before `cleanup`, so that a failure opens the producer gate before the converters are
-  // waited for.
-  cucascade::test::worker_group<std::unique_ptr<gpu_table_representation>> converters{
-    2, kConcurrentTimeout};
-
-  // to prevent deadlocks in case of conversion failure
+  // Release the gate on scope exit to prevent deadlocks on failure.
   auto cleanup = cucascade::utils::on_scope_exit([&]() noexcept { producer_gate.release(); });
 
-  // two independent converters reading from the same source
-  for (int i = 0; i < 2; ++i) {
-    converters.spawn([&](auto& start) {
+  // Two independent converters reading from the same source; resume the halted producer 100ms after
+  // both cross the start gate so each blocks in its planning wait behind the writer event.
+  auto const converted = run_concurrently<std::unique_ptr<gpu_table_representation>>(
+    2,
+    kConcurrentTimeout,
+    [&](std::size_t, auto& wait_for_start) {
       rmm::cuda_set_device_raii guard{rmm::cuda_device_id{kTargetDevice}};
       rmm::cuda_stream reader{rmm::cuda_stream::flags::non_blocking};
       auto* target_mem_space = manager.get_memory_space(Tier::GPU, kTargetDevice);
-      start.arrive_and_wait();
+      wait_for_start();
       return registry.convert<gpu_table_representation>(*source_data, target_mem_space, reader);
-    });
-  }
-  converters.wait_until_started();
-
-  // resume the halted producer after a 100ms grace period. Each converter blocks in its single
-  // planning sync (the strings chars-size readback), which is ordered behind the gate. Timing
-  // affects coverage only; the ID check below proves ordering either way.
-  // TODO: make this fully deterministic, eg by using a custom allocator of the test that
-  // notifies on first allocation signalling the copies have been enqueued.
-  producer_gate.release_after(std::chrono::milliseconds{100});
-  auto const converted = converters.join();
-  auto const& left     = converted[0];
-  auto const& right    = converted[1];
+    },
+    [&] { producer_gate.release_after(std::chrono::milliseconds{100}); });
+  auto const& left  = converted[0];
+  auto const& right = converted[1];
 
   // comparisons should not rely on source's existence after the copy
   source_data.reset();
@@ -841,7 +932,7 @@ TEST_CASE("host-staged gpu_to_gpu conversion copies content exactly for any chun
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(chunk_size, depth));
+  register_builtin_converters(registry, *manager, host_staged(chunk_size, depth));
 
   auto const producer = make_stream_on(kSourceDevice);
   auto const source   = make_source(*manager, kind, rows, producer);
@@ -862,12 +953,12 @@ TEST_CASE(
   // barely above the smallest page-aligned piece, unaligned to pages and blocks, several blocks,
   // and the whole table in one chunk larger than a region.
   auto const [chunk_size, depth] = GENERATE(table<std::size_t, std::size_t>(
-    {{40 * kKiB, 2}, {300 * kKiB + 13, 3}, {3 * kMiB, 4}, {64 * kMiB, 1}}));
+    {{10 * host_page_size(), 2}, {300 * kKiB + 13, 3}, {3 * kMiB, 4}, {64 * kMiB, 1}}));
   CAPTURE(chunk_size, depth);
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(chunk_size, depth));
+  register_builtin_converters(registry, *manager, host_staged(chunk_size, depth));
 
   constexpr cudf::size_type kRows = 32768;
   auto const producer             = make_stream_on(kSourceDevice);
@@ -889,7 +980,7 @@ TEST_CASE("host-staged gpu_to_gpu conversion keeps every copy inside one pinned 
   // including the one where the blocks of both regions ascend without a gap.
   auto manager = make_two_gpu_manager_with_adjacent_host_regions();
   representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(64 * kMiB, 1));
+  register_builtin_converters(registry, *manager, host_staged(64 * kMiB, 1));
 
   constexpr cudf::size_type kRows = 32768;
   auto const producer             = make_stream_on(kSourceDevice);
@@ -908,7 +999,7 @@ TEST_CASE("host-staged gpu_to_gpu conversion returns its HOST staging memory",
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(64 * kKiB, 4));
+  register_builtin_converters(registry, *manager, host_staged(64 * kKiB, 4));
 
   auto const producer = make_stream_on(kSourceDevice);
   auto const source   = make_source(*manager, table_kind::mixed, 4096, producer);
@@ -942,21 +1033,21 @@ TEST_CASE("automatic copy route picks the peer route when peer DMA works",
   SECTION("automatic stages nothing through HOST memory")
   {
     representation_converter_registry registry;
-    register_builtin_converters(registry, cross_gpu_copy_config{});
+    register_builtin_converters(registry, *manager, cross_gpu_copy_config{});
     convert_and_expect_equal(registry, *manager, *source, table_kind::mixed, 1024);
     CHECK(host_peak_bytes(*manager) == 0);
   }
   SECTION("forced peer stages nothing through HOST memory")
   {
     representation_converter_registry registry;
-    register_builtin_converters(registry, {.route = copy_route_selection::peer});
+    register_builtin_converters(registry, *manager, {.route = copy_route_selection::peer});
     convert_and_expect_equal(registry, *manager, *source, table_kind::mixed, 1024);
     CHECK(host_peak_bytes(*manager) == 0);
   }
   SECTION("forced host-staged stages through HOST memory")
   {
     representation_converter_registry registry;
-    register_builtin_converters(registry, {.route = copy_route_selection::host_staged});
+    register_builtin_converters(registry, *manager, {.route = copy_route_selection::host_staged});
     convert_and_expect_equal(registry, *manager, *source, table_kind::mixed, 1024);
     CHECK(host_peak_bytes(*manager) > 0);
   }
@@ -970,7 +1061,7 @@ TEST_CASE("host-staged gpu_to_gpu conversion throws out-of-memory without room f
   // 4 MiB per region reserves at most 3 MiB (90%), less than one 4 MiB chunk.
   auto manager = make_two_gpu_manager(4 * kMiB);
   representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(4 * kMiB, 2));
+  register_builtin_converters(registry, *manager, host_staged(4 * kMiB, 2));
 
   constexpr cudf::size_type kRows = 1 << 20;  // 8 MiB of INT64
   auto const producer             = make_stream_on(kSourceDevice);
@@ -997,7 +1088,7 @@ TEST_CASE("host-staged gpu_to_gpu conversion has completed every copy when it re
   // returned without waiting for them would return with nearly all of them outstanding.
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
-  register_builtin_converters(registry, {.route = copy_route_selection::host_staged});
+  register_builtin_converters(registry, *manager, {.route = copy_route_selection::host_staged});
 
   constexpr cudf::size_type kRows = 1 << 23;
   auto const producer             = make_stream_on(kSourceDevice);
@@ -1014,8 +1105,8 @@ TEST_CASE("host-staged gpu_to_gpu conversion has completed every copy when it re
   auto const expected = make_table(table_kind::int64_sequence, kRows, *target_space, consumer);
 
   auto result = registry.convert<gpu_table_representation>(*source, target_space, consumer);
-  CHECK_FALSE(any_stream_busy(source_streams));
-  CHECK_FALSE(any_stream_busy(target_streams));
+  CHECK_FALSE(any_stream_busy(kSourceDevice, source_streams));
+  CHECK_FALSE(any_stream_busy(kTargetDevice, target_streams));
 
   // The caller may free the source as soon as the conversion returns. Do so and overwrite the
   // memory it held, which a copy still reading the source would pick up.
@@ -1051,7 +1142,7 @@ TEST_CASE(
   auto const remaining = std::make_shared<exhaustible_device_resource::countdown>(-1);
   auto manager         = make_two_gpu_manager_with_exhaustible_destination(remaining);
   representation_converter_registry registry;
-  register_builtin_converters(registry, {.route = copy_route_selection::host_staged});
+  register_builtin_converters(registry, *manager, {.route = copy_route_selection::host_staged});
 
   constexpr cudf::size_type kRows = 1 << 19;
   auto const producer             = make_stream_on(kSourceDevice);
@@ -1073,8 +1164,8 @@ TEST_CASE(
     CHECK_THROWS_AS(registry.convert<gpu_table_representation>(*source, target_space, consumer),
                     cucascade_out_of_memory);
     // Staging memory is back in the HOST pool, so no copy of the failed conversion may still run.
-    CHECK_FALSE(any_stream_busy(source_streams));
-    CHECK_FALSE(any_stream_busy(target_streams));
+    CHECK_FALSE(any_stream_busy(kSourceDevice, source_streams));
+    CHECK_FALSE(any_stream_busy(kTargetDevice, target_streams));
     *remaining = -1;
   }
   CHECK(host_peak_bytes(*manager) > allocated_before);
@@ -1131,12 +1222,12 @@ TEST_CASE("gpu_to_gpu conversion that fails frees no destination buffer its copi
   SECTION("host-staged route: a host allocation fails after every destination buffer exists")
   {
     representation_converter_registry registry;
-    register_builtin_converters(registry, {.route = copy_route_selection::host_staged});
+    register_builtin_converters(registry, *manager, {.route = copy_route_selection::host_staged});
 
-    // 64 MiB of INT64 and two nullable INT8 columns at the default 8 MiB chunks and depth 4. The
-    // row count is odd, so the chunks behind the INT64 column are cut into more pieces than the
-    // chunks before them, and the pipeline allocates host memory to list those pieces while the
-    // host-to-destination copies of earlier chunks are running.
+    // 64 MiB of INT64 and two nullable INT8 columns at the default 8 MiB chunks and depth 4.
+    // Once the last destination device buffer is allocated, host-to-destination copies of earlier
+    // chunks are already running on target_stream while host allocations still construct the
+    // final cudf::column, cudf::table, and gpu_table_representation wrappers.
     constexpr auto kKind            = table_kind::int64_and_nullable_int8;
     constexpr cudf::size_type kRows = (1 << 23) + 12345;
     auto const source               = make_source(*manager, kKind, kRows, producer);
@@ -1179,8 +1270,8 @@ TEST_CASE("gpu_to_gpu conversion that fails frees no destination buffer its copi
         record->after_allocation = nullptr;
       }
       CHECK(record->freed_while_stream_busy == 0);
-      CHECK_FALSE(any_stream_busy(source_streams));
-      CHECK_FALSE(any_stream_busy(target_streams));
+      CHECK_FALSE(any_stream_busy(kSourceDevice, source_streams));
+      CHECK_FALSE(any_stream_busy(kTargetDevice, target_streams));
       CHECK(host_allocated_bytes(*manager) == host_allocated_before);
       if (!failure) {
         REQUIRE(result != nullptr);
@@ -1203,7 +1294,7 @@ TEST_CASE("host-staged gpu_to_gpu conversion uses fewer staging slots when HOST 
   // 4 MiB per region reserves at most 3 MiB (90%): one 2 MiB staging slot, not the four asked for.
   auto manager = make_two_gpu_manager(4 * kMiB);
   representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(2 * kMiB, 4));
+  register_builtin_converters(registry, *manager, host_staged(2 * kMiB, 4));
 
   constexpr cudf::size_type kRows = 1 << 20;  // 8 MiB of INT64: four chunks
   auto const producer             = make_stream_on(kSourceDevice);
@@ -1220,7 +1311,7 @@ TEST_CASE("host-staged gpu_to_gpu conversions run concurrently",
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(16 * kKiB, 3));
+  register_builtin_converters(registry, *manager, host_staged(16 * kKiB, 3));
 
   constexpr std::size_t kThreads  = 6;
   constexpr cudf::size_type kRows = 4096;
@@ -1231,17 +1322,13 @@ TEST_CASE("host-staged gpu_to_gpu conversions run concurrently",
   }
 
   memory_space* target_space = manager->get_memory_space(Tier::GPU, kTargetDevice);
-  test::worker_group<std::unique_ptr<gpu_table_representation>> conversions{kThreads,
-                                                                            kConcurrentTimeout};
-  for (std::size_t i = 0; i < kThreads; ++i) {
-    conversions.spawn([&, i](auto& start) {
+  auto const results         = run_concurrently<std::unique_ptr<gpu_table_representation>>(
+    kThreads, kConcurrentTimeout, [&](std::size_t i, auto& wait_for_start) {
       rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{kTargetDevice}};
       rmm::cuda_stream stream{rmm::cuda_stream::flags::non_blocking};
-      start.arrive_and_wait();
+      wait_for_start();
       return registry.convert<gpu_table_representation>(*sources[i], target_space, stream);
     });
-  }
-  auto const results = conversions.join();
 
   rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{kTargetDevice}};
   rmm::cuda_stream consumer{rmm::cuda_stream::flags::non_blocking};
@@ -1265,7 +1352,7 @@ TEST_CASE("host-staged gpu_to_gpu conversions in both directions share the strea
 
   auto manager = make_two_gpu_manager(host_capacity);
   representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(64 * kKiB, 4));
+  register_builtin_converters(registry, *manager, host_staged(64 * kKiB, 4));
 
   constexpr std::array<int, 2> kDevices{kSourceDevice, kTargetDevice};
   constexpr std::size_t kPerDirection = 20;
@@ -1294,26 +1381,24 @@ TEST_CASE("host-staged gpu_to_gpu conversions in both directions share the strea
     CAPTURE(round);
     // Null where the conversion ran out of HOST memory.
     using outcome = std::unique_ptr<gpu_table_representation>;
-    test::worker_group<outcome> conversions{2 * kPerDirection, kConcurrentTimeout};
-    for (std::size_t from = 0; from < 2; ++from) {
-      std::size_t const to = 1 - from;
-      for (std::size_t i = 0; i < kPerDirection; ++i) {
-        conversions.spawn([&, from, to, i](auto& start) -> outcome {
-          rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{kDevices[to]}};
-          rmm::cuda_stream stream{rmm::cuda_stream::flags::non_blocking};
-          start.arrive_and_wait();
-          try {
-            return registry.convert<gpu_table_representation>(
-              *sources[from][i], spaces[to], stream);
-          } catch (cucascade_out_of_memory const&) {
-            return nullptr;
-          }
-        });
-      }
-    }
-
-    // In spawn order: every conversion from kDevices[0], then every conversion from kDevices[1].
-    std::vector<outcome> const outcomes = conversions.join();
+    // Tasks [0, kPerDirection) convert from kDevices[0]; [kPerDirection, 2*kPerDirection) from
+    // kDevices[1].
+    std::vector<outcome> const outcomes = run_concurrently<outcome>(
+      2 * kPerDirection,
+      kConcurrentTimeout,
+      [&](std::size_t task, auto& wait_for_start) -> outcome {
+        std::size_t const from = task / kPerDirection;
+        std::size_t const to   = 1 - from;
+        std::size_t const i    = task % kPerDirection;
+        rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{kDevices[to]}};
+        rmm::cuda_stream stream{rmm::cuda_stream::flags::non_blocking};
+        wait_for_start();
+        try {
+          return registry.convert<gpu_table_representation>(*sources[from][i], spaces[to], stream);
+        } catch (cucascade_out_of_memory const&) {
+          return nullptr;
+        }
+      });
     for (std::size_t from = 0; from < 2; ++from) {
       std::size_t const to = 1 - from;
       rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{kDevices[to]}};
@@ -1351,13 +1436,13 @@ TEST_CASE(
   {
     // Four 128 KiB slots need a pool expansion; two fit in the existing 256 KiB pool.
     representation_converter_registry registry;
-    register_builtin_converters(registry, host_staged(128 * kKiB, 4));
+    register_builtin_converters(registry, *manager, host_staged(128 * kKiB, 4));
     convert_and_expect_equal(registry, *manager, *source, table_kind::int64_sequence, kRows);
   }
   SECTION("not even one slot fits in the existing pool")
   {
     representation_converter_registry registry;
-    register_builtin_converters(registry, host_staged(1 * kMiB, 2));
+    register_builtin_converters(registry, *manager, host_staged(1 * kMiB, 2));
     memory_space* target_space = manager->get_memory_space(Tier::GPU, kTargetDevice);
     rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{kTargetDevice}};
     rmm::cuda_stream consumer{rmm::cuda_stream::flags::non_blocking};
@@ -1369,22 +1454,52 @@ TEST_CASE(
   CHECK(manager->get_active_reservation_count_for_tier(Tier::HOST) == 0);
 }
 
-TEST_CASE("host-staged gpu_to_gpu conversion stages through the destination's reservation manager",
-          "[gpu-to-gpu-converter][multi-device][host-staged]")
+TEST_CASE(
+  "host-staged gpu_to_gpu conversion stages through the registered manager's HOST space near the "
+  "destination GPU",
+  "[gpu-to-gpu-converter][multi-device][host-staged]")
 {
   if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
 
-  auto source_manager = make_two_gpu_manager();
-  auto target_manager = make_two_gpu_manager();
-  representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(64 * kKiB, 4));
+  SECTION("uses the registered reservation manager rather than the source's")
+  {
+    auto source_manager = make_two_gpu_manager();
+    auto target_manager = make_two_gpu_manager();
+    representation_converter_registry registry;
+    register_builtin_converters(registry, *target_manager, host_staged(64 * kKiB, 4));
 
-  auto const producer = make_stream_on(kSourceDevice);
-  auto const source   = make_source(*source_manager, table_kind::mixed, 4096, producer);
+    auto const producer = make_stream_on(kSourceDevice);
+    auto const source   = make_source(*source_manager, table_kind::mixed, 4096, producer);
 
-  convert_and_expect_equal(registry, *target_manager, *source, table_kind::mixed, 4096);
-  CHECK(host_peak_bytes(*target_manager) > 0);
-  CHECK(host_peak_bytes(*source_manager) == 0);
+    convert_and_expect_equal(registry, *target_manager, *source, table_kind::mixed, 4096);
+    CHECK(host_peak_bytes(*target_manager) > 0);
+    CHECK(host_peak_bytes(*source_manager) == 0);
+  }
+
+  SECTION("selects the HOST space paired with the destination GPU across multiple HOST spaces")
+  {
+    reservation_manager_configurator builder;
+    builder.set_gpu_ids({kSourceDevice, kTargetDevice})
+      .set_gpu_usage_limit(256 * kMiB)
+      .use_gpu_id_as_host_id()
+      .set_per_numa_region_capacity(64 * kMiB)
+      .set_host_pool_features(1 * kMiB, 4, 1)
+      .set_host_portability(true);
+    memory_reservation_manager manager{builder.build()};
+    representation_converter_registry registry;
+    register_builtin_converters(registry, manager, host_staged(64 * kKiB, 4));
+
+    auto const producer = make_stream_on(kSourceDevice);
+    auto const source   = make_source(manager, table_kind::mixed, 4096, producer);
+    convert_and_expect_equal(registry, manager, *source, table_kind::mixed, 4096);
+
+    auto const* source_host =
+      manager.get_memory_space(Tier::HOST, kSourceDevice)->get_memory_resource_of<Tier::HOST>();
+    auto const* target_host =
+      manager.get_memory_space(Tier::HOST, kTargetDevice)->get_memory_resource_of<Tier::HOST>();
+    CHECK(target_host->get_peak_total_allocated_bytes() > 0);
+    CHECK(source_host->get_peak_total_allocated_bytes() == 0);
+  }
 }
 
 TEST_CASE("host-staged gpu_to_gpu conversion throws logic_error without a HOST space to stage in",
@@ -1393,8 +1508,6 @@ TEST_CASE("host-staged gpu_to_gpu conversion throws logic_error without a HOST s
   if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
 
   auto source_manager = make_two_gpu_manager();
-  representation_converter_registry registry;
-  register_builtin_converters(registry, host_staged(64 * kKiB, 4));
   auto const producer = make_stream_on(kSourceDevice);
   auto const source   = make_source(*source_manager, table_kind::mixed, 4096, producer);
 
@@ -1403,18 +1516,21 @@ TEST_CASE("host-staged gpu_to_gpu conversion throws logic_error without a HOST s
   rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{kTargetDevice}};
   rmm::cuda_stream consumer{rmm::cuda_stream::flags::non_blocking};
 
-  SECTION("destination memory_space without a reservation manager")
+  SECTION("converters registered without a reservation manager")
   {
+    representation_converter_registry registry;
+    register_builtin_converters(registry, host_staged(64 * kKiB, 4));
     memory_space const standalone{target_config};
-    REQUIRE(standalone.get_reservation_manager() == nullptr);
     CHECK_THROWS_AS(registry.convert<gpu_table_representation>(*source, &standalone, consumer),
                     cucascade::logic_error);
   }
-  SECTION("destination reservation manager without a HOST space")
+  SECTION("registered reservation manager has no HOST space")
   {
     std::vector<memory_space_config> configs;
     configs.emplace_back(target_config);
     memory_reservation_manager gpu_only{std::move(configs)};
+    representation_converter_registry registry;
+    register_builtin_converters(registry, gpu_only, host_staged(64 * kKiB, 4));
     CHECK_THROWS_AS(registry.convert<gpu_table_representation>(
                       *source, gpu_only.get_memory_space(Tier::GPU, kTargetDevice), consumer),
                     cucascade::logic_error);
@@ -1432,7 +1548,7 @@ TEST_CASE("gpu_to_gpu conversion rejects a sliced source table",
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
-  register_builtin_converters(registry, {.route = route});
+  register_builtin_converters(registry, *manager, {.route = route});
 
   // Rows [1000, 1500) of a table: every column view starts at row 1000 of its buffers.
   memory_space* source_space               = manager->get_memory_space(Tier::GPU, kSourceDevice);
@@ -1461,7 +1577,7 @@ TEST_CASE("gpu_to_gpu conversion rejects a strings column that has rows but no o
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
-  register_builtin_converters(registry, {.route = route});
+  register_builtin_converters(registry, *manager, {.route = route});
 
   // cudf builds a STRING column without an offsets child only when it has no rows. This one is
   // assembled by hand: 1000 null rows and no children.
@@ -1498,6 +1614,121 @@ TEST_CASE("gpu_to_gpu conversion rejects a strings column that has rows but no o
   }
 }
 
+TEST_CASE("gpu_to_gpu conversion rejects malformed strings offsets and compound children",
+          "[gpu-to-gpu-converter][multi-device][host-staged]")
+{
+  if (test::cuda_device_count() < 2) { SKIP("requires at least two GPUs"); }
+
+  auto const route = GENERATE(copy_route_selection::host_staged, copy_route_selection::automatic);
+  CAPTURE(static_cast<int>(route));
+
+  auto manager = make_two_gpu_manager();
+  representation_converter_registry registry;
+  register_builtin_converters(registry, *manager, {.route = route});
+
+  constexpr cudf::size_type kRows = 16;
+  memory_space* source_space      = manager->get_memory_space(Tier::GPU, kSourceDevice);
+  auto const producer             = make_stream_on(kSourceDevice);
+  rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{kSourceDevice}};
+  auto const mr = source_space->get_default_allocator();
+
+  auto make_string_col_with_offsets = [&](cudf::size_type rows,
+                                          std::unique_ptr<cudf::column> offsets) {
+    rmm::device_buffer chars{rows > 0 ? std::size_t{32} : std::size_t{0}, producer, mr};
+    if (chars.size() > 0) {
+      CUCASCADE_CUDA_TRY(cudaMemsetAsync(chars.data(), 'a', chars.size(), producer.value()));
+    }
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.push_back(std::move(offsets));
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(
+      std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::STRING},
+                                     rows,
+                                     std::move(chars),
+                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                     0,
+                                     std::move(children)));
+    producer.synchronize();
+    return make_source(*manager, std::move(cols), producer);
+  };
+
+  SECTION("STRING column with rows and an empty offsets child")
+  {
+    auto offsets = cudf::make_empty_column(cudf::type_id::INT32);
+    auto source  = make_string_col_with_offsets(kRows, std::move(offsets));
+    expect_source_rejected(registry, *manager, *source);
+  }
+  SECTION("STRING column whose offsets child is one element short")
+  {
+    auto offsets =
+      cudf::sequence(kRows, cudf::numeric_scalar<int32_t>{0, true, producer}, producer, mr);
+    auto source = make_string_col_with_offsets(kRows, std::move(offsets));
+    expect_source_rejected(registry, *manager, *source);
+  }
+  SECTION("STRING column whose offsets child has an extra element")
+  {
+    auto offsets =
+      cudf::sequence(kRows + 2, cudf::numeric_scalar<int32_t>{0, true, producer}, producer, mr);
+    auto source = make_string_col_with_offsets(kRows, std::move(offsets));
+    expect_source_rejected(registry, *manager, *source);
+  }
+  SECTION("STRING column whose offsets child is neither INT32 nor INT64")
+  {
+    auto const bad_type = GENERATE(cudf::type_id::INT8, cudf::type_id::FLOAT64);
+    CAPTURE(static_cast<int>(bad_type));
+    auto offsets = cudf::make_numeric_column(
+      cudf::data_type{bad_type}, kRows + 1, cudf::mask_state::UNALLOCATED, producer, mr);
+    CUCASCADE_CUDA_TRY(
+      cudaMemsetAsync(offsets->mutable_view().head(),
+                      0,
+                      static_cast<std::size_t>(kRows + 1) * cudf::size_of(offsets->type()),
+                      producer.value()));
+    auto source = make_string_col_with_offsets(kRows, std::move(offsets));
+    expect_source_rejected(registry, *manager, *source);
+  }
+  SECTION("zero-row STRING column whose offsets child has two elements")
+  {
+    auto offsets =
+      cudf::sequence(2, cudf::numeric_scalar<int32_t>{0, true, producer}, producer, mr);
+    auto source = make_string_col_with_offsets(0, std::move(offsets));
+    expect_source_rejected(registry, *manager, *source);
+  }
+  SECTION("LIST column missing its values child")
+  {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.push_back(
+      cudf::sequence(kRows + 1, cudf::numeric_scalar<int32_t>{0, true, producer}, producer, mr));
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(
+      std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::LIST},
+                                     kRows,
+                                     rmm::device_buffer{},
+                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                     0,
+                                     std::move(children)));
+    producer.synchronize();
+    auto const source = make_source(*manager, std::move(cols), producer);
+    expect_source_rejected(registry, *manager, *source);
+  }
+  SECTION("DICTIONARY32 column missing its keys child")
+  {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.push_back(
+      cudf::sequence(kRows, cudf::numeric_scalar<int32_t>{0, true, producer}, producer, mr));
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(
+      std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::DICTIONARY32},
+                                     kRows,
+                                     rmm::device_buffer{},
+                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                     0,
+                                     std::move(children)));
+    producer.synchronize();
+    auto const source = make_source(*manager, std::move(cols), producer);
+    expect_source_rejected(registry, *manager, *source);
+  }
+}
+
 TEST_CASE("forced peer route throws when peer DMA fails verification",
           "[gpu-to-gpu-converter][multi-device]")
 {
@@ -1506,7 +1737,7 @@ TEST_CASE("forced peer route throws when peer DMA fails verification",
 
   auto manager = make_two_gpu_manager();
   representation_converter_registry registry;
-  register_builtin_converters(registry, {.route = copy_route_selection::peer});
+  register_builtin_converters(registry, *manager, {.route = copy_route_selection::peer});
   auto const producer = make_stream_on(kSourceDevice);
   auto const source   = make_source(*manager, table_kind::mixed, 1024, producer);
 
