@@ -41,14 +41,15 @@ struct scan_cache_config {
   /// Size of the pinned host cache, in bytes. All of it is allocated when the cache is created.
   std::size_t cache_bytes{0};
 
-  /// Cache chunk size, in bytes (see @ref default_cache_chunk_bytes).
+  /// Cache chunk size, in bytes (see @ref default_cache_chunk_bytes). A power of two of at most
+  /// 64 MiB, the largest chunk the cache supports.
   std::size_t block_bytes{default_cache_chunk_bytes};
 
   /// Share of the pool in use at which the evictor starts. Leave headroom below 1.0 for the pinned
   /// staging blocks of reads that are not cached, which come from the same pool.
   double eviction_threshold{0.97};
 
-  /// Share of the pool that one eviction pass frees.
+  /// Share of the pool that one eviction pass frees, in (0, 1].
   double eviction_batch{0.02};
 
   /// Share of the cache that admitted columns may fill, counted in whole cache chunks.
@@ -104,8 +105,9 @@ struct scan_cache_config {
  */
 class scan_cache {
  public:
-  /// @throws std::invalid_argument If @c config.cache_bytes is 0, @c config.block_bytes is 0 or
-  /// larger than one 128 MiB pool, or a fraction is not in [0, 1].
+  /// @throws std::invalid_argument If @c config.block_bytes is not a power of two of at most
+  /// 64 MiB, @c config.cache_bytes is smaller than one block, @c config.eviction_batch is not in
+  /// (0, 1], or another fraction is not in [0, 1].
   /// @throws std::runtime_error If the REST io context or the prefetching cache cannot be created.
   explicit scan_cache(scan_cache_config const& config);
   ~scan_cache();

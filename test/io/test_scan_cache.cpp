@@ -63,14 +63,34 @@ TEST_CASE("a scan cache needs a size", "[cache][scan_cache]")
   CHECK_THROWS_AS(scan_cache(options), std::invalid_argument);
 }
 
-TEST_CASE("a scan cache rejects a chunk size that is zero or larger than a pool",
-          "[cache][scan_cache]")
+TEST_CASE("a scan cache rejects a chunk size the cache cannot use", "[cache][scan_cache]")
 {
-  for (std::size_t block_bytes : {std::size_t{0}, std::size_t{256} << 20}) {
+  // Zero, not a power of two, and larger than the largest cache chunk (64 MiB).
+  for (std::size_t block_bytes :
+       {std::size_t{0}, std::size_t{12} << 10, std::size_t{3} << 20, std::size_t{128} << 20}) {
     scan_cache_config options = small_cache();
     options.block_bytes       = block_bytes;
     CHECK_THROWS_AS(scan_cache(options), std::invalid_argument);
   }
+  scan_cache_config largest = small_cache();
+  largest.block_bytes       = std::size_t{64} << 20;
+  CHECK_NOTHROW(scan_cache(largest));
+}
+
+TEST_CASE("a scan cache must hold at least one block", "[cache][scan_cache]")
+{
+  scan_cache_config options = small_cache();
+  options.cache_bytes       = 128UL << 10;
+  CHECK_THROWS_AS(scan_cache(options), std::invalid_argument);
+  options.cache_bytes = options.block_bytes;
+  CHECK_NOTHROW(scan_cache(options));
+}
+
+TEST_CASE("a scan cache rejects an eviction batch of zero", "[cache][scan_cache]")
+{
+  scan_cache_config options = small_cache();
+  options.eviction_batch    = 0.0;
+  CHECK_THROWS_AS(scan_cache(options), std::invalid_argument);
 }
 
 TEST_CASE("a scan cache rejects fractions outside [0, 1]", "[cache][scan_cache]")

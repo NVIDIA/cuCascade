@@ -89,12 +89,22 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
   if (cfg.cache_bytes == 0) {
     throw std::invalid_argument("scan_cache: cache_bytes must be positive");
   }
-  if (cfg.block_bytes == 0 || cfg.block_bytes > pool_bytes) {
-    throw std::invalid_argument("scan_cache: block_bytes must be positive and at most 128 MiB");
+  // Check everything the cache would reject before pinning memory and starting the REST context.
+  auto const max_block_bytes = cache::chunk_state::max_chunk_bytes();
+  if (cfg.block_bytes == 0 || (cfg.block_bytes & (cfg.block_bytes - 1)) != 0 ||
+      cfg.block_bytes > max_block_bytes) {
+    throw std::invalid_argument("scan_cache: block_bytes must be a power of two of at most " +
+                                std::to_string(max_block_bytes) + " bytes");
+  }
+  if (cfg.cache_bytes < cfg.block_bytes) {
+    throw std::invalid_argument("scan_cache: cache_bytes must hold at least one block");
   }
   check_fraction(cfg.eviction_threshold, "eviction_threshold");
   check_fraction(cfg.eviction_batch, "eviction_batch");
   check_fraction(cfg.admission_budget, "admission_budget");
+  if (cfg.eviction_batch == 0.0) {
+    throw std::invalid_argument("scan_cache: eviction_batch must be positive");
+  }
 
   cucascade::memory::host_memory_space_config host;
   host.numa_id         = cfg.numa_node ? *cfg.numa_node : current_device_numa_node();
@@ -102,9 +112,13 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
   // The default 0.9 would make only 90% of the cache usable.
   host.reservation_limit_fraction = 1.0;
   host.block_size                 = cfg.block_bytes;
-  host.pool_size                  = pool_bytes / cfg.block_bytes;
-  // Pin the whole cache now. A pool that grows on demand makes every cached read wait for it.
-  host.initial_number_pools = (cfg.cache_bytes + pool_bytes - 1) / pool_bytes;
+  // Pin the whole cache now. A pool that grows on demand makes every cached read wait for it. Split
+  // the blocks evenly across pools of at most 128 MiB, so the pools pin the cache size rounded up to
+  // fewer than one block per pool, not to a whole pool.
+  auto const blocks         = (cfg.cache_bytes + cfg.block_bytes - 1) / cfg.block_bytes;
+  auto const max_pool_blocks = pool_bytes / cfg.block_bytes;
+  host.initial_number_pools = (blocks + max_pool_blocks - 1) / max_pool_blocks;
+  host.pool_size            = (blocks + host.initial_number_pools - 1) / host.initial_number_pools;
   host.initial_pool_threads = cfg.pinning_threads;
   // The pool dies with the last reader, so other components must not borrow from it.
   host.share_host_pool = false;
