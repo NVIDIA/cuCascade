@@ -288,6 +288,34 @@ bool merge_fill(std::vector<prepared_io_slice>& prepared,
   last.rng.size += rng.size;
   return true;
 }
+
+/**
+ * @brief Extend the last slice of @p prepared by the miss @p rng when that slice is a miss into
+ *        the caller's buffer that ends exactly where @p rng starts, in the file and in @p dst.
+ *
+ * A miss reads into the caller's buffer and fills no chunk, so nothing is published per chunk and
+ * the run need not be capped: the reactor splits a large slice into GETs of its own size.
+ *
+ * @param first Index of the first slice that may be extended (an earlier one belongs to another
+ *        request).
+ * @return Whether @p rng was merged; if not, the caller appends its own slice.
+ */
+bool merge_miss(std::vector<prepared_io_slice>& prepared,
+                std::size_t first,
+                range rng,
+                std::uint8_t* dst)
+{
+  if (prepared.size() <= first) { return false; }
+  auto& last = prepared.back();
+  if (!last.is_contiguous() || last.on_complete || last.d_buffer.data != nullptr ||
+      last.rng.end() != rng.offset) {
+    return false;
+  }
+  auto* const last_dst = std::get<std::uint8_t*>(last.h_buffer.buffer);
+  if (last_dst + last.rng.size != dst) { return false; }
+  last.rng.size += rng.size;
+  return true;
+}
 }  // namespace
 
 struct fs_cache::cached_copy_retirement {
@@ -1259,6 +1287,10 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
       auto const last          = ((request_rng.end() - 1) / _chunk_size) * _chunk_size;
       auto const positions     = ((last - first) / _chunk_size) + 1;
       auto const request_first = prepared.size();  // this request's slices start here
+      // One completion serves every fill slice of this request: it copies each chunk a completion
+      // names into the caller's buffer by the chunk's place in the request, so it needs nothing
+      // of the slice that carried it.
+      std::shared_ptr<prepared_io_completion> fill_completion;
 
       for (std::size_t position = 0; position < positions; ++position) {
         auto const off = first + position * _chunk_size;
@@ -1283,38 +1315,43 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
               needed_fill(off, _chunk_size, needed.offset, needed.end()), fill)) {
           claimed.push_back(chunk);
           ++n_loads;
+          if (!fill_completion) {
+            fill_completion = std::make_shared<prepared_io_completion>(
+              [this, request_rng, request_dst = raw.dst, lifetime](
+                std::span<cached_chunk* const> completed, bool host_ok) noexcept {
+                std::ignore = lifetime;
+                if (!host_ok) {
+                  for (auto* current : completed) {
+                    std::ignore = current->state.mark_load_failed();
+                  }
+                  return;
+                }
+                for (auto* current : completed) {
+                  auto const copy_rng = intersect(request_rng, range{current->offset, _chunk_size});
+                  if (!copy_rng.empty()) {
+                    std::memcpy(request_dst + (copy_rng.offset - request_rng.offset),
+                                current->data + (copy_rng.offset - current->offset),
+                                copy_rng.size);
+                  }
+                }
+                for (auto* current : completed) {
+                  std::ignore = current->state.mark_cached();
+                }
+              });
+          }
           if (!merge_fill(prepared, request_first, needed, chunk, nullptr, _chunk_size)) {
             prepared.emplace_back(needed, host_buffer{std::vector<cached_chunk*>{chunk}});
+            prepared.back().on_complete = fill_completion;
           }
-          // The slice's window (this chunk's piece, or the run it was merged into) and where that
-          // window lands in the caller's buffer.
-          auto const window           = prepared.back().rng;
-          auto* window_dst            = raw.dst + (window.offset - request_rng.offset);
-          prepared.back().on_complete = std::make_shared<prepared_io_completion>(
-            [this, window, window_dst, lifetime](std::span<cached_chunk* const> completed,
-                                                 bool host_ok) noexcept {
-              std::ignore = lifetime;
-              if (!host_ok) {
-                for (auto* current : completed) {
-                  std::ignore = current->state.mark_load_failed();
-                }
-                return;
-              }
-              for (auto* current : completed) {
-                auto const copy_rng = intersect(window, range{current->offset, _chunk_size});
-                if (!copy_rng.empty()) {
-                  std::memcpy(window_dst + (copy_rng.offset - window.offset),
-                              current->data + (copy_rng.offset - current->offset),
-                              copy_rng.size);
-                }
-              }
-              for (auto* current : completed) {
-                std::ignore = current->state.mark_cached();
-              }
-            });
           continue;
         }
 
+        // A miss that continues the previous miss of this request extends it, so a run of
+        // uncached chunks is read with one GET, as a direct read would be, not one per chunk.
+        if (merge_miss(prepared, request_first, needed, piece_dst)) {
+          ++n_misses;
+          continue;
+        }
         prepared.emplace_back(needed, host_buffer{piece_dst});
         ++n_misses;
       }

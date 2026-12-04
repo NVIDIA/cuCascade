@@ -1103,6 +1103,62 @@ TEST_CASE("a prefetch of several chunks fills them with one backend slice",
   CHECK(holds_pattern(destination, span_offset));
 }
 
+TEST_CASE("a host read of several uncached chunks it does not fill is one backend slice",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  std::vector<std::uint8_t> destination(span_size);
+  held_request miss;
+  read_cleanup cleanup{*fixture.context, {&miss, nullptr}};
+  auto read = launched(
+    fixture.datasource->host_read_async(span_offset, destination.size(), destination.data()));
+  miss.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(miss.request != nullptr);
+  REQUIRE(miss.request->remaining_slices() == 1);
+  auto slice = miss.request->take_front();
+  REQUIRE(slice.is_contiguous());
+  CHECK(slice.offset() == span_offset);
+  CHECK(slice.size() == span_size);
+  auto* const dst = std::get<std::uint8_t*>(slice.h_buffer.buffer);
+  CHECK(dst == destination.data());
+  for (std::size_t i = 0; i < slice.size(); ++i) {
+    dst[i] = pattern(slice.offset() + i);
+  }
+  miss.request->coordinator->on_complete();
+  miss.request.reset();
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  CHECK(holds_pattern(destination, span_offset));
+}
+
+TEST_CASE("the fill slices of one read share one completion",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  // Twenty cold chunks: more than one merged fill slice (16 MiB) holds, so the read is two slices.
+  constexpr std::size_t whole = 20 * controlled_chunk_bytes;
+  auto scan                   = fixture.open("controlled://long", whole);
+  advise_range(*scan, 0, whole);
+  REQUIRE(scan->prepare_prefetch(false) == prepare_result::prepared);
+  std::vector<std::uint8_t> destination(whole);
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  auto read    = launched(scan->host_read_async(0, destination.size(), destination.data()));
+  fill.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(fill.request != nullptr);
+  auto const& slices = fill.request->slices;
+  REQUIRE(slices.size() == 2);
+  REQUIRE(slices[0].is_fragmented());
+  REQUIRE(slices[0].on_complete != nullptr);
+  CHECK(slices[1].on_complete == slices[0].on_complete);
+  complete_with_pattern(fill);
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  CHECK(holds_pattern(destination, 0));
+}
+
 TEST_CASE("a failed merged fill fails the read and leaves every chunk to load again",
           "[cache][read-arbitration][fill-merge]")
 {
