@@ -77,7 +77,9 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   ///
   /// Zero sizes the whole pool from the egress NIC (one reactor per IRQ CPU,
   /// pinned to it, when the NIC's queue IRQs are steered to a strict subset of its NUMA node's
-  /// cores; the default 2 otherwise).  A pinned reactor's priority is raised only with
+  /// cores; the default 2 otherwise). With @c config::topology_nic_binding enabled, GPU
+  /// reactors receive a NIC assignment and auto-sizing applies per assigned NIC, with at least
+  /// one reactor per GPU. A pinned reactor's priority is raised only with
   /// @c config::raise_reactor_priority (off by default).
   /// @throws std::invalid_argument when the config is invalid (@c config::validate) or
   /// @c rest.fan_out exceeds the explicitly configured pool size (the default fan-out of 2 is
@@ -276,8 +278,8 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
 /**
  * @brief The CPUs a REST pool built now from the calling thread would pin its reactors to.
  *
- * Runs the planning a @ref rest_ioctx constructor runs (the egress NIC from
- * @c cfg.interface, its queue-IRQ steering, @c cfg.pin_to_irq_cpus, @p n_reactors per GPU with 0 =
+ * Runs the planning a @ref rest_ioctx constructor runs (the egress NIC or topology-selected
+ * NICs, their queue-IRQ steering, @c cfg.pin_to_irq_cpus, @p n_reactors per GPU with 0 =
  * sized from the NIC) without starting anything.  Sorted and unique; empty when the pool would
  * run unpinned.  An embedder that sizes its own thread pools before the REST pool exists uses
  * it to keep them off these CPUs, which then carry only the NIC's interrupts and the reactors.
@@ -285,5 +287,17 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
  * it, exactly as for the pool.
  */
 [[nodiscard]] std::vector<int> planned_reactor_cpus(std::size_t n_reactors, config const& cfg);
+
+/**
+ * @brief The steered queue-IRQ CPUs of the NIC(s) a REST pool built now would use.
+ *
+ * Same planning as @ref planned_reactor_cpus (egress NIC, or the topology-selected NICs that
+ * receive at least one reactor).  Only NICs whose IRQs are steered to a strict subset of their
+ * node's CPUs contribute; their IRQ CPUs are restricted to the calling thread's affinity.
+ * Independent of @c cfg.pin_to_irq_cpus: the NIC's softirqs run there whether or not the
+ * reactors do.  An embedder keeps its compute threads (e.g. GPU pipeline executors) off these
+ * CPUs so they carry only the NIC's interrupts and the reactors.  Sorted and unique.
+ */
+[[nodiscard]] std::vector<int> planned_nic_irq_cpus(std::size_t n_reactors, config const& cfg);
 
 }  // namespace cucascade::io::rest

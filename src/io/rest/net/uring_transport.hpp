@@ -199,6 +199,9 @@ struct transport_options {
   unsigned iowq_max_bound{0};
   /// io_uring_register_iowq_aff CPUs (empty = io-wq inherits the creating thread's mask).
   std::vector<int> iowq_cpus;
+  /// With @c sqpoll, the CPU the SQ poll thread is bound to (IORING_SETUP_SQ_AFF): the
+  /// reactor's pinned NIC IRQ CPU.  -1 = the kernel places it.
+  int sq_thread_cpu{-1};
   /// uring wait mode: submit() leaves SQEs for wait() to flush.
   bool defer_flush{false};
 
@@ -217,6 +220,11 @@ struct transport_options {
   std::uint64_t max_connection_bytes{0};           ///< retire after this many bytes; 0 = off
   bool ktls_recv_async{false};
   stream_options user_space{};
+
+  /// Numeric source addresses for this worker. Both empty = normal routing; otherwise, a
+  /// non-loopback destination needs a source address of its own IP family.
+  std::string source_ipv4;
+  std::string source_ipv6;
 };
 
 /// Context-wide services (shared by every reactor of a pool).
@@ -382,6 +390,8 @@ class uring_transport {
   void cancel(std::size_t index);
   void begin(std::size_t index);
   void start_connect(std::size_t index);
+  [[nodiscard]] bool select_source(sockaddr_storage const& remote,
+                                   sockaddr_storage& local) const noexcept;
   void open_socket(std::size_t index);
   void on_connected(std::size_t index);
   void handshake(std::size_t index);
@@ -407,6 +417,8 @@ class uring_transport {
 
   transport_options _opts;
   transport_services _services;
+  sockaddr_in _source_ipv4{};
+  sockaddr_in6 _source_ipv6{};
   std::shared_ptr<tls::provider const> _tls;
   io_uring _ring{};
   bool _ring_live{false};

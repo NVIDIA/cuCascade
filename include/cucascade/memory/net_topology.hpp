@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -160,5 +161,31 @@ struct nic_topology {
  */
 [[nodiscard]] std::optional<nic_topology> discover_nic(std::string_view interface,
                                                        discovery_roots const& roots = {});
+
+/// An up, addressed PCI-backed interface suitable for TCP source binding. Kept separate from
+/// the RDMA inventory in system_topology_info.
+struct routed_nic {
+  nic_topology topology;
+  std::vector<std::string> pci_bridges;  ///< Root-to-leaf PCI bridge addresses, excluding the NIC.
+  std::string source_ipv4;               ///< Numeric address, or empty if unavailable.
+  std::string source_ipv6;               ///< Numeric non-link-local address, or empty.
+};
+
+/// Walk the device's real sysfs ancestry (not PCI bus-number proximity). Returns empty when
+/// the path is unknown. Accepts both Linux and NVML PCI address formats.
+[[nodiscard]] std::vector<std::string> pci_bridge_path(std::string_view pci_address,
+                                                       discovery_roots const& roots = {});
+
+/// Discover PCI-backed netdevs with usable local addresses, sorted by interface name.
+/// Addresses come from getifaddrs() in the current network namespace. This does not verify that
+/// each interface has a route to a particular destination.
+[[nodiscard]] std::vector<routed_nic> discover_routed_nics();
+
+/// Index of the best NIC by NUMA locality, shared PCI bridge depth, then fewest assigned reactors.
+/// @p assigned must have one count per NIC. Equal choices keep the input order.
+[[nodiscard]] std::optional<std::size_t> choose_routed_nic(std::span<routed_nic const> nics,
+                                                           int numa_node,
+                                                           std::span<std::string const> pci_bridges,
+                                                           std::span<std::size_t const> assigned);
 
 }  // namespace cucascade::memory

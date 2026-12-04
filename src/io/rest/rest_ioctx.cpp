@@ -19,11 +19,13 @@
 #include "io/rest/reactor_placement.hpp"
 #include "io/rest/shared_services.hpp"
 
+#include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/uri_parser.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/net_topology.hpp>
+#include <cucascade/memory/topology_discovery.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -31,6 +33,7 @@
 #include <cstdint>
 #include <exception>
 #include <format>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -48,6 +51,81 @@ static_assert(reactor_reports_worker_thread<rest_reactor>);
 
 namespace {
 
+/// Plan per-GPU socket bindings and use the chosen NIC's own IRQ CPUs for reactor placement.
+/// Auto-sizing assigns at least one reactor per GPU, then fills each used NIC's IRQ-based target
+/// with additional reactors for the GPUs already assigned to it.
+detail::pool_placement plan_routed_pool(bool automatic,
+                                        config const& cfg,
+                                        std::vector<reactor_affinity> affinities,
+                                        std::vector<memory::routed_nic> nics)
+{
+  detail::pool_placement out;
+  out.affinities   = std::move(affinities);
+  out.routed_nics  = std::move(nics);
+  auto const& gpus = memory::process_topology().gpus;
+  std::map<int, std::vector<std::string>> bridges_by_device;
+  for (auto const& gpu : gpus) {
+    bridges_by_device.emplace(static_cast<int>(gpu.id), memory::pci_bridge_path(gpu.pci_bus_id));
+  }
+
+  std::vector<std::size_t> assigned(out.routed_nics.size());
+  std::vector<std::vector<reactor_affinity>> gpus_by_nic(out.routed_nics.size());
+  out.nic_indices.reserve(out.affinities.size());
+  for (auto const& affinity : out.affinities) {
+    auto const i =
+      memory::choose_routed_nic(
+        out.routed_nics, affinity.numa_node, bridges_by_device[affinity.device], assigned)
+        .value();
+    out.nic_indices.push_back(i);
+    ++assigned[i];
+    gpus_by_nic[i].push_back(affinity);
+  }
+
+  std::vector<rest_pool_plan> nic_plans(out.routed_nics.size());
+  out.plan.configured = !automatic;
+  out.plan.reason     = "topology NIC bindings:";
+  for (std::size_t i = 0; i < assigned.size(); ++i) {
+    if (assigned[i] == 0) { continue; }
+    auto const& nic = out.routed_nics[i].topology;
+    auto& plan      = nic_plans[i];
+    // Ask for the IRQ-based target even for an explicit count: this gives the list of usable
+    // IRQ CPUs exactly once. Explicit counts still produce exactly the requested reactors.
+    plan = plan_rest_pool(0, cfg.pin_to_irq_cpus, nic);
+    if (automatic) {
+      out.plan.from_irqs |= plan.from_irqs;
+      auto const& mapped = gpus_by_nic[i];
+      for (std::size_t k = assigned[i]; k < plan.n_reactors; ++k) {
+        out.affinities.push_back(mapped[k % mapped.size()]);
+        out.nic_indices.push_back(i);
+      }
+      assigned[i] = std::max(assigned[i], plan.n_reactors);
+    }
+    out.plan.reason += " " + nic.interface + "=" + std::to_string(assigned[i]);
+  }
+
+  out.plan.n_reactors = out.affinities.size();
+  out.plan.pin_cpus.resize(out.affinities.size(), -1);
+  std::vector<std::size_t> next_irq(out.routed_nics.size());
+  for (std::size_t j = 0; j < out.affinities.size(); ++j) {
+    auto const i     = out.nic_indices[j];
+    auto const& cpus = nic_plans[i].pin_cpus;
+    bool const explicit_mask =
+      !cfg.workers.empty() && !cfg.workers[j % cfg.workers.size()].cpus.empty();
+    auto const gpu_node = out.affinities[j].numa_node;
+    auto const& nic     = out.routed_nics[i].topology;
+    if (!cpus.empty() && !explicit_mask && (gpu_node < 0 || gpu_node == nic.numa_node)) {
+      auto const cpu = cpus[next_irq[i]++ % cpus.size()];
+      if (gpu_node < 0 || std::ranges::find(nic.node_cpus, cpu) != nic.node_cpus.end()) {
+        out.plan.pin_cpus[j] = cpu;
+      }
+    }
+  }
+  if (std::ranges::all_of(out.plan.pin_cpus, [](int cpu) { return cpu < 0; })) {
+    out.plan.pin_cpus.clear();
+  }
+  return out;
+}
+
 /// Size the pool (rest_n_reactors 0 = auto from the egress NIC's IRQ steering) and compute the
 /// placement every reactor applies to its own thread before it creates its ring.  Also checks
 /// the dispatch fan-out against the reactor count.
@@ -56,6 +134,15 @@ namespace {
 /// same placement.
 detail::pool_placement discover_and_plan(std::size_t n_reactors, config const& cfg)
 {
+  auto affinities = plan_reactor_affinities(std::max<std::size_t>(1, n_reactors), cfg.devices);
+  if (cfg.topology_nic_binding && cfg.interface.empty() &&
+      std::ranges::any_of(affinities, [](auto const& affinity) { return affinity.device >= 0; })) {
+    auto nics = memory::discover_routed_nics();
+    if (!nics.empty()) {
+      return plan_routed_pool(n_reactors == 0, cfg, std::move(affinities), std::move(nics));
+    }
+    CUCASCADE_LOG_WARN("rest: no usable PCI NICs for topology binding; using normal routing");
+  }
   std::optional<memory::nic_topology> nic;
   try {
     if (auto const iface = memory::select_egress_interface(cfg.interface); iface.has_value()) {
@@ -64,7 +151,6 @@ detail::pool_placement discover_and_plan(std::size_t n_reactors, config const& c
   } catch (...) {
     nic.reset();  // no NIC information: the default count, unpinned
   }
-  auto affinities = plan_reactor_affinities(std::max<std::size_t>(1, n_reactors), cfg.devices);
   auto plan = plan_rest_pool(n_reactors == 0 ? 0 : affinities.size(), cfg.pin_to_irq_cpus, nic);
   // Automatic sizing is a pool-wide NIC target, with at least one worker per GPU.
   auto const initial_size = affinities.size();
@@ -74,17 +160,25 @@ detail::pool_placement discover_and_plan(std::size_t n_reactors, config const& c
   }
   if (!plan.pin_cpus.empty()) {
     // An IRQ pin wins only inside the GPU's local CPU mask. Other workers keep
-    // their NUMA mask. Explicit profiles supersede IRQ pinning.
+    // their NUMA mask. Explicit profiles supersede IRQ pinning.  The IRQ CPUs are dealt
+    // round-robin over the reactors that do pin, so reactors of a GPU on another node do not
+    // consume a slot and leave some steered IRQ CPUs without a reactor.
     auto const irq_cpus = plan.pin_cpus;
     plan.pin_cpus.resize(affinities.size());
+    std::size_t next_irq = 0;
     for (std::size_t i = 0; i < affinities.size(); ++i) {
       auto const local = memory::cpus_of_numa_node(affinities[i].numa_node);
-      auto const cpu   = irq_cpus[i % irq_cpus.size()];
+      auto const cpu   = irq_cpus[next_irq % irq_cpus.size()];
       bool const explicit_mask =
         !cfg.workers.empty() && !cfg.workers[i % cfg.workers.size()].cpus.empty();
       bool const local_irq =
         local.empty() || std::find(local.begin(), local.end(), cpu) != local.end();
-      plan.pin_cpus[i] = !explicit_mask && local_irq ? cpu : -1;
+      bool const pin   = !explicit_mask && local_irq;
+      plan.pin_cpus[i] = pin ? cpu : -1;
+      if (pin) { ++next_irq; }
+    }
+    if (std::ranges::all_of(plan.pin_cpus, [](int cpu) { return cpu < 0; })) {
+      plan.pin_cpus.clear();
     }
   }
   plan.n_reactors = affinities.size();
@@ -118,6 +212,34 @@ std::vector<int> planned_reactor_cpus(std::size_t n_reactors, config const& cfg)
 {
   auto cpus = discover_and_plan(n_reactors, cfg).plan.pin_cpus;
   std::erase(cpus, -1);
+  std::sort(cpus.begin(), cpus.end());
+  cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+  return cpus;
+}
+
+std::vector<int> planned_nic_irq_cpus(std::size_t n_reactors, config const& cfg)
+{
+  auto const placement = discover_and_plan(n_reactors, cfg);
+  auto const allowed   = cucascade::exec::thread_util::get_current_thread_affinity();
+  std::vector<int> cpus;
+  auto const add = [&](memory::nic_topology const& nic) {
+    // Unsteered IRQs land on (nearly) every CPU of the node: nothing can be kept off them.
+    if (!nic.irqs_steered()) { return; }
+    for (int const cpu : nic.irq_cpus) {
+      if (std::find(allowed.begin(), allowed.end(), cpu) != allowed.end()) { cpus.push_back(cpu); }
+    }
+  };
+  if (!placement.routed_nics.empty()) {
+    std::vector<bool> used(placement.routed_nics.size());
+    for (auto const i : placement.nic_indices) {
+      if (i < used.size()) { used[i] = true; }
+    }
+    for (std::size_t i = 0; i < used.size(); ++i) {
+      if (used[i]) { add(placement.routed_nics[i].topology); }
+    }
+  } else if (placement.nic.has_value()) {
+    add(*placement.nic);
+  }
   std::sort(cpus.begin(), cpus.end());
   cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
   return cpus;

@@ -17,6 +17,10 @@
 
 #include <cucascade/memory/net_topology.hpp>
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -24,9 +28,12 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <system_error>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -460,6 +467,102 @@ std::optional<nic_topology> discover_nic(std::string_view interface, discovery_r
   topo.node_cpus = cpus_of_numa_node(topo.numa_node, roots);
   if (topo.node_cpus.empty()) { topo.node_cpus = online_cpus(roots); }
   return topo;
+}
+
+std::vector<std::string> pci_bridge_path(std::string_view address, discovery_roots const& roots)
+{
+  // NVML zero-extends the PCI domain to eight digits.
+  if (address.size() == 16 && address.starts_with("0000")) { address.remove_prefix(4); }
+  if (!looks_like_pci_address(address)) { return {}; }
+  std::string id{address};
+  std::transform(id.begin(), id.end(), id.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  std::error_code ec;
+  auto const device = fs::canonical(sys_path(roots, "bus/pci/devices") / id, ec);
+  if (ec) { return {}; }
+  std::vector<std::string> bridges;
+  for (auto p = device.parent_path(); looks_like_pci_address(p.filename().string());
+       p      = p.parent_path()) {
+    bridges.push_back(p.filename().string());
+  }
+  std::reverse(bridges.begin(), bridges.end());
+  return bridges;
+}
+
+std::vector<routed_nic> discover_routed_nics()
+{
+  ifaddrs* first = nullptr;
+  if (::getifaddrs(&first) != 0) { return {}; }
+  std::unique_ptr<ifaddrs, decltype(&::freeifaddrs)> list{first, ::freeifaddrs};
+  std::map<std::string, routed_nic> by_name;
+  for (auto const* entry = list.get(); entry != nullptr; entry = entry->ifa_next) {
+    if (entry->ifa_addr == nullptr || (entry->ifa_flags & IFF_UP) == 0 ||
+        (entry->ifa_flags & IFF_RUNNING) == 0 || (entry->ifa_flags & IFF_LOOPBACK) != 0) {
+      continue;
+    }
+    auto const family   = entry->ifa_addr->sa_family;
+    void const* address = nullptr;
+    if (family == AF_INET) {
+      auto const& addr = reinterpret_cast<sockaddr_in const*>(entry->ifa_addr)->sin_addr;
+      auto const host  = ntohl(addr.s_addr);
+      if (host == INADDR_ANY || (host >> 24) == 127 || (host >> 16) == 0xa9fe ||
+          IN_MULTICAST(host) || host == INADDR_BROADCAST) {
+        continue;
+      }
+      address = &addr;
+    } else if (family == AF_INET6) {
+      auto const& addr = reinterpret_cast<sockaddr_in6 const*>(entry->ifa_addr)->sin6_addr;
+      if (IN6_IS_ADDR_UNSPECIFIED(&addr) || IN6_IS_ADDR_LOOPBACK(&addr) ||
+          IN6_IS_ADDR_LINKLOCAL(&addr) || IN6_IS_ADDR_MULTICAST(&addr)) {
+        continue;
+      }
+      address = &addr;
+    } else {
+      continue;
+    }
+    std::array<char, INET6_ADDRSTRLEN> text{};
+    if (::inet_ntop(family, address, text.data(), text.size()) != nullptr) {
+      auto& nic    = by_name[entry->ifa_name];
+      auto& source = family == AF_INET ? nic.source_ipv4 : nic.source_ipv6;
+      if (source.empty()) { source = text.data(); }
+    }
+  }
+
+  std::vector<routed_nic> nics;
+  for (auto& [name, nic] : by_name) {
+    auto topo = discover_nic(name);
+    if (!topo || topo->pci_address.empty()) { continue; }
+    nic.pci_bridges = pci_bridge_path(topo->pci_address);
+    nic.topology    = std::move(*topo);
+    nics.push_back(std::move(nic));
+  }
+  return nics;
+}
+
+std::optional<std::size_t> choose_routed_nic(std::span<routed_nic const> nics,
+                                             int numa_node,
+                                             std::span<std::string const> pci_bridges,
+                                             std::span<std::size_t const> assigned)
+{
+  if (nics.empty() || nics.size() != assigned.size()) { return std::nullopt; }
+  auto const score = [&](std::size_t i) {
+    auto const& nic = nics[i];
+    auto const end =
+      std::mismatch(
+        pci_bridges.begin(), pci_bridges.end(), nic.pci_bridges.begin(), nic.pci_bridges.end())
+        .first;
+    auto const locality = numa_node < 0 || nic.topology.numa_node < 0
+                            ? 1
+                            : (numa_node == nic.topology.numa_node ? 2 : 0);
+    return std::tuple{
+      locality, end - pci_bridges.begin(), std::numeric_limits<std::size_t>::max() - assigned[i]};
+  };
+  std::size_t best = 0;
+  for (std::size_t i = 1; i < nics.size(); ++i) {
+    if (score(i) > score(best)) { best = i; }
+  }
+  return best;
 }
 
 }  // namespace cucascade::memory

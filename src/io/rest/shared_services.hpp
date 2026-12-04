@@ -39,13 +39,16 @@
 
 namespace cucascade::io::rest::detail {
 
-/// A pool's placement: the plan and the NIC it was derived from.  Owned by the @c rest_ioctx that
+/// A pool's CPU placement and optional per-reactor NIC bindings. Owned by the @c rest_ioctx that
 /// computed it and shared with its reactors (never with the reactor_context, which several pools
 /// may share).
 struct pool_placement {
   rest_pool_plan plan;
   std::optional<memory::nic_topology> nic;
   std::vector<reactor_affinity> affinities{};
+  std::vector<memory::routed_nic> routed_nics{};
+  /// One index into routed_nics per reactor when topology binding is enabled.
+  std::vector<std::size_t> nic_indices{};
 };
 
 class shared_services {

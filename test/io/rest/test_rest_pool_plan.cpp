@@ -463,6 +463,36 @@ TEST_CASE("planned_reactor_cpus matches the pool's plan", "[rest_pool_plan]")
   }
 }
 
+TEST_CASE("planned_nic_irq_cpus is the egress NIC's steered IRQ CPUs", "[rest_pool_plan]")
+{
+  namespace mem = cucascade::memory;
+  cucascade::io::rest::config cfg;
+  cfg.devices      = {0};
+  auto const iface = mem::select_egress_interface(cfg.interface);
+  auto const nic   = iface ? mem::discover_nic(*iface) : std::nullopt;
+  std::vector<int> expected;
+  if (nic && nic->irqs_steered()) {
+    auto const allowed = cucascade::exec::thread_util::get_current_thread_affinity();
+    for (int const cpu : nic->irq_cpus) {
+      if (std::find(allowed.begin(), allowed.end(), cpu) != allowed.end()) {
+        expected.push_back(cpu);
+      }
+    }
+  }
+  // Independent of whether the reactors pin: the NIC's softirqs run there regardless.
+  for (bool const pin : {false, true}) {
+    cfg.pin_to_irq_cpus = pin;
+    for (std::size_t const n : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+      CHECK(cucascade::io::rest::planned_nic_irq_cpus(n, cfg) == expected);
+    }
+  }
+  // Every reactor pin is one of those IRQ CPUs.
+  cfg.pin_to_irq_cpus = true;
+  for (int const cpu : cucascade::io::rest::planned_reactor_cpus(0, cfg)) {
+    CHECK(std::find(expected.begin(), expected.end(), cpu) != expected.end());
+  }
+}
+
 TEST_CASE("pool plan on this host (informational)", "[rest_pool_plan]")
 {
   namespace mem    = cucascade::memory;

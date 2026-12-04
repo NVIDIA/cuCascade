@@ -137,6 +137,50 @@ void eight_queue_host(fake_host& host, Affinity effective)
 
 }  // namespace
 
+TEST_CASE("PCI bridge paths resolve symlinks and normalize NVML PCI addresses", "[net_topology]")
+{
+  fake_host host;
+  auto const sys = host.roots().sysfs_root / "sys";
+  auto const endpoint =
+    sys / "devices/pci0000:84/0000:84:00.0/0000:85:00.0/0000:86:01.3/0000:92:00.0";
+  fs::create_directories(endpoint);
+  fs::create_directories(sys / "bus/pci/devices");
+  fs::create_symlink(endpoint, sys / "bus/pci/devices/0000:92:00.0");
+  CHECK(pci_bridge_path("00000000:92:00.0", host.roots()) ==
+        std::vector<std::string>{"0000:84:00.0", "0000:85:00.0", "0000:86:01.3"});
+  CHECK(pci_bridge_path("0000:ab:00.0", host.roots()).empty());
+  CHECK(pci_bridge_path("../bad", host.roots()).empty());
+}
+
+TEST_CASE("REST NIC selection prefers NUMA and PCI ancestry, balancing equal choices",
+          "[net_topology]")
+{
+  std::vector<routed_nic> nics(4);
+  nics[0].topology.numa_node = nics[1].topology.numa_node = 0;
+  nics[2].topology.numa_node = nics[3].topology.numa_node = 1;
+  nics[0].pci_bridges                                     = {"84", "85", "86"};
+  nics[1].pci_bridges                                     = {"95", "96", "97"};
+  nics[2].pci_bridges                                     = {"a6", "a7", "a8"};
+  nics[3].pci_bridges                                     = {"b7", "b8", "b9"};
+  std::vector<std::size_t> assigned(4);
+  // As on g7e.48xlarge, two GPUs share the first two bridge hops with each NIC.
+  for (std::size_t i = 0; i < nics.size(); ++i) {
+    for (auto const* branch : {"gpu0", "gpu1"}) {
+      auto bridges      = nics[i].pci_bridges;
+      bridges.back()    = branch;
+      auto const chosen = choose_routed_nic(nics, static_cast<int>(i / 2), bridges, assigned);
+      REQUIRE(chosen == i);
+      ++assigned[*chosen];
+    }
+  }
+  CHECK(assigned == std::vector<std::size_t>{2, 2, 2, 2});
+  // No known PCI path: use the less loaded NIC on the same NUMA node.
+  assigned = {6, 3, 1, 0};
+  CHECK(choose_routed_nic(nics, 0, {}, assigned) == 1);
+  // A reported shared bridge must not outweigh known NUMA locality.
+  CHECK(choose_routed_nic(nics, 0, nics[3].pci_bridges, assigned) == 1);
+}
+
 TEST_CASE("parse_cpu_list handles the kernel's list syntax", "[net_topology]")
 {
   CHECK(parse_cpu_list("0-3,8,10-11\n") == std::vector<int>{0, 1, 2, 3, 8, 10, 11});

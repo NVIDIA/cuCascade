@@ -943,6 +943,7 @@ net::transport_options reactor_worker::transport_options() const
   o.iowq_max_unbound     = _cfg.iowq_max_unbound;
   o.iowq_max_bound       = _cfg.iowq_max_bound;
   o.iowq_cpus            = _r._iowq_cpus;
+  o.sq_thread_cpu        = _r._pinned_cpu;
   o.defer_flush          = _cfg.wait_mode == reactor_wait_mode::uring;
   o.keepalive_idle_s     = _cfg.keepalive_idle_s;
   o.keepalive_interval_s = _cfg.keepalive_interval_s;
@@ -951,6 +952,12 @@ net::transport_options reactor_worker::transport_options() const
   o.so_sndbuf            = _cfg.so_sndbuf;
   o.busy_poll_us         = _cfg.busy_poll_us;
   o.tcp_user_timeout_ms  = _cfg.tcp_user_timeout_ms;
+  if (_r._placement && _r._pool_index < _r._placement->nic_indices.size()) {
+    auto const i    = _r._placement->nic_indices[_r._pool_index];
+    auto const& nic = _r._placement->routed_nics[i];
+    o.source_ipv4   = nic.source_ipv4;
+    o.source_ipv6   = nic.source_ipv6;
+  }
   o.connect_timeout      = _cfg.connect_timeout;
   o.conn_max_age         = std::chrono::duration_cast<std::chrono::milliseconds>(_cfg.conn_max_age);
   auto const tls         = _cfg.effective_tls();
@@ -2194,11 +2201,16 @@ void rest_reactor::worker_loop(std::stop_token const& stop_token)
         _placement->plan,
         _pool_index,
         _config.raise_reactor_priority && !_features.scheduling && !_features.niceness);
-      _iowq_cpus = placed.iowq_cpus;
-      if (_pool_index == 0) {
+      _iowq_cpus  = placed.iowq_cpus;
+      _pinned_cpu = placed.pinned ? placed.cpu : -1;
+      if (_pool_index == 0 && _placement->routed_nics.empty()) {
         CUCASCADE_LOG_INFO("{}",
                            describe_rest_pool(_placement->plan, _placement->nic, placed.priority));
       }
+    }
+    if (_pool_index == 0 && _placement != nullptr && !_placement->routed_nics.empty()) {
+      CUCASCADE_LOG_INFO(
+        "rest: {} reactors; {}", _placement->plan.n_reactors, _placement->plan.reason);
     }
     _worker_node.store(current_worker_numa_node(), std::memory_order_relaxed);
     if (_affinity.device >= 0) CUCASCADE_CUDA_TRY(cudaSetDevice(_affinity.device));
