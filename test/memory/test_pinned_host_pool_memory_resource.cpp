@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "test_gpu_kernels.cuh"
 #include "utils/child_test_runner.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -43,14 +44,19 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 using cucascade::memory::pinned_host_pool_memory_resource;
+using cucascade::memory::pinned_host_pool_options;
 
 namespace {
 
@@ -228,6 +234,11 @@ TEST_CASE("CUDA initialization failure throws cuda_error", "[pinned_host_pool]")
     return;
   }
 
+  CHECK_THROWS_AS(
+    pinned_host_pool_memory_resource(
+      test_numa_node, pool_limit, pinned_host_pool_options{.accessing_devices = {-1}}),
+    cucascade::logic_error);
+
   try {
     pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
     FAIL("pool creation without a visible GPU did not throw");
@@ -363,10 +374,29 @@ TEST_CASE("Zero bytes on a default stream return nullptr", "[pinned_host_pool]")
 
 namespace {
 
+/// Owns `bytes` from `allocate_sync`, so the memory is freed on every exit path.
+class sync_allocation {
+ public:
+  sync_allocation(pinned_host_pool_memory_resource& pool, std::size_t bytes)
+    : _pool{pool}, _bytes{static_cast<std::uint8_t*>(pool.allocate_sync(bytes)), bytes}
+  {
+  }
+  ~sync_allocation() { _pool.deallocate_sync(_bytes.data(), _bytes.size()); }
+  sync_allocation(sync_allocation const&)            = delete;
+  sync_allocation& operator=(sync_allocation const&) = delete;
+
+  [[nodiscard]] std::span<std::uint8_t> bytes() const noexcept { return _bytes; }
+
+ private:
+  pinned_host_pool_memory_resource& _pool;
+  std::span<std::uint8_t> _bytes;
+};
+
 /// What one fresh thread observed in "Default streams work on a thread without a CUDA context".
 struct fresh_thread_result {
   std::exception_ptr failure;
   CUcontext before{};
+  CUcontext after_allocate{};
   CUcontext after{};
   int device{-1};
   bool intact{false};
@@ -386,6 +416,32 @@ void require_success(cudaError_t status, char const* what)
   if (status != cudaSuccess) {
     throw std::runtime_error{std::string{what} + " failed: " + cudaGetErrorName(status)};
   }
+}
+
+/// Checks the context immediately after each synchronous call on a fresh thread.
+void check_sync_calls_on_fresh_thread(pinned_host_pool_memory_resource& pool,
+                                      CUcontext expected_context)
+{
+  fresh_thread_result result;
+  std::thread{[&] {
+    try {
+      result.before = current_context();
+      {
+        sync_allocation const allocation{pool, mib};
+        result.after_allocate = current_context();
+        auto const bytes      = allocation.bytes();
+        result.intact         = host_fill_and_check(bytes.data(), bytes.size());
+      }
+      result.after = current_context();
+    } catch (...) {
+      result.failure = std::current_exception();
+    }
+  }}.join();
+  if (result.failure) { std::rethrow_exception(result.failure); }
+  CHECK(result.before == nullptr);
+  CHECK(result.after_allocate == expected_context);
+  CHECK(result.after == expected_context);
+  CHECK(result.intact);
 }
 
 }  // namespace
@@ -435,23 +491,17 @@ TEST_CASE("Default streams work on a thread without a CUDA context", "[pinned_ho
 
   {
     INFO("synchronous calls");
-    fresh_thread_result result;
-    std::thread{[&] {
-      try {
-        result.before   = current_context();
-        void* const ptr = pool.allocate_sync(mib);
-        result.intact   = host_fill_and_check(ptr, mib);
-        pool.deallocate_sync(ptr, mib);
-        (void)pool.used_bytes();
-        result.after = current_context();
-        require_success(cudaGetDevice(&result.device), "cudaGetDevice");
-      } catch (...) {
-        result.failure = std::current_exception();
-      }
-    }}.join();
-    check(result);
+    check_sync_calls_on_fresh_thread(pool, expected);
   }
   CHECK(pool.used_bytes() == 0);
+
+  {
+    INFO("synchronous calls of a pool with listed devices leave the thread without a context");
+    pinned_host_pool_memory_resource narrowed{
+      test_numa_node, pool_limit, pinned_host_pool_options{.accessing_devices = {0}}};
+    check_sync_calls_on_fresh_thread(narrowed, nullptr);
+    CHECK(narrowed.used_bytes() == 0);
+  }
 }
 
 TEST_CASE("Freed memory stays reserved", "[pinned_host_pool]")
@@ -1138,4 +1188,261 @@ TEST_CASE("Concurrent allocations contend cleanly at max_pool_bytes", "[pinned_h
   CHECK(oom_count.load(std::memory_order_relaxed) >= thread_count - (limit / slice));
   CHECK(pool.allocated_bytes() == 0);
   CHECK(pool.used_bytes() == 0);
+}
+
+namespace {
+
+/// Makes `device` the calling thread's current device for the guard's lifetime.
+class current_device_guard {
+ public:
+  explicit current_device_guard(int device)
+  {
+    REQUIRE(cudaGetDevice(&_previous) == cudaSuccess);
+    REQUIRE(cudaSetDevice(device) == cudaSuccess);
+  }
+  ~current_device_guard() { (void)cudaSetDevice(_previous); }
+  current_device_guard(current_device_guard const&)            = delete;
+  current_device_guard& operator=(current_device_guard const&) = delete;
+
+ private:
+  int _previous{};
+};
+
+[[nodiscard]] int visible_device_count()
+{
+  int device_count{};
+  REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
+  return device_count;
+}
+
+[[nodiscard]] pinned_host_pool_memory_resource make_pool_for(std::vector<int> devices)
+{
+  return pinned_host_pool_memory_resource{
+    test_numa_node, pool_limit, pinned_host_pool_options{.accessing_devices = std::move(devices)}};
+}
+
+[[nodiscard]] std::vector<int> listed(pinned_host_pool_memory_resource const& pool)
+{
+  auto const devices = pool.accessing_devices();
+  return {devices.begin(), devices.end()};
+}
+
+/// Bounds CUDA waits in the child and avoids reserving device memory for a second test GPU pool.
+[[nodiscard]] bool run_in_child_without_gpu_pool(char const* marker)
+{
+  using namespace std::chrono_literals;
+  return cucascade::test::run_in_child(marker, 60s, {{"CUCASCADE_TEST_GPU_POOL_BYTES", "0"}});
+}
+
+/// On `device`, the host writes a position-dependent pattern into pool memory, a kernel adds one
+/// to every byte, and the host checks the result.
+void require_kernel_access(pinned_host_pool_memory_resource& pool, int device)
+{
+  INFO("device " << device);
+  current_device_guard const guard{device};
+  test_stream stream;
+  sync_allocation const allocation{pool, mib};
+  auto const data    = allocation.bytes();
+  auto const pattern = [](std::size_t i) { return static_cast<std::uint8_t>(i * 7u); };
+  for (std::size_t i = 0; i < data.size(); ++i) {
+    data[i] = pattern(i);
+  }
+  REQUIRE(increment_bytes(data.data(), data.size(), stream.get()) == cudaSuccess);
+  stream.sync();
+  CHECK(std::ranges::all_of(std::views::iota(std::size_t{0}, data.size()), [&](std::size_t i) {
+    return data[i] == static_cast<std::uint8_t>(pattern(i) + 1u);
+  }));
+}
+
+}  // namespace
+
+TEST_CASE("accessing_devices defaults to every visible GPU", "[pinned_host_pool]")
+{
+  auto const device_count = visible_device_count();
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+  std::vector<int> expected(static_cast<std::size_t>(device_count));
+  std::iota(expected.begin(), expected.end(), 0);
+  CHECK(listed(pool) == expected);
+  for (int device = 0; device < device_count; ++device) {
+    INFO("device " << device);
+    CHECK(pool.is_accessible_from(device));
+  }
+}
+
+TEST_CASE("accessing_devices is sorted and de-duplicated", "[pinned_host_pool]")
+{
+  auto const last = visible_device_count() - 1;
+  CHECK(listed(make_pool_for({0, 0})) == std::vector<int>{0});
+  auto const expected = last == 0 ? std::vector<int>{0} : std::vector<int>{0, last};
+  CHECK(listed(make_pool_for({last, 0, last})) == expected);
+}
+
+TEST_CASE("Invalid device ids throw logic_error", "[pinned_host_pool]")
+{
+  auto const device_count = visible_device_count();
+  for (int const device : {-1, device_count, std::numeric_limits<int>::max()}) {
+    INFO("device " << device);
+    CHECK_THROWS_AS(make_pool_for({0, device}), cucascade::logic_error);
+  }
+
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+  CHECK_THROWS_AS((void)pool.is_accessible_from(-1), cucascade::logic_error);
+  CHECK_THROWS_AS((void)pool.is_accessible_from(device_count), cucascade::logic_error);
+}
+
+TEST_CASE("Allocate on a stream, kernel writes on it, sync, host reads", "[pinned_host_pool]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_STREAM_KERNEL_CHILD")) { return; }
+
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+  test_stream stream;
+  void* const ptr = pool.allocate(stream.ref(), mib, pool_alignment);
+  REQUIRE(cudaMemsetAsync(ptr, 0x41, mib, stream.get()) == cudaSuccess);
+  REQUIRE(increment_bytes(ptr, mib, stream.get()) == cudaSuccess);
+  stream.sync();
+  auto const* const data = static_cast<std::uint8_t const*>(ptr);
+  CHECK(std::all_of(data, data + mib, [](std::uint8_t b) { return b == 0x42; }));
+  pool.deallocate(stream.ref(), ptr, mib, pool_alignment);
+  stream.sync();
+}
+
+TEST_CASE("A kernel dereferences pool memory on each configured device", "[pinned_host_pool]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_DEVICE_KERNEL_CHILD")) { return; }
+
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+  for (int const device : pool.accessing_devices()) {
+    require_kernel_access(pool, device);
+  }
+  CHECK(pool.used_bytes() == 0);
+}
+
+// No test runs a kernel on an unlisted GPU: the resulting fault makes CUDA unusable in the process.
+TEST_CASE("A pool limited to GPUs other than device 0", "[pinned_host_pool][.multi-device]")
+{
+  auto const device_count = visible_device_count();
+  if (device_count < 2) { SKIP("needs at least two GPUs, found " << device_count); }
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_NARROW_KERNEL_CHILD")) { return; }
+
+  std::vector<int> devices(static_cast<std::size_t>(device_count - 1));
+  std::iota(devices.begin(), devices.end(), 1);
+  auto pool = make_pool_for(devices);
+  CHECK(listed(pool) == devices);
+  CHECK_FALSE(pool.is_accessible_from(0));
+  for (int const device : devices) {
+    CHECK(pool.is_accessible_from(device));
+    require_kernel_access(pool, device);
+  }
+
+  // The current device is 0 here, which the pool does not list.
+  current_device_guard const guard{0};
+  void* const ptr = pool.allocate_sync(mib);
+  CHECK(host_fill_and_check(ptr, mib));
+  pool.deallocate_sync(ptr, mib);
+  CHECK(pool.used_bytes() == 0);
+}
+
+// Runs in a child process without the test binary's GPU pool, so nothing has created device 0's
+// primary context before the test body, and the calling thread is in its default state (current
+// device 0, no active context).
+TEST_CASE("A pool without device 0 never creates a context on device 0",
+          "[pinned_host_pool][.multi-device]")
+{
+  auto const device_count = visible_device_count();
+  if (device_count < 2) { SKIP("needs at least two GPUs, found " << device_count); }
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_NO_DEVICE_0_CHILD")) { return; }
+
+  REQUIRE_FALSE(primary_context_active(0));
+  REQUIRE(current_context() == nullptr);
+  {
+    auto pool = make_pool_for({1});
+    CHECK_FALSE(primary_context_active(0));
+    CHECK(primary_context_active(1));
+    CHECK(current_context() == nullptr);
+
+    void* const ptr = pool.allocate_sync(mib);
+    CHECK(host_fill_and_check(ptr, mib));
+    pool.deallocate_sync(ptr, mib);
+    CHECK(current_context() == nullptr);
+
+    check_sync_calls_on_fresh_thread(pool, nullptr);
+    CHECK(pool.used_bytes() == 0);
+  }
+  CHECK_FALSE(primary_context_active(0));
+  CHECK(current_context() == nullptr);
+}
+
+// Runs in a child process without the test binary's GPU pool, which `cudaDeviceReset` would
+// invalidate.
+TEST_CASE("A pool built after cudaDeviceReset works", "[pinned_host_pool]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_RESET_CHILD")) { return; }
+
+  for (bool const listed_devices : {false, true}) {
+    INFO("listed devices: " << listed_devices);
+    auto const use_new_pool = [&] {
+      std::exception_ptr failure;
+      bool intact{};
+      std::size_t used_bytes{};
+      // A fresh thread has no context, so only the pool's own state can supply one.
+      std::thread{[&] {
+        try {
+          auto pool       = listed_devices ? make_pool_for({0})
+                                           : pinned_host_pool_memory_resource{test_numa_node, pool_limit};
+          void* const ptr = pool.allocate_sync(mib);
+          intact          = host_fill_and_check(ptr, mib);
+          pool.deallocate_sync(ptr, mib);
+          used_bytes = pool.used_bytes();
+        } catch (...) {
+          failure = std::current_exception();
+        }
+      }}.join();
+      if (failure) { std::rethrow_exception(failure); }
+      CHECK(intact);
+      CHECK(used_bytes == 0);
+    };
+    use_new_pool();
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    REQUIRE(cudaDeviceReset() == cudaSuccess);
+    use_new_pool();
+  }
+}
+
+TEST_CASE("An over-limit allocate_sync on a pool with listed devices throws out_of_memory",
+          "[pinned_host_pool]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_SYNC_LIMIT_CHILD")) { return; }
+
+  auto pool = make_pool_for({0});
+  CHECK_THROWS_AS(pool.allocate_sync(pool_limit + 1), rmm::out_of_memory);
+  CHECK(pool.allocated_bytes() == 0);
+  void* const ptr = pool.allocate_sync(mib);
+  pool.deallocate_sync(ptr, mib);
+  CHECK(pool.allocated_bytes() == 0);
+}
+
+TEST_CASE("is_accessible_from matches accessing_devices for every subset",
+          "[pinned_host_pool][.multi-device]")
+{
+  auto const device_count = visible_device_count();
+  if (device_count < 2) { SKIP("needs at least two GPUs, found " << device_count); }
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_SUBSET_KERNEL_CHILD")) { return; }
+
+  // Subsets of the first few devices keep the number of pools small on large machines.
+  int const subset_devices = std::min(device_count, 4);
+  for (unsigned mask = 1; mask < (1u << subset_devices); ++mask) {
+    std::vector<int> devices;
+    for (int device = 0; device < subset_devices; ++device) {
+      if ((mask >> device) & 1u) { devices.push_back(device); }
+    }
+    INFO("subset mask " << mask);
+    auto pool = make_pool_for(devices);
+    CHECK(listed(pool) == devices);
+    for (int device = 0; device < device_count; ++device) {
+      INFO("device " << device);
+      bool const expected = std::ranges::find(devices, device) != devices.end();
+      CHECK(pool.is_accessible_from(device) == expected);
+      if (expected) { require_kernel_access(pool, device); }
+    }
+  }
 }

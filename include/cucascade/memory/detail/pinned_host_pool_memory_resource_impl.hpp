@@ -19,18 +19,21 @@
 
 #include <cucascade/cuda/stream.hpp>
 
-#include <rmm/cuda_stream.hpp>
-
+#include <cuda.h>
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <type_traits>
+#include <vector>
 
 namespace cucascade {
 namespace memory {
+
+struct pinned_host_pool_options;
 
 namespace detail {
 
@@ -47,6 +50,32 @@ struct pool_deleter {
 using pool_handle = std::unique_ptr<std::remove_pointer_t<cudaMemPool_t>, pool_deleter>;
 
 /**
+ * @brief Releases one retain of a device's primary context; failures are logged, never thrown.
+ */
+struct primary_context_deleter {
+  CUdevice _device{};
+  void operator()(CUcontext context) const noexcept;
+};
+
+/**
+ * @brief Sole owner of one retain of a device's primary context.
+ */
+using primary_context_handle =
+  std::unique_ptr<std::remove_pointer_t<CUcontext>, primary_context_deleter>;
+
+/**
+ * @brief Destroys a `cudaStream_t`; failures are logged, never thrown.
+ */
+struct stream_deleter {
+  void operator()(cudaStream_t stream) const noexcept;
+};
+
+/**
+ * @brief Sole owner of one `cudaStream_t`.
+ */
+using stream_handle = std::unique_ptr<std::remove_pointer_t<cudaStream_t>, stream_deleter>;
+
+/**
  * @brief The shared state behind every copy of a `pinned_host_pool_memory_resource` handle.
  *
  * `pinned_host_pool_memory_resource` holds one `pinned_host_pool_memory_resource_impl` inside a
@@ -59,15 +88,19 @@ using pool_handle = std::unique_ptr<std::remove_pointer_t<cudaMemPool_t>, pool_d
 class pinned_host_pool_memory_resource_impl {
  public:
   /**
-   * @brief Validates the arguments, then creates the pool and the private stream.
+   * @brief Validates the arguments, then creates the pool, sets each visible device's access to
+   *        it, and creates the private stream on the lowest id in `accessing_devices()`.
    *
    * @param numa_node The NUMA node requested for the pool's memory; 0 or more.
    * @param max_pool_bytes The most bytes that may be allocated to callers at once; not 0.
+   * @param options The optional settings.
    * @throws cucascade::logic_error if an argument is invalid.
-   * @throws cucascade::cuda_error if CUDA cannot create the pool, give a visible device access to
-   *         it, or create the private stream, e.g., when no GPU is visible.
+   * @throws cucascade::cuda_error if CUDA cannot create the pool, set a device's access to it, or
+   *         create the private stream, e.g., when no GPU is visible.
    */
-  explicit pinned_host_pool_memory_resource_impl(int numa_node, std::size_t max_pool_bytes);
+  explicit pinned_host_pool_memory_resource_impl(int numa_node,
+                                                 std::size_t max_pool_bytes,
+                                                 pinned_host_pool_options const& options);
 
   ~pinned_host_pool_memory_resource_impl()                                            = default;
   pinned_host_pool_memory_resource_impl(pinned_host_pool_memory_resource_impl const&) = delete;
@@ -163,6 +196,26 @@ class pinned_host_pool_memory_resource_impl {
   [[nodiscard]] std::size_t used_bytes() const;
 
   /**
+   * @brief Returns the GPUs that may access the pool's memory.
+   *
+   * @return The resolved device ids, sorted and without duplicates.
+   */
+  [[nodiscard]] std::span<int const> accessing_devices() const noexcept
+  {
+    return _accessing_devices;
+  }
+
+  /**
+   * @brief Asks CUDA whether `device` currently has read-write access to the pool's memory.
+   *
+   * @param device A visible device id.
+   * @return `true` if CUDA reports read-write access for `device`.
+   * @throws cucascade::logic_error if `device` is not a visible device id.
+   * @throws cucascade::cuda_error if a CUDA query fails.
+   */
+  [[nodiscard]] bool is_accessible_from(int device) const;
+
+  /**
    * @brief Compares two implementation objects by identity.
    *
    * `::cuda::mr::shared_resource` calls this only for handles that hold different blocks, which
@@ -177,7 +230,7 @@ class pinned_host_pool_memory_resource_impl {
   }
 
   /**
-   * @brief Declares that every GPU visible at construction may access the pool's memory.
+   * @brief Declares that the GPUs in `accessing_devices()` may access the pool's memory.
    */
   friend constexpr void get_property(pinned_host_pool_memory_resource_impl const&,
                                      ::cuda::mr::device_accessible) noexcept
@@ -193,6 +246,20 @@ class pinned_host_pool_memory_resource_impl {
   }
 
  private:
+  struct validated_tag {};
+
+  /**
+   * @brief Validates every constructor rule that needs no CUDA query.
+   */
+  [[nodiscard]] static validated_tag validate_arguments(int numa_node,
+                                                        std::size_t max_pool_bytes,
+                                                        pinned_host_pool_options const& options);
+
+  pinned_host_pool_memory_resource_impl(validated_tag,
+                                        int numa_node,
+                                        std::size_t max_pool_bytes,
+                                        pinned_host_pool_options const& options);
+
   /**
    * @brief Returns the private stream as a `::cuda::stream_ref`.
    */
@@ -210,10 +277,27 @@ class pinned_host_pool_memory_resource_impl {
    */
   void release_bytes(std::size_t bytes) noexcept;
 
-  // Members are destroyed in reverse order: the private stream before the pool it allocates from.
+  /**
+   * @brief Allocates `bytes` from the pool on `stream`, whose bytes `reserve_bytes` has already
+   *        added to `allocated_bytes()`.
+   *
+   * Releases the reserved bytes if the allocation fails.
+   *
+   * @throws rmm::out_of_memory or rmm::bad_alloc on a CUDA failure.
+   */
+  [[nodiscard]] void* allocate_reserved(::cuda::stream_ref stream, std::size_t bytes);
+
+  // Members are destroyed in reverse order: the private stream, then the retained context it
+  // belongs to, then the pool it allocates from.
   std::size_t const _max_pool_bytes;
+  int const _visible_device_count;
+  // Whether the synchronous calls make the private context current only for the call, which is so
+  // only when the caller listed devices in `pinned_host_pool_options::accessing_devices`.
+  bool const _scoped_sync_calls;
+  std::vector<int> const _accessing_devices;
   pool_handle const _pool;
-  rmm::cuda_stream const _private_stream;
+  primary_context_handle const _private_context;  // `_private_stream`'s primary context.
+  stream_handle const _private_stream;
   std::atomic<std::size_t> _allocated_bytes{0};
 };
 
