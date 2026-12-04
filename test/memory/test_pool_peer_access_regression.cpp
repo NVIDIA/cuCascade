@@ -32,6 +32,7 @@
  */
 
 #include "test_gpu_kernels.cuh"
+#include "utils/hardware_requirements.hpp"
 #include "utils/range_test_utils.hpp"
 
 #include <cucascade/memory/common.hpp>
@@ -163,7 +164,9 @@ struct allocation_guard {
 
 void require_peer_devices()
 {
-  if (!has_peer_devices()) { SKIP("requires two CUDA devices with bidirectional peer capability"); }
+  if (!has_peer_devices()) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires two CUDA devices with bidirectional peer capability");
+  }
 }
 
 /** @brief Ordinary peer access of devices 0 and 1, indexed by the accessing device. */
