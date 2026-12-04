@@ -30,9 +30,32 @@ Lint runs first for copied PRs and merge groups. Copied PRs build and test CUDA 
 with stable RAPIDS and CUDA 13 with nightly RAPIDS. Merge groups build and test all
 four configurations; `main` builds all four to refresh the shared compiler cache.
 For copied-PR and merge-group runs, the GPU test matrix starts after all builds succeed.
-Tests use the single-GPU `linux-amd64-gpu-t4-latest-1` runners; green CI does not
-establish multi-GPU coverage.
+The regular test matrix uses single-GPU `linux-amd64-gpu-t4-latest-1` runners.
 The required `check` job succeeds only when lint, build, and test jobs all succeed.
+
+## Multi-GPU qualification
+
+Merge groups also run `multi-gpu-test` on `linux-amd64-gpu-t4-latest-2`, using the
+existing CUDA 13 stable build artifact after all builds succeed. The job runs
+`[multi-device]` in the core, cuDF, and topology test executables with
+`CUCASCADE_REQUIRE_HARDWARE=1`, which turns tests that would skip for missing
+hardware into failures. An empty selection (which Catch2 reports as an error), process failure, or timeout also fails
+the job.
+
+This qualification job is initially outside the required `check`. A green `check`
+does not establish multi-GPU coverage until qualification is complete and the job
+is added to that summary. Inspect the separate job and its diagnostics artifact,
+when available.
+
+To reproduce locally on a multi-GPU machine after building:
+
+```bash
+CUCASCADE_REQUIRE_HARDWARE=1 ./build/release/test/cucascade_tests "[multi-device]"
+```
+
+JUnit reports are written under `build/release/multi-gpu-results/` in CI. Each
+executable is limited to five minutes; the CI test step has a separate timeout so
+diagnostics can upload before the job's overall timeout.
 
 ## Enter the merge queue
 

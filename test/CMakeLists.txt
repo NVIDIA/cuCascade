@@ -30,8 +30,10 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     cucascade_tests
     # Memory tests
     memory/test_fixed_size_host_memory_resource.cpp
+    memory/test_fixed_size_host_memory_resource_reservation_reuse.cpp
     memory/test_numa_affinity.cpp
     memory/test_memory_reservation_manager.cpp
+    memory/test_notification_channel.cpp
     memory/test_pool_peer_access.cpp
     memory/test_pool_peer_access_regression.cpp
     memory/test_reservation_aware_resource_adaptor.cpp
@@ -41,8 +43,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     # Data tests
     data/test_data_repository.cpp
     data/test_data_repository_manager.cpp
-    data/test_disk_io_backend.cpp
-    data/test_io_worker.cpp
+    data/test_disk_memory_space.cpp
     # Logging tests
     log/test_logging.cpp
     log/test_logging_pruned.cpp
@@ -98,6 +99,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     io/test_object_identity.cpp
     io/test_scan_cache.cpp
     io/test_semi_future_callback.cpp
+    io/test_null_stream_ptds.cpp
     io/test_templated_ioctx.cpp
     io/test_thread_pool_construction.cpp
     io/test_tiered_queue.cpp
@@ -114,6 +116,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     io/rest/test_rest_pool_plan.cpp
     io/rest/test_rest_read_robustness.cpp
     io/rest/test_rest_validation_tag.cpp
+    io/rest/test_rest_write_unimplemented.cpp
     io/rest/test_shared_byte_span.cpp
     io/rest/s3/test_sigv4.cpp
     io/rest/s3/test_sigv4_authorizer.cpp
@@ -121,6 +124,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     io/rest/net/test_net_dns.cpp
     io/rest/net/test_net_transport.cpp
     io/uring/test_uring_readv.cpp
+    io/uring/test_uring_write.cpp
     # Utils
     # Replaces the global operator new for the whole test binary
     utils/allocation_counter.cpp
@@ -131,6 +135,10 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     cucascade_io_tests
     PRIVATE io/rest/test_rest_reactor.cpp io/rest/test_rest_ioctx_contracts.cpp
             io/test_io_request.cpp)
+  # A PTDS-built caller must still get legacy null-stream I/O ordering.
+  set_source_files_properties(
+    io/test_null_stream_ptds.cpp PROPERTIES COMPILE_DEFINITIONS
+                                            CUDA_API_PER_THREAD_DEFAULT_STREAM)
   # Tests of the io_uring REST transport modules.
   include(${CMAKE_CURRENT_SOURCE_DIR}/io/tls/tests.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/io/rest/http/tests.cmake)
@@ -138,6 +146,15 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
   # them from src/.
   target_include_directories(cucascade_io_tests
                              PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+  # The cuFile backend exists only when cufile.h was found
+  # (CUCASCADE_HAS_CUFILE); see src/io/CMakeLists.txt.  It does not depend on
+  # cudf.
+  if(CUCASCADE_CUFILE_INCLUDE_DIR)
+    target_sources(
+      cucascade_io_tests PRIVATE io/cufile/test_cufile_api_optional.cpp
+                                 io/cufile/test_cufile_ioctx.cpp)
+  endif()
 
   set_target_properties(cucascade_io_tests PROPERTIES CUDA_STANDARD 20
                                                       CUDA_STANDARD_REQUIRED ON)
@@ -164,6 +181,8 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     data/test_data_batch.cpp
     data/test_data_representation.cpp
     data/test_disk_host_converters.cpp
+    data/test_disk_io_context.cpp
+    data/test_disk_randomized.cpp
     data/test_gpu_disk_converters.cpp
     data/test_representation_converter.cpp
     cudf/test_gpu_to_gpu_converter.cpp
@@ -180,7 +199,8 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
               cudf/test_cache_read_arbitration.cpp
               cudf/test_datasource_read_lifetime.cpp
               cudf/test_dispose_eviction.cpp
-              cudf/test_explicit_eviction.cpp)
+              cudf/test_explicit_eviction.cpp
+              cudf/test_write_cache_invalidation.cpp)
   endif()
 
   set_target_properties(cucascade_cudf_tests
@@ -188,8 +208,12 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
 
   # Set include directories
   target_include_directories(
-    cucascade_cudf_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/utils)
+    cucascade_cudf_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/utils
+            # Tests of src-private helpers (cudf/disk_io.hpp) include them from
+            # src/.
+            ${PROJECT_SOURCE_DIR}/src)
 
   # Link dependencies
   target_link_libraries(
@@ -204,15 +228,20 @@ endif()
 # Create topology discovery test executable
 add_executable(
   cucascade_topology_discovery_tests
-  memory/test_topology_discovery.cpp memory/test_net_topology.cpp
+  memory/test_path_storage.cpp memory/test_topology_discovery.cpp
+  memory/test_net_topology.cpp memory/test_gds_setup.cpp
   memory/test_cpu_constraints.cpp unittest_topology_discovery.cpp)
 set_target_properties(cucascade_topology_discovery_tests
                       PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
 
 # Set include directories
 target_include_directories(
-  cucascade_topology_discovery_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-                                             ${CMAKE_CURRENT_SOURCE_DIR}/utils)
+  cucascade_topology_discovery_tests
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+          ${CMAKE_CURRENT_SOURCE_DIR}/utils
+          # Tests of src-private helpers (memory/detail/...) include them from
+          # src/.
+          ${PROJECT_SOURCE_DIR}/src)
 
 # Link dependencies
 target_link_libraries(
@@ -308,3 +337,13 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
     cucascade_topology_discovery_static_has_no_cuda_driver_dependency
     cucascade_topology_discovery_link_probe)
 endif()
+
+# Check that the install consumer script refuses work directories that would
+# make it delete the wrong tree.
+add_test(
+  NAME cucascade_install_consumer_refuses_unsafe_paths
+  COMMAND
+    ${CMAKE_COMMAND}
+    "-DRUN_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/install_consumer/run.cmake"
+    "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/install_consumer_paths" -P
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_install_consumer_paths.cmake")

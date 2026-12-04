@@ -90,8 +90,8 @@ std::size_t fixed_size_host_memory_resource::get_total_reserved_bytes() const no
 {
   std::lock_guard<std::mutex> lock(_mutex);
   std::size_t total = 0;
-  for (const auto& [res, tracker] : _active_reservations) {
-    total += static_cast<std::size_t>(std::max(int64_t{0}, res->size()));
+  for (const auto& [uuid, tracker] : _active_reservations) {
+    total += static_cast<std::size_t>(std::max(int64_t{0}, tracker.arena->size()));
   }
   return total;
 }
@@ -127,19 +127,22 @@ fixed_size_host_memory_resource::allocate_multiple_blocks(std::size_t total_byte
       throw std::runtime_error("cannot make allocation with other reservation type");
     }
   }
-  auto buffers = allocate_multiple_blocks_internal(total_bytes, h_reservation_slot);
+  auto const reservation_uuid =
+    h_reservation_slot ? h_reservation_slot->uuid() : no_reservation_uuid;
+
+  auto buffers = allocate_multiple_blocks_internal(total_bytes, reservation_uuid);
   try {
     return multiple_blocks_allocation::create(std::move(buffers), *this, res);
   } catch (...) {
     // create() takes the blocks only once it cannot fail, so they are still ours here (the
     // wrapper's allocation threw): give them back with their byte and reservation accounting.
-    return_allocated_chunks(buffers, h_reservation_slot);
+    return_allocated_chunks(buffers, reservation_uuid);
     throw;
   }
 }
 
 std::vector<std::byte*> fixed_size_host_memory_resource::allocate_multiple_blocks_internal(
-  std::size_t total_bytes, chunked_reserved_area* h_reservation_slot)
+  std::size_t total_bytes, std::size_t reservation_uuid)
 {
   CUCASCADE_FUNC_RANGE();
 
@@ -150,13 +153,13 @@ std::vector<std::byte*> fixed_size_host_memory_resource::allocate_multiple_block
   std::size_t upstream_tracked_bytes = total_bytes;
   allocation_tracker* tracker        = nullptr;
   std::lock_guard<std::mutex> lock(_mutex);
-  if (h_reservation_slot) {
-    auto iter = _active_reservations.find(h_reservation_slot);
+  if (reservation_uuid != no_reservation_uuid) {
+    auto iter = _active_reservations.find(reservation_uuid);
     if (iter == _active_reservations.end()) {
       throw std::runtime_error("reservation has been freed already");
     }
     tracker               = std::addressof(iter->second);
-    auto reservation_size = static_cast<int64_t>(h_reservation_slot->size());
+    auto reservation_size = static_cast<int64_t>(tracker->arena->size());
     int64_t pre_allocation_size =
       tracker->allocated_bytes.fetch_add(static_cast<int64_t>(total_bytes));
     int64_t post_allocation_size = pre_allocation_size + static_cast<int64_t>(total_bytes);
@@ -275,7 +278,7 @@ bool fixed_size_host_memory_resource::grow_reservation_by(reserved_arena& arena,
   // Bytes allocated past the end of the reservation are already charged to _allocated_bytes;
   // growing the reservation over them must not charge them again.
   std::size_t already_charged = 0;
-  auto iter                   = _active_reservations.find(h_reservation_slot);
+  auto iter                   = _active_reservations.find(h_reservation_slot->uuid());
   assert(iter != _active_reservations.end());
   auto const over = iter->second.allocated_bytes.load() - arena.size();
   if (over > 0) { already_charged = std::min(bytes, static_cast<std::size_t>(over)); }
@@ -292,7 +295,7 @@ void fixed_size_host_memory_resource::shrink_reservation_to_fit(reserved_arena& 
   auto* h_reservation_slot = dynamic_cast<chunked_reserved_area*>(&arena);
   assert(h_reservation_slot);
   std::lock_guard lock(_mutex);
-  auto iter = _active_reservations.find(h_reservation_slot);
+  auto iter = _active_reservations.find(h_reservation_slot->uuid());
   assert(iter != _active_reservations.end());
   auto& tracker = iter->second;
   auto current  = std::max(int64_t{0}, tracker.allocated_bytes.load());
@@ -419,7 +422,7 @@ void fixed_size_host_memory_resource::add_pool(void* large_allocation) noexcept
 void fixed_size_host_memory_resource::register_reservation(chunked_reserved_area* res)
 {
   std::lock_guard lock(_mutex);
-  [[maybe_unused]] auto r = _active_reservations.insert(std::make_pair(res, res->uuid()));
+  [[maybe_unused]] auto r = _active_reservations.try_emplace(res->uuid(), res);
   assert(r.second && "insertion failed");
 }
 
@@ -428,7 +431,7 @@ void fixed_size_host_memory_resource::release_reservation(chunked_reserved_area*
   if (!arena) return;
 
   std::lock_guard guard(_mutex);
-  auto iter = _active_reservations.find(arena);
+  auto iter = _active_reservations.find(arena->uuid());
   if (iter == _active_reservations.end()) {
     throw std::runtime_error("reservation was not registered or already freed");
   }
@@ -447,19 +450,22 @@ void fixed_size_host_memory_resource::return_blocks(std::span<std::byte* const> 
   if (blocks.empty()) { return; }
   // A pointer dynamic_cast neither throws nor allocates.
   auto* arena = res != nullptr ? dynamic_cast<chunked_reserved_area*>(res->_arena.get()) : nullptr;
-  return_allocated_chunks(blocks, arena);
+  return_allocated_chunks(blocks, arena != nullptr ? arena->uuid() : no_reservation_uuid);
 }
 
 void fixed_size_host_memory_resource::return_allocated_chunks(std::span<std::byte* const> chunks,
-                                                              chunked_reserved_area* arena) noexcept
+                                                              std::size_t reservation_uuid) noexcept
 {
   size_t reclaimed_bytes = chunks.size() * _block_size;
   std::lock_guard lock(_mutex);
-  auto const iter =
-    arena != nullptr ? _active_reservations.find(arena) : _active_reservations.end();
+  // Credit the reservation the chunks were allocated under if it is still registered; once it is
+  // released, the chunks go back to the pool as unreserved.
+  auto const iter = reservation_uuid != no_reservation_uuid
+                      ? _active_reservations.find(reservation_uuid)
+                      : _active_reservations.end();
   if (iter != _active_reservations.end()) {
     auto& tracker         = iter->second;
-    auto reservation_size = static_cast<int64_t>(arena->size());
+    auto reservation_size = static_cast<int64_t>(tracker.arena->size());
     int64_t pre_reclaimation_size =
       tracker.allocated_bytes.fetch_sub(static_cast<int64_t>(reclaimed_bytes));
     int64_t post_reclaimation_size = pre_reclaimation_size - static_cast<int64_t>(reclaimed_bytes);
