@@ -22,7 +22,8 @@
 /// post-handshake decision (kTLS prefer / require / disable, RX-only refusal, user-space
 /// fallback) over fake sessions and a fake kernel install, so the kTLS logic is covered on hosts
 /// without tls.ko, and the generic exchange with a request body (fixed iovecs, a generator,
-/// `Expect: 100-continue`) against a loopback echo server, plus a chunked buffered response.
+/// `Expect: 100-continue`) against a local echo server, plus a chunked buffered response and
+/// source address selection.
 
 #include "io/rest/errc.hpp"
 #include "io/rest/net/tls_stream.hpp"
@@ -33,6 +34,8 @@
 
 #include <arpa/inet.h>
 #include <catch2/catch_all.hpp>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -236,19 +239,37 @@ net::tls_support::setup_result finish_with(tls::ktls_mode mode,
   return r;
 }
 
-// ---- loopback echo server ---------------------------------------------------------------------
+// ---- local echo server ------------------------------------------------------------------------
+
+std::optional<std::string> local_non_loopback_ipv4()
+{
+  ifaddrs* list = nullptr;
+  REQUIRE(::getifaddrs(&list) == 0);
+  std::unique_ptr<ifaddrs, decltype(&::freeifaddrs)> const guard{list, &::freeifaddrs};
+  for (auto* iface = list; iface != nullptr; iface = iface->ifa_next) {
+    if (iface->ifa_addr == nullptr || iface->ifa_addr->sa_family != AF_INET ||
+        (iface->ifa_flags & (IFF_UP | IFF_LOOPBACK)) != IFF_UP) {
+      continue;
+    }
+    auto const& addr = reinterpret_cast<sockaddr_in const&>(*iface->ifa_addr).sin_addr;
+    if ((ntohl(addr.s_addr) >> 24) == 127 || addr.s_addr == htonl(INADDR_ANY)) { continue; }
+    char text[INET_ADDRSTRLEN]{};
+    if (::inet_ntop(AF_INET, &addr, text, sizeof text) != nullptr) { return text; }
+  }
+  return std::nullopt;
+}
 
 /// Answers every request with `200 OK` and its body echoed (Content-Length); sends
 /// `100 Continue` first when the request asks for it.  Keep-alive.
 class echo_server {
  public:
-  echo_server()
+  explicit echo_server(std::string address = "127.0.0.1") : _address(std::move(address))
   {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    REQUIRE(::inet_pton(AF_INET, _address.c_str(), &addr.sin_addr) == 1);
     _fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     REQUIRE(_fd >= 0);
-    sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     REQUIRE(::bind(_fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0);
     REQUIRE(::listen(_fd, 16) == 0);
     socklen_t len = sizeof addr;
@@ -274,9 +295,14 @@ class echo_server {
 
   [[nodiscard]] std::string url(std::string_view path = "/echo") const
   {
-    return "http://127.0.0.1:" + std::to_string(_port) + std::string(path);
+    return "http://" + _address + ":" + std::to_string(_port) + std::string(path);
   }
   [[nodiscard]] std::size_t continues() const noexcept { return _continues.load(); }
+  [[nodiscard]] std::string last_peer()
+  {
+    std::lock_guard lock{_mutex};
+    return _last_peer;
+  }
   /// The head (request line and fields) of the last request received.
   [[nodiscard]] std::string last_head()
   {
@@ -295,12 +321,17 @@ class echo_server {
   void accept_loop()
   {
     while (!_stop) {
-      int const conn = ::accept4(_fd, nullptr, nullptr, SOCK_CLOEXEC);
+      sockaddr_in peer{};
+      socklen_t len  = sizeof peer;
+      int const conn = ::accept4(_fd, reinterpret_cast<sockaddr*>(&peer), &len, SOCK_CLOEXEC);
       if (conn < 0) {
         if (errno == EINTR) { continue; }
         return;
       }
+      char text[INET_ADDRSTRLEN]{};
+      (void)::inet_ntop(AF_INET, &peer.sin_addr, text, sizeof text);
       std::lock_guard lock{_mutex};
+      _last_peer = text;
       _open.push_back(conn);
       _connections.emplace_back([this, conn] { serve(conn); });
     }
@@ -377,6 +408,7 @@ class echo_server {
     }
   }
 
+  std::string _address;
   int _fd{-1};
   std::uint16_t _port{0};
   std::atomic<bool> _stop{false};
@@ -385,6 +417,7 @@ class echo_server {
   std::string _canned;
   std::chrono::milliseconds _canned_delay{};
   std::string _last_head;
+  std::string _last_peer;
   std::vector<int> _open;
   std::vector<std::thread> _connections;
   std::thread _thread;
@@ -611,6 +644,75 @@ TEST_CASE("net: after the handshake kTLS is installed, refused or replaced by us
     CHECK(s.exports == 0);
     net::tls_stream::destroy(r.stream);
   }
+}
+
+TEST_CASE("net: a configured source is bound for non-loopback TCP destinations",
+          "[rest][net][transport][source]")
+{
+  auto const dest = local_non_loopback_ipv4();
+  if (!dest) { SKIP("no non-loopback IPv4 address"); }
+  echo_server server{*dest};
+  net::transport_options opts;
+  opts.max_connections = 1;
+  opts.queue_depth     = 8;
+  net::exchange x;
+  x.url                   = server.url();
+  auto const default_peer = *dest;
+  auto expected_peer      = default_peer;
+  bool expect_failure     = false;
+  SECTION("unconfigured: the kernel chooses the source") {}
+  SECTION("IPv4: the peer sees the selected address instead of the default")
+  {
+    // Linux routes the local destination over lo, where 127/8 is available without adding an
+    // interface address. This gives a distinct source even on a single-NIC host.
+    opts.source_ipv4 = "127.0.0.2";
+    expected_peer    = opts.source_ipv4;
+  }
+  SECTION("IPv4-mapped IPv6 also uses the IPv4 source")
+  {
+    int const fd = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { SKIP("no IPv6 sockets"); }
+    ::close(fd);
+    auto const port  = net::parse_url(x.url).port;
+    x.url            = "http://[::ffff:" + *dest + "]:" + std::to_string(port) + "/echo";
+    opts.source_ipv4 = "127.0.0.2";
+    expected_peer    = opts.source_ipv4;
+  }
+  SECTION("no matching source family: fail instead of following the default route")
+  {
+    opts.source_ipv6 = "::1";
+    expect_failure   = true;
+  }
+  SECTION("a wildcard is not a source address")
+  {
+    opts.source_ipv4 = "0.0.0.0";
+    expect_failure   = true;
+  }
+  net::uring_transport t{opts, net::transport_services{}};
+  auto const r = run_exchange(t, std::move(x));
+  if (expect_failure) {
+    CHECK(r.ec == make_error_code(rest::errc::connect_failed));
+    CHECK(t.counters().connect_failures == 1);
+    CHECK(t.counters().connects == 0);
+  } else {
+    REQUIRE_FALSE(r.ec);
+    CHECK(r.meta.status == 200);
+    CHECK(server.last_peer() == expected_peer);
+  }
+}
+
+TEST_CASE("net: source binding leaves loopback routing alone", "[rest][net][transport][source]")
+{
+  echo_server server{"127.0.0.2"};
+  net::transport_options opts;
+  opts.max_connections = 1;
+  opts.queue_depth     = 8;
+  opts.source_ipv4     = "127.0.0.3";
+  net::uring_transport t{opts, net::transport_services{}};
+  auto const r = run_exchange(t, net::exchange{.url = server.url()});
+  REQUIRE_FALSE(r.ec);
+  CHECK(r.meta.status == 200);
+  CHECK(server.last_peer() == "127.0.0.1");
 }
 
 TEST_CASE("net: exchanges send request bodies (iovecs, generator, 100-continue)",

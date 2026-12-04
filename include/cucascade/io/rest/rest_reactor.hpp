@@ -612,6 +612,8 @@ class rest_reactor {
   std::shared_ptr<detail::pool_placement const> _placement;
   // io-wq affinity of the worker's ring, set by the placement (empty = inherit).
   std::vector<int> _iowq_cpus;
+  // The NIC IRQ CPU the worker is pinned to (-1 = unpinned); also binds an SQPOLL thread.
+  int _pinned_cpu{-1};
   reactor_affinity _affinity;
   std::atomic<int> _worker_node{-1};
   reactor_thread_features _features;

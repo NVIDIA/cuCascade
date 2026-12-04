@@ -228,6 +228,10 @@ struct config {
   /// Egress interface whose queue IRQs size and place the reactor pool when
   /// @c io_config::rest_n_reactors is 0; empty = the default route's interface.
   std::string interface{};
+  /// Bind GPU reactors' TCP sockets to a PCIe/NUMA-local NIC's source address. The host must
+  /// already route that source through the selected NIC. A nonempty @c interface retains legacy
+  /// placement-only behavior and takes precedence.
+  bool topology_nic_binding{false};
   /// Pin reactors to the NIC's IRQ CPUs when the IRQs are steered to a strict subset of the NIC
   /// node's cores.  Pinning alone leaves the reactors' scheduling class and nice value as
   /// inherited; see @c raise_reactor_priority.

@@ -332,6 +332,20 @@ uring_transport::uring_transport(transport_options opts, transport_services serv
   if (_opts.max_connections == 0) {
     throw std::invalid_argument("rest transport: max_connections must be > 0");
   }
+  // A missing or invalid source stays AF_UNSPEC. Do not bind a wildcard address: that
+  // would silently route through the default interface instead of this worker's interface.
+  if (::inet_pton(AF_INET, _opts.source_ipv4.c_str(), &_source_ipv4.sin_addr) == 1) {
+    auto const addr = ntohl(_source_ipv4.sin_addr.s_addr);
+    if (addr != INADDR_ANY && addr != INADDR_BROADCAST && !IN_MULTICAST(addr)) {
+      _source_ipv4.sin_family = AF_INET;
+    }
+  }
+  if (::inet_pton(AF_INET6, _opts.source_ipv6.c_str(), &_source_ipv6.sin6_addr) == 1 &&
+      !IN6_IS_ADDR_UNSPECIFIED(&_source_ipv6.sin6_addr) &&
+      !IN6_IS_ADDR_MULTICAST(&_source_ipv6.sin6_addr) &&
+      !IN6_IS_ADDR_V4MAPPED(&_source_ipv6.sin6_addr)) {
+    _source_ipv6.sin6_family = AF_INET6;
+  }
   _opts.queue_depth = std::max(_opts.queue_depth, 2 * _opts.max_connections);
   _slots.reserve(_opts.max_connections);
   for (std::size_t i = 0; i < _opts.max_connections; ++i) {
@@ -341,6 +355,11 @@ uring_transport::uring_transport(transport_options opts, transport_services serv
   if (_opts.sqpoll) {
     params.flags |= IORING_SETUP_SQPOLL;
     params.sq_thread_idle = 10;
+    // Keep the SQ poller on the reactor's NIC IRQ CPU rather than wherever the kernel puts it.
+    if (_opts.sq_thread_cpu >= 0 && _opts.sq_thread_cpu < CPU_SETSIZE) {
+      params.flags |= IORING_SETUP_SQ_AFF;
+      params.sq_thread_cpu = static_cast<unsigned>(_opts.sq_thread_cpu);
+    }
   }
   if (_opts.single_issuer || _opts.defer_taskrun) { params.flags |= IORING_SETUP_SINGLE_ISSUER; }
   if (_opts.single_issuer && !_opts.sqpoll && !_opts.defer_taskrun) {
@@ -852,16 +871,71 @@ void uring_transport::start_connect(std::size_t index)
   open_socket(index);
 }
 
+bool uring_transport::select_source(sockaddr_storage const& remote,
+                                    sockaddr_storage& local) const noexcept
+{
+  if (_opts.source_ipv4.empty() && _opts.source_ipv6.empty()) { return true; }
+
+  in_addr ipv4{};
+  if (remote.ss_family == AF_INET6) {
+    auto const& addr = reinterpret_cast<sockaddr_in6 const&>(remote).sin6_addr;
+    if (IN6_IS_ADDR_LOOPBACK(&addr)) { return true; }
+    if (!IN6_IS_ADDR_V4MAPPED(&addr)) {
+      if (_source_ipv6.sin6_family == AF_UNSPEC) { return false; }
+      reinterpret_cast<sockaddr_in6&>(local) = _source_ipv6;
+      return true;
+    }
+    // An IPv4-mapped destination uses IPv4 routing on an AF_INET6 socket.
+    std::memcpy(&ipv4, addr.s6_addr + 12, sizeof(ipv4));
+  } else if (remote.ss_family == AF_INET) {
+    ipv4 = reinterpret_cast<sockaddr_in const&>(remote).sin_addr;
+  } else {
+    return false;
+  }
+  if ((ntohl(ipv4.s_addr) >> 24) == 127) { return true; }
+  if (_source_ipv4.sin_family == AF_UNSPEC) { return false; }
+  if (remote.ss_family == AF_INET6) {
+    auto& addr                 = reinterpret_cast<sockaddr_in6&>(local);
+    addr.sin6_family           = AF_INET6;
+    addr.sin6_addr.s6_addr[10] = addr.sin6_addr.s6_addr[11] = 0xff;
+    std::memcpy(addr.sin6_addr.s6_addr + 12, &_source_ipv4.sin_addr, sizeof(in_addr));
+  } else {
+    reinterpret_cast<sockaddr_in&>(local) = _source_ipv4;
+  }
+  return true;
+}
+
 void uring_transport::open_socket(std::size_t index)
 {
-  auto& c = *_slots[index];
-  c.fd    = ::socket(c.addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (c.fd < 0) {
+  auto& c   = *_slots[index];
+  auto fail = [&] {
+    // A source failure is worker-local: do not bench the address in the shared DNS resolver.
     ++_ctr.connect_failures;
     finish(index, make_error_code(errc::connect_failed));
+  };
+  sockaddr_storage local{};
+  if (!select_source(c.addr, local)) {
+    fail();
+    return;
+  }
+  c.fd = ::socket(c.addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (c.fd < 0) {
+    fail();
     return;
   }
   int one = 1;
+  if (auto const len = sockaddr_length(local); len != 0) {
+#ifdef IP_BIND_ADDRESS_NO_PORT
+    // Linux exposes this at IPPROTO_IP for both socket families. Defer port allocation to
+    // connect so the same source port can be shared across different destination tuples.
+    // On older kernels bind(port=0) still allocates an ephemeral port safely.
+    (void)::setsockopt(c.fd, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, &one, sizeof(one));
+#endif
+    if (::bind(c.fd, reinterpret_cast<sockaddr*>(&local), len) != 0) {
+      fail();
+      return;
+    }
+  }
   (void)::setsockopt(c.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   (void)::setsockopt(c.fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
   (void)::setsockopt(c.fd, IPPROTO_TCP, TCP_KEEPIDLE, &_opts.keepalive_idle_s, sizeof(int));
