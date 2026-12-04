@@ -34,6 +34,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     memory/test_numa_affinity.cpp
     memory/test_memory_reservation_manager.cpp
     memory/test_notification_channel.cpp
+    memory/test_pinned_host_pool_memory_resource.cpp
     memory/test_pool_peer_access.cpp
     memory/test_pool_peer_access_regression.cpp
     memory/test_reservation_aware_resource_adaptor.cpp

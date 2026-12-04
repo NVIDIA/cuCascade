@@ -109,7 +109,7 @@ class scoped_test_environment {
 class child_test_runner {
  public:
   child_test_runner(std::string const& test_name,
-                    std::initializer_list<environment_override> overrides)
+                    std::vector<environment_override> const& overrides)
     : _log(std::tmpfile(), &std::fclose)
   {
     if (!_log) { throw std::system_error(errno, std::generic_category(), "creating child log"); }
@@ -201,7 +201,7 @@ class child_test_runner {
   }
 
   static std::vector<std::string> child_environment(
-    std::initializer_list<environment_override> overrides)
+    std::vector<environment_override> const& overrides)
   {
     std::vector<std::string> result;
     for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
@@ -261,17 +261,21 @@ inline std::string describe_exit_status(int status)
   return "wait status " + std::to_string(status);
 }
 
-/// Runs the current test case in a child that sees @p marker set to "1".
+/// Runs the current test case in a child that sees @p marker set to "1" and
+/// the extra @p overrides applied.
 /// In the parent it waits for the child, asserts that it passed and returns
 /// true so the caller returns; in the child (marker already "1") it returns
 /// false and the caller runs the test body.
-inline bool run_in_child(char const* marker, std::chrono::milliseconds timeout)
+inline bool run_in_child(char const* marker,
+                         std::chrono::milliseconds timeout,
+                         std::initializer_list<environment_override> overrides = {})
 {
   if (auto const* value = std::getenv(marker); value != nullptr && std::string_view{value} == "1") {
     return false;
   }
-  child_test_runner child{Catch::getResultCapture().getCurrentTestName(),
-                          {{marker, std::string{"1"}}}};
+  std::vector<environment_override> environment{{marker, std::string{"1"}}};
+  environment.insert(environment.end(), overrides.begin(), overrides.end());
+  child_test_runner child{Catch::getResultCapture().getCurrentTestName(), environment};
   bool const finished = child.wait_for(timeout);
   if (!finished) { child.stop(); }
   INFO(child.output());

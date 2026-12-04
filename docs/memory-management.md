@@ -20,6 +20,14 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Block-Based Allocation](#block-based-allocation)
   - [Pool Expansion](#pool-expansion)
   - [Multi-Block Allocations](#multi-block-allocations)
+- [Pinned Host Pool](#pinned-host-pool)
+  - [Backing and Configuration](#backing-and-configuration)
+  - [Byte Limit](#byte-limit)
+  - [Allocation Rules](#allocation-rules)
+  - [Stream-Ordering and Host-Access Contract](#stream-ordering-and-host-access-contract)
+  - [Errors](#errors)
+  - [Lifetime](#lifetime)
+  - [Guarantees](#guarantees)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -366,6 +374,100 @@ for (size_t i = 0; i < alloc->size(); i++) {
 
 ---
 
+## Pinned Host Pool
+
+**File**: `include/cucascade/memory/pinned_host_pool_memory_resource.hpp`
+
+`pinned_host_pool_memory_resource` is a pinned, stream-ordered host memory resource that serves contiguous allocations up to a configured byte limit. It is built to be installed as cudf's pinned host memory provider. It is part of the cudf-free core and is not yet used by `memory_space`.
+
+### Backing and Configuration
+
+The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the resource creates and owns directly through the CUDA runtime. The CUDA driver manages page placement and reuse. Freed memory stays reserved in the pool for reuse; it is returned to the operating system when the pool is destroyed and no allocations from it remain outstanding. Every GPU visible at construction is given access to the pool, and the host may access it directly.
+
+| Constructor parameter | Type | Rule |
+|---|---|---|
+| `numa_node` | `int` | 0 or more. Machines without NUMA use node 0. Unlike `numa_region_pinned_host_memory_resource` and `host_memory_space_config::numa_id`, -1 ("any node") is rejected. |
+| `max_pool_bytes` | `std::size_t` | Not 0. Limits the bytes allocated at once and sets the CUDA pool size (see [Byte Limit](#byte-limit)). |
+
+Both parameters are required, so a pool cannot be created with a node or limit chosen by default. `pinned_host_pool_memory_resource::pool_alignment` (256) is the alignment of every returned pointer and the largest alignment a caller may request.
+
+`pinned_host_pool_memory_resource` is a copyable handle that inherits `cuda::mr::shared_resource` over `detail::pinned_host_pool_memory_resource_impl`. Copies share one pool and compare equal; handles over different pools compare unequal; the pool is destroyed with the last handle. It declares the `cuda::mr::device_accessible` and `cuda::mr::host_accessible` properties, so it converts to `cuda::mr::any_resource` and `rmm::host_device_async_resource_ref`. Allocation, deallocation and the counters are safe to call from many threads at once, on one handle or across copies. As with `std::shared_ptr`, one handle object must not be assigned to while another thread uses it.
+
+```cpp
+using namespace cucascade::memory;
+
+pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/4ull << 30};
+void* p = pool.allocate(stream, 1 << 20, 256);  // stream-ordered on `stream`
+pool.deallocate(stream, p, 1 << 20, 256);
+```
+
+### Byte Limit
+
+`allocated_bytes()` is the sum of the sizes of the live allocations: it rises when `allocate` or `allocate_sync` succeeds and falls when `deallocate` enqueues the free or `deallocate_sync` finishes waiting for the private stream, using the `bytes` the caller passes. If a free fails in CUDA, the allocation stays live in the pool and `allocated_bytes()` keeps counting it. After validating alignment, `allocate` and `allocate_sync` throw `rmm::out_of_memory` before calling CUDA if the request would raise `allocated_bytes()` above `max_pool_bytes`, so `allocated_bytes()` never exceeds it and `max_pool_bytes() - allocated_bytes()` cannot wrap.
+
+The resource also passes `max_pool_bytes` to CUDA as the pool's maximum size. The driver has been observed to round the size up when growing the pool (32 MiB steps), so `reserved_bytes()` may exceed the configured value; the counter is what enforces the exact limit. With CUDA's default reuse policies enabled, the driver reuses queued frees across streams by inserting stream dependencies, though a request within the limit can still throw `rmm::out_of_memory` from CUDA (for example under fragmentation or host memory exhaustion).
+
+### Allocation Rules
+
+- `allocate(stream, bytes, alignment)` and `deallocate(stream, ptr, bytes, alignment)` run on the caller's stream.
+- `allocate_sync(bytes, alignment)` and `deallocate_sync(ptr, bytes, alignment)` run on a private non-blocking stream and synchronize it before returning.
+- `alignment` must be a power of two from 1 to `pool_alignment` (256). Allocation throws `cucascade::logic_error` for invalid alignment. Returned pointers are at least 256-byte aligned.
+- With valid alignment, allocating 0 bytes returns `nullptr` and deallocating `nullptr` or 0 bytes is a no-op. Both shortcuts skip the pool operation.
+- `deallocate` and `deallocate_sync` are `noexcept`. An invalid alignment there is a debug assertion and is otherwise ignored.
+- Every call uses the CUDA runtime. On a thread with no current CUDA context, a call that reaches CUDA makes the primary context of the thread's current device current (device 0 unless the thread called `cudaSetDevice`), as `cudaHostAlloc` does. This includes calls on the legacy default stream (`cudaStream_t{}`) and `cudaStreamPerThread`.
+- `reserved_bytes()` (memory held from the operating system, in use or idle) and `used_bytes()` (memory handed to callers) read the pool's attributes. Synchronize the relevant streams before reading them to measure the pool after queued work completes. The driver may reserve more than an allocation asks for. `allocated_bytes()` (see [Byte Limit](#byte-limit)) needs no synchronization. `max_pool_bytes()` returns the configured limit.
+
+### Stream-Ordering and Host-Access Contract
+
+`allocate` and `deallocate` follow CUDA stream ordering without adding synchronization. CUDA may insert stream dependencies when reusing memory.
+
+- After `allocate(stream, ...)`, GPU work on `stream` may use the memory at once. Before the host touches the memory, synchronize `stream` or wait for an event recorded on `stream` after enqueuing the allocation.
+- `allocate_sync` returns memory the host can use immediately.
+- Before calling `deallocate_sync`, wait for the allocation and all GPU and host uses of the pointer to complete.
+- A stream-ordered call may be paired with a synchronous call, in either order, when the rules above hold.
+- Memory may be allocated on stream S, used on stream T and freed on stream U. The caller orders T's use after the allocation on S and the free on U after the allocation and every use, for example with events.
+
+### Errors
+
+| Where | Condition | Throws |
+|---|---|---|
+| Construction | Negative `numa_node` or zero `max_pool_bytes` (checked before any CUDA call) | `cucascade::logic_error` |
+| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, failed device access grant, failed switch or restore around the private stream's device, or private stream creation on it | `cucascade::cuda_error` whose message contains the CUDA status (for private stream creation, inside RMM's error text) and names the NUMA node (and the device for access-grant and private-stream steps) |
+| `allocate`, `allocate_sync` | Invalid alignment | `cucascade::logic_error` |
+| `allocate`, `allocate_sync` | Request that would raise `allocated_bytes()` above `max_pool_bytes` (checked before the driver call) | `rmm::out_of_memory` |
+| `allocate`, `allocate_sync` | CUDA status `cudaErrorMemoryAllocation` (the byte limit or host memory is exhausted) | `rmm::out_of_memory` |
+| `allocate`, `allocate_sync` | Any other CUDA failure | `rmm::bad_alloc` |
+| `reserved_bytes`, `used_bytes` | CUDA query failure | `cucascade::cuda_error` |
+| `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free or to synchronize the private stream | No exception. cuCascade logs an error through the log sink and asserts in debug builds; `allocated_bytes()` is unchanged so the still-live allocation stays counted. |
+
+The exception type is chosen from the CUDA status code, never from the message. No CCCL or RMM-internal exception type such as `rmm::cuda_error` reaches callers. An out-of-memory error leaves the pool usable for later requests. Missing HostNuma support and a nonexistent node are not told apart by type, and there is no fallback to another allocator.
+
+### Lifetime
+
+- Submit a free for every allocation before destroying the last handle. Frees may still be queued on a stream. CUDA defers reclaiming the pool until all outstanding allocations have been freed.
+- An allocation still outstanding when the last handle is destroyed can no longer be freed through the resource, so the pool's memory stays held by the process until it exits.
+- Creating the private stream initializes the primary context of its device, and that context stays alive after the last handle is destroyed.
+- Do not keep handles in static storage, and do not destroy a handle after the CUDA runtime has shut down.
+
+### Guarantees
+
+- **Promised:** page-locked; host-accessible; accessible from each configured device at the same address; allocated by CUDA from a stream-ordered pool.
+- **Requested, not guaranteed:** placement on `numa_node`.
+- **Never promised:** registered with `cudaHostRegister`; managed; access from unconfigured devices; any particular `cudaPointerGetAttributes` type; zero-filled memory; IPC export.
+
+Every GPU visible at construction is a configured device.
+
+### Design Notes
+
+- The resource uses the CUDA runtime rather than CCCL's driver-API pool. A thread without a current context gets one lazily, so cudf's calls on the default streams behave as they do with `cudaHostAlloc`-based providers.
+- The pool is owned from the moment it is created, so a later construction failure (release threshold, access grant, private stream) frees it. CCCL's pool constructor leaks the pool when its access grant throws.
+- The pool has one owner. `cuda::mr::shared_resource` already shares the implementation object between handles, so a second reference count on the pool would add nothing.
+- Statuses are runtime `cudaError_t` values, so the error names in messages are correct. CCCL reports driver codes, some of which name a different runtime error.
+- Kept from CCCL and RMM: an unlimited release threshold and access for every visible device.
+- Destruction does not synchronize the device. CUDA defers reclaiming a pool that still has outstanding allocations or queued frees.
+
+---
+
 ## Disk Memory Management
 
 **File**: `include/cucascade/memory/disk_access_limiter.hpp`
@@ -490,6 +592,8 @@ auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::
 | `include/cucascade/memory/memory_reservation.hpp` | `reservation`, `reserved_arena`, limit policies |
 | `include/cucascade/memory/reservation_aware_resource_adaptor.hpp` | GPU allocator with per-stream tracking |
 | `include/cucascade/memory/fixed_size_host_memory_resource.hpp` | Block-based pinned host allocator |
+| `include/cucascade/memory/pinned_host_pool_memory_resource.hpp` | The HostNuma pinned pool handle |
+| `include/cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp` | Shared state behind the pinned host pool handle |
 | `include/cucascade/memory/disk_access_limiter.hpp` | Disk tier reservation tracker |
 | `include/cucascade/memory/notification_channel.hpp` | Cross-reservation signaling |
 | `include/cucascade/memory/stream_pool.hpp` | `exclusive_stream_pool` with RAII borrowing |
