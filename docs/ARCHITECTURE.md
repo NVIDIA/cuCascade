@@ -279,7 +279,7 @@ The core registry starts empty. **Built-in converters** are part of the optional
 | Host (direct) | GPU table | `cudaMemcpyBatchAsync` (H2D) — reconstructs `cudf::column` tree from metadata |
 | GPU table | Host (packed) | `cudf::pack()` -> `cudaMemcpyAsync` (D2H) -> multi-block host allocation |
 | Host (packed) | GPU table | `cudaMemcpyAsync` (H2D) into one device buffer -> `cudf::unpack()` (host-side metadata) -> deep copy into a new `cudf::table` |
-| GPU table | GPU table | Same device: `clone()`. Cross-device: per-buffer `cudaMemcpyPeerAsync`, staged through pinned host memory when `probe_peer_dma_works()` does not verify the direction |
+| GPU table | GPU table | Same device: `clone()`. Cross-device: the peer route (`cudaMemcpyPeerAsync`) or the host-staged pipeline |
 | Host (direct) | Host (direct) | Block-by-block `std::memcpy` (cross-NUMA) |
 | Host (packed) | Host (packed) | Block-by-block `std::memcpy` (cross-NUMA) |
 | Host (direct) | Disk | Writes each column buffer through the DISK space's io context at 4 KiB-aligned file offsets |
