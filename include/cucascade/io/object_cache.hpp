@@ -22,7 +22,10 @@
 
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <future>
+#include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -42,13 +45,31 @@ namespace cucascade::io {
  * prefetching cache needs to share cached chunks between opens: an object opened with only a known
  * size has no tag, and its chunks are cached for that open alone.
  *
- * Objects are assumed not to change while the cache exists, as the prefetching cache itself
+ * A handle can hold memory of its own, such as the footer bytes an open fetched. The cache counts
+ * that memory with a caller-supplied measure and keeps it within a byte budget, dropping the least
+ * recently used handles beyond it; a dropped path is opened again on its next use.
+ *
+ * Objects are assumed not to change while their handle is kept, as the prefetching cache itself
  * assumes for the data it holds.
  *
  * Thread-safe.
  */
 class object_cache {
  public:
+  /// Bytes a handle holds, for the budget.
+  using measure_fn = std::function<std::size_t(io_object const&)>;
+
+  /**
+   * @param max_retained_bytes Budget for the bytes the kept handles hold, by @p measure. Handles
+   * beyond it are dropped, least recently used first.
+   * @param measure Bytes a handle holds. Null counts every handle as 0 bytes.
+   */
+  explicit object_cache(std::size_t max_retained_bytes = std::numeric_limits<std::size_t>::max(),
+                        measure_fn measure             = {})
+    : _max_retained_bytes(max_retained_bytes), _measure(std::move(measure))
+  {
+  }
+
   /**
    * @brief The handle kept for @p path, opening it with @p open on the first call.
    *
@@ -60,27 +81,56 @@ class object_cache {
   {
     std::promise<std::shared_ptr<io_object>> opening;
     std::shared_future<std::shared_ptr<io_object>> opened;
-    bool first = false;
     {
       std::lock_guard lock(_mutex);
-      auto const [it, inserted] = _objects.try_emplace(path);
-      if (inserted) { it->second = opening.get_future().share(); }
-      opened = it->second;
-      first  = inserted;
+      if (auto const it = _objects.find(path); it != _objects.end()) {
+        if (it->second.kept) { _lru.splice(_lru.begin(), _lru, it->second.lru); }
+        opened = it->second.handle;
+      } else {
+        // Both allocations happen before anything is published.
+        _lru.push_front(path);
+        try {
+          _objects.try_emplace(path,
+                               entry{.handle = opening.get_future().share(), .lru = _lru.begin()});
+        } catch (...) {
+          _lru.pop_front();
+          throw;
+        }
+      }
     }
-    if (!first) { return opened.get(); }
+    if (opened.valid()) { return opened.get(); }
+
+    std::shared_ptr<io_object> object;
     try {
-      auto object = std::forward<Open>(open)();
+      object = std::forward<Open>(open)();
       if (!object) { throw std::runtime_error("object_cache: opening " + path + " returned null"); }
-      opening.set_value(std::move(object));
     } catch (...) {
       {
         std::lock_guard lock(_mutex);
-        _objects.erase(path);
+        auto const it = _objects.find(path);
+        _lru.erase(it->second.lru);
+        _objects.erase(it);
       }
       opening.set_exception(std::current_exception());
+      throw;
     }
-    return opened.get();
+    // Waiters block on `opening`, so nothing may throw between the open and setting it.
+    std::size_t bytes = 0;
+    try {
+      if (_measure) { bytes = _measure(*object); }
+    } catch (...) {
+      bytes = 0;
+    }
+    opening.set_value(object);
+    {
+      std::lock_guard lock(_mutex);
+      auto& kept = _objects.find(path)->second;
+      kept.bytes = bytes;
+      kept.kept  = true;
+      _retained_bytes += bytes;
+      drop_beyond_budget();
+    }
+    return object;
   }
 
   /// Number of handles kept or being opened.
@@ -90,9 +140,41 @@ class object_cache {
     return _objects.size();
   }
 
+  /// Bytes the kept handles hold, by the measure given at construction.
+  [[nodiscard]] std::size_t retained_bytes() const
+  {
+    std::lock_guard lock(_mutex);
+    return _retained_bytes;
+  }
+
  private:
+  struct entry {
+    std::shared_future<std::shared_ptr<io_object>> handle;
+    std::list<std::string>::iterator lru;  // position in _lru, most recently used first
+    std::size_t bytes{0};
+    bool kept{false};  // false while the open runs: it cannot be dropped then
+  };
+
+  /// Drop the least recently used kept handles until the retained bytes fit the budget.
+  void drop_beyond_budget() noexcept
+  {
+    auto it = _lru.end();
+    while (_retained_bytes > _max_retained_bytes && it != _lru.begin()) {
+      --it;
+      auto const found = _objects.find(*it);
+      if (!found->second.kept) { continue; }
+      _retained_bytes -= found->second.bytes;
+      _objects.erase(found);
+      it = _lru.erase(it);
+    }
+  }
+
+  std::size_t _max_retained_bytes;
+  measure_fn _measure;
   mutable std::mutex _mutex;
-  std::unordered_map<std::string, std::shared_future<std::shared_ptr<io_object>>> _objects;
+  std::list<std::string> _lru;
+  std::unordered_map<std::string, entry> _objects;
+  std::size_t _retained_bytes{0};
 };
 
 }  // namespace cucascade::io

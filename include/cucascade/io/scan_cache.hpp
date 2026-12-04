@@ -69,6 +69,17 @@ struct scan_cache_config {
   /// that gets no bytes does not hold a query up for the 30 s default.
   long stall_seconds{5};
 
+  /// Whether objects never change once written, so that a file opened once can be read again
+  /// without asking the object store. Then the handle of an opened file, with its size, version
+  /// tag and footer bytes, is kept and reused by later opens. Otherwise every open asks the store
+  /// for the current version, and an object overwritten since is read at its new version.
+  bool immutable_objects{false};
+
+  /// With @ref immutable_objects, the footer bytes the kept handles may hold, in pageable host
+  /// memory. Beyond it the least recently opened files are dropped and opened again on their next
+  /// use.
+  std::size_t footer_cache_bytes{1UL << 30};
+
   /// Threads that pin the cache when it is created.
   std::size_t pinning_threads{8};
 
@@ -91,9 +102,10 @@ struct scan_cache_config {
  * @brief A host-memory cache for the parquet reads of object-store scans, as a single object.
  *
  * Assembles what a reader needs to use the prefetching cache: the pinned host cache, the REST io
- * context, a @ref column_admission policy that decides which columns to keep, and an
- * @ref object_cache that makes reopening a file free. @ref open returns an @ref advising_reader
- * that a reader reads through; its reads are advised to the cache under the admission policy.
+ * context, a @ref column_admission policy that decides which columns to keep, and, for immutable
+ * objects, an @ref object_cache that makes reopening a file free. @ref open returns an @ref
+ * advising_reader that a reader reads through; its reads are advised to the cache under the
+ * admission policy.
  *
  * The cache is pinned when the object is created, which takes about 0.2 s per GiB when it is placed
  * on a NUMA node (the default), so that the first query does not pay for it.

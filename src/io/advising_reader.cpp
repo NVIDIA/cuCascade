@@ -18,6 +18,7 @@
 
 #include <cucascade/io/advising_reader.hpp>
 #include <cucascade/io/details/std_future.hpp>
+#include <cucascade/io/rest/rest_reactor.hpp>
 #include <cucascade/log/logging.hpp>
 
 #include <memory>
@@ -52,6 +53,13 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset, 
   if (_min_advise_bytes == 0 || size < _min_advise_bytes) { return nullptr; }
   auto* cache = _context->cache();
   if (cache == nullptr || !_context->can_use_fs_cache()) { return nullptr; }
+  // A read inside the footer bytes the open saved is served from them without a request. Advising
+  // it would fetch those bytes again to fill cache chunks.
+  if (auto const* rest = dynamic_cast<rest::rest_io_object const*>(_object.get());
+      rest != nullptr && rest->stash() && offset >= rest->stash_window_lo() &&
+      size <= rest->stash()->size() - (offset - rest->stash_window_lo())) {
+    return nullptr;
+  }
   auto const& path  = _object->object_path();
   auto const advice = _admission->advise(path, offset, size, _object->size());
   if (advice.ranges.empty()) { return nullptr; }

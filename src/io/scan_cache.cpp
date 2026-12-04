@@ -19,6 +19,7 @@
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/config.hpp>
 #include <cucascade/io/datasource_factory.hpp>
+#include <cucascade/io/rest/rest_reactor.hpp>
 #include <cucascade/io/scan_cache.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/config.hpp>
@@ -72,7 +73,7 @@ struct scan_cache::state {
   std::unique_ptr<io_context_registry> registry;
   std::shared_ptr<ioctx> context;
   std::shared_ptr<column_admission> admission;
-  object_cache objects;
+  std::unique_ptr<object_cache> objects;  // null unless objects are immutable
 
   state()                        = default;
   state(state const&)            = delete;
@@ -113,13 +114,13 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
   host.reservation_limit_fraction = 1.0;
   host.block_size                 = cfg.block_bytes;
   // Pin the whole cache now. A pool that grows on demand makes every cached read wait for it. Split
-  // the blocks evenly across pools of at most 128 MiB, so the pools pin the cache size rounded up to
-  // fewer than one block per pool, not to a whole pool.
-  auto const blocks         = (cfg.cache_bytes + cfg.block_bytes - 1) / cfg.block_bytes;
+  // the blocks evenly across pools of at most 128 MiB, so the pools pin the cache size rounded up
+  // to fewer than one block per pool, not to a whole pool.
+  auto const blocks          = (cfg.cache_bytes + cfg.block_bytes - 1) / cfg.block_bytes;
   auto const max_pool_blocks = pool_bytes / cfg.block_bytes;
-  host.initial_number_pools = (blocks + max_pool_blocks - 1) / max_pool_blocks;
-  host.pool_size            = (blocks + host.initial_number_pools - 1) / host.initial_number_pools;
-  host.initial_pool_threads = cfg.pinning_threads;
+  host.initial_number_pools  = (blocks + max_pool_blocks - 1) / max_pool_blocks;
+  host.pool_size             = (blocks + host.initial_number_pools - 1) / host.initial_number_pools;
+  host.initial_pool_threads  = cfg.pinning_threads;
   // The pool dies with the last reader, so other components must not borrow from it.
   host.share_host_pool = false;
   std::vector<cucascade::memory::memory_space_config> spaces;
@@ -154,6 +155,15 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
     throw std::runtime_error("scan_cache: could not create the prefetching cache (see the log)");
   }
 
+  if (cfg.immutable_objects) {
+    // The footer bytes a probe saved are the memory an opened handle holds.
+    _state->objects =
+      std::make_unique<object_cache>(cfg.footer_cache_bytes, [](io_object const& object) {
+        auto const* rest = dynamic_cast<rest::rest_io_object const*>(&object);
+        return rest != nullptr && rest->stash() ? rest->stash()->size() : std::size_t{0};
+      });
+  }
+
   _state->admission = std::make_shared<column_admission>(column_admission_config{
     .budget_bytes =
       static_cast<std::size_t>(static_cast<double>(cfg.cache_bytes) * cfg.admission_budget),
@@ -164,10 +174,13 @@ scan_cache::~scan_cache() = default;
 
 std::unique_ptr<advising_reader> scan_cache::open(std::string const& path)
 {
-  // The first open of a file resolves its size, version tag and footer with one request. Reopening
-  // the kept handle needs none, and keeps the version tag the cache shares chunks by.
-  auto object = _state->objects.find_or_open(
-    path, [&] { return _state->context->open_io_object(path, open_hint::parquet_footer_probe); });
+  // An open resolves the file's size, version tag and footer with one request. For immutable
+  // objects the handle is kept, so reopening needs none. Otherwise every open asks for the current
+  // version: chunks are cached by version, so those of an overwritten object are not read.
+  auto const open_object = [&] {
+    return _state->context->open_io_object(path, open_hint::parquet_footer_probe);
+  };
+  auto object = _state->objects ? _state->objects->find_or_open(path, open_object) : open_object();
   // The reader's context shares ownership of the whole cache, so the reader may outlive this
   // object. The aliasing pointer keeps `state` alive, not the context alone: it is safe only while
   // everything the context borrows (the reservation manager, the registry) is owned by `state`.

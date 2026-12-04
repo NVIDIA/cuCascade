@@ -185,10 +185,24 @@ TEST_CASE("an asynchronous host read is served from the cache the next time",
   CHECK(matches_object(bytes, offset));
 }
 
-TEST_CASE("reopening a path makes no request", "[io][advising_reader]")
+TEST_CASE("reopening a path asks the store again unless objects are immutable",
+          "[io][advising_reader]")
 {
   loopback_range_server server(payload(object_bytes));
   scan_cache cache(config_for(server));
+  auto first        = cache.open(object_path);
+  auto const opened = server.head_count() + server.get_count();
+  auto second       = cache.open(object_path);
+  CHECK(server.head_count() + server.get_count() > opened);
+  CHECK(second->size() == object_bytes);
+}
+
+TEST_CASE("reopening a path of an immutable object makes no request", "[io][advising_reader]")
+{
+  loopback_range_server server(payload(object_bytes));
+  auto config              = config_for(server);
+  config.immutable_objects = true;
+  scan_cache cache(config);
   auto first        = cache.open(object_path);
   auto const opened = server.head_count() + server.get_count();
   auto second       = cache.open(object_path);
@@ -197,18 +211,21 @@ TEST_CASE("reopening a path makes no request", "[io][advising_reader]")
   CHECK(second->size() == object_bytes);
 }
 
-TEST_CASE("concurrent first opens of a path make one open request", "[io][advising_reader]")
+TEST_CASE("concurrent first opens of an immutable path make one open request",
+          "[io][advising_reader]")
 {
   loopback_range_server server(payload(object_bytes));
-  std::size_t one_open = 0;
+  auto config              = config_for(server);
+  config.immutable_objects = true;
+  std::size_t one_open     = 0;
   {
-    scan_cache cache(config_for(server));
+    scan_cache cache(config);
     std::ignore = cache.open(object_path);
     one_open    = server.head_count() + server.get_count();
   }
   REQUIRE(one_open > 0);
 
-  scan_cache cache(config_for(server));
+  scan_cache cache(config);
   auto const before = server.head_count() + server.get_count();
   std::vector<std::thread> threads;
   for (int t = 0; t < 8; ++t) {
@@ -320,4 +337,18 @@ TEST_CASE("a device read returns the bytes of its range", "[io][advising_reader]
 
   CHECK(cudaFree(device) == cudaSuccess);
   CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
+TEST_CASE("a read inside the footer the open saved makes no request", "[io][advising_reader]")
+{
+  loopback_range_server server(payload(object_bytes));
+  scan_cache cache(config_for(server));
+  auto reader       = cache.open(object_path);
+  auto const opened = server.get_count();
+  // Larger than min_advise_bytes, inside the 512 KiB the footer probe saved.
+  constexpr std::size_t footer_read = 300UL << 10;
+  std::vector<std::uint8_t> bytes(footer_read);
+  CHECK(reader->host_read(object_bytes - footer_read, bytes.size(), bytes.data()) == footer_read);
+  CHECK(matches_object(bytes, object_bytes - footer_read));
+  CHECK(server.get_count() == opened);
 }

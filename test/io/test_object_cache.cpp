@@ -79,12 +79,48 @@ TEST_CASE("a failed open is not kept", "[io][object_cache]")
 TEST_CASE("an open that returns null fails and is not kept", "[io][object_cache]")
 {
   object_cache cache;
-  CHECK_THROWS_AS(
-    cache.find_or_open("s3://b/a", [] { return std::shared_ptr<io_object>{}; }),
-    std::runtime_error);
+  CHECK_THROWS_AS(cache.find_or_open("s3://b/a", [] { return std::shared_ptr<io_object>{}; }),
+                  std::runtime_error);
   CHECK(cache.size() == 0);
   auto const object = std::make_shared<fake_object>("s3://b/a");
   CHECK(cache.find_or_open("s3://b/a", [&] { return object; }) == object);
+}
+
+TEST_CASE("handles beyond the byte budget are dropped least recently used first",
+          "[io][object_cache]")
+{
+  // Every handle holds 10 bytes; the budget keeps two.
+  object_cache cache(25, [](io_object const&) { return std::size_t{10}; });
+  int opens       = 0;
+  auto const open = [&](std::string const& path) {
+    return cache.find_or_open(path, [&] {
+      ++opens;
+      return std::make_shared<fake_object>(path);
+    });
+  };
+  std::ignore = open("a");
+  std::ignore = open("b");
+  CHECK(cache.retained_bytes() == 20);
+  std::ignore = open("a");  // a is now the most recently used
+  std::ignore = open("c");  // drops b
+  CHECK(cache.size() == 2);
+  CHECK(cache.retained_bytes() == 20);
+  CHECK(opens == 3);
+  std::ignore = open("a");
+  CHECK(opens == 3);
+  std::ignore = open("b");  // opened again; drops c
+  CHECK(opens == 4);
+  std::ignore = open("a");
+  CHECK(opens == 4);
+}
+
+TEST_CASE("a handle larger than the budget is returned but not kept", "[io][object_cache]")
+{
+  object_cache cache(5, [](io_object const&) { return std::size_t{10}; });
+  auto const object = std::make_shared<fake_object>("s3://b/a");
+  CHECK(cache.find_or_open("s3://b/a", [&] { return object; }) == object);
+  CHECK(cache.size() == 0);
+  CHECK(cache.retained_bytes() == 0);
 }
 
 TEST_CASE("concurrent first opens of a path share one open", "[io][object_cache]")
