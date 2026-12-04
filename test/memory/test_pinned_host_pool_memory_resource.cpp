@@ -15,12 +15,14 @@
  * limitations under the License.
  */
 
+#include "log/log_test_utils.hpp"
 #include "utils/child_test_runner.hpp"
 
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
+#include <cucascade/utils/cleanup_utils.hpp>
 
 #include <rmm/error.hpp>
 #include <rmm/resource_ref.hpp>
@@ -51,6 +53,7 @@
 #include <vector>
 
 using cucascade::memory::pinned_host_pool_memory_resource;
+using cucascade::memory::pinned_host_pool_options;
 
 namespace {
 
@@ -197,13 +200,46 @@ TEST_CASE("GPU work can write pool memory directly", "[pinned_host_pool]")
   stream.sync();
 }
 
-TEST_CASE("Invalid arguments throw logic_error", "[pinned_host_pool]")
+TEST_CASE("Invalid arguments are rejected before any CUDA call", "[pinned_host_pool]")
 {
+  // Every CUDA call fails in a process that sees no GPU, so only a check made first can throw
+  // logic_error.
+  using namespace std::chrono_literals;
+  if (cucascade::test::run_in_child("CUCASCADE_PINNED_HOST_POOL_INVALID_ARGUMENTS_CHILD",
+                                    60s,
+                                    {{"CUDA_VISIBLE_DEVICES", "-1"}})) {
+    return;
+  }
+
   // -1 means "any node" elsewhere in cuCascade, so it must be rejected rather than misread here.
   CHECK_THROWS_AS(pinned_host_pool_memory_resource(-1, pool_limit), cucascade::logic_error);
   CHECK_THROWS_AS(pinned_host_pool_memory_resource(std::numeric_limits<int>::min(), pool_limit),
                   cucascade::logic_error);
   CHECK_THROWS_AS(pinned_host_pool_memory_resource(test_numa_node, 0), cucascade::logic_error);
+  CHECK_THROWS_AS(pinned_host_pool_memory_resource(
+                    test_numa_node, pool_limit, {.initial_pool_bytes = pool_limit + 1}),
+                  cucascade::logic_error);
+  CHECK_THROWS_AS(
+    pinned_host_pool_memory_resource(
+      test_numa_node, pool_limit, {.release_threshold = mib, .initial_pool_bytes = mib + 1}),
+    cucascade::logic_error);
+  CHECK_THROWS_AS(pinned_host_pool_memory_resource(
+                    test_numa_node, pool_limit, {.release_threshold = 0, .initial_pool_bytes = 1}),
+                  cucascade::logic_error);
+}
+
+TEST_CASE("Boundary options are accepted", "[pinned_host_pool]")
+{
+  CHECK_NOTHROW(pinned_host_pool_memory_resource(
+    test_numa_node, pool_limit, {.release_threshold = 0, .initial_pool_bytes = 0}));
+  std::optional<pinned_host_pool_memory_resource> pool;
+  CHECK_NOTHROW(
+    pool.emplace(test_numa_node,
+                 pool_limit,
+                 pinned_host_pool_options{.release_threshold = mib, .initial_pool_bytes = mib}));
+  if (pool) { CHECK(pool->reserved_bytes() >= mib); }
+  CHECK_NOTHROW(pinned_host_pool_memory_resource(
+    test_numa_node, pool_limit, {.initial_pool_bytes = pool_limit}));
 }
 
 TEST_CASE("Nonexistent NUMA node throws cuda_error", "[pinned_host_pool]")
@@ -474,6 +510,234 @@ TEST_CASE("Freed memory stays reserved", "[pinned_host_pool]")
   }
   CHECK(pool.used_bytes() == 0);
   CHECK(pool.reserved_bytes() > 0);
+}
+
+TEST_CASE("initial_pool_bytes pre-grows the pool", "[pinned_host_pool]")
+{
+  constexpr std::size_t initial = 16 * mib;
+  pinned_host_pool_memory_resource pool{
+    test_numa_node, pool_limit, {.initial_pool_bytes = initial}};
+
+  CHECK(pool.reserved_bytes() >= initial);
+  CHECK(pool.used_bytes() == 0);
+  CHECK(pool.allocated_bytes() == 0);
+
+  // The pre-grown memory serves allocations without counting against the limit.
+  void* const ptr = pool.allocate_sync(pool_limit);
+  CHECK(pool.allocated_bytes() == pool_limit);
+  test_stream stream;
+  require_round_trip(ptr, mib, stream.get());
+  pool.deallocate_sync(ptr, pool_limit);
+}
+
+TEST_CASE("Construction logs one debug record only after setup succeeds", "[pinned_host_pool]")
+{
+  auto sink = std::make_shared<cucascade::test::recording_sink>();
+  cucascade::test::scoped_sink const installed{sink, cucascade::log::level::debug};
+
+  CHECK_THROWS_AS(pinned_host_pool_memory_resource(-1, pool_limit), cucascade::logic_error);
+  CHECK_THROWS_AS(pinned_host_pool_memory_resource(1 << 20, pool_limit), cucascade::cuda_error);
+  CHECK(sink->count() == 0);
+
+  pinned_host_pool_memory_resource pool{
+    test_numa_node, pool_limit, {.release_threshold = 32 * mib, .initial_pool_bytes = 16 * mib}};
+#if CUCASCADE_MIN_LOG_LEVEL <= 1
+  auto const entries = sink->entries();
+  REQUIRE(entries.size() == 1);
+  CHECK(entries.front().lvl == cucascade::log::level::debug);
+  CHECK_THAT(entries.front().message, Catch::Matchers::ContainsSubstring("NUMA node 0"));
+  CHECK_THAT(entries.front().message,
+             Catch::Matchers::ContainsSubstring("initial_pool_bytes=" + std::to_string(16 * mib)));
+#endif
+
+  void* const ptr = pool.allocate_sync(mib);
+  test_stream stream;
+  require_round_trip(ptr, mib, stream.get());
+  pool.deallocate_sync(ptr, mib);
+  pool.trim_to(0);
+#if CUCASCADE_MIN_LOG_LEVEL <= 1
+  CHECK(sink->count() == 1);
+#endif
+}
+
+TEST_CASE("A release threshold of 0 returns all idle memory at synchronization",
+          "[pinned_host_pool]")
+{
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit, {.release_threshold = 0}};
+  constexpr std::size_t bytes = 16 * mib;
+
+  SECTION("stream-ordered")
+  {
+    test_stream stream;
+    void* const ptr = pool.allocate(stream.ref(), bytes, pool_alignment);
+    stream.sync();
+    CHECK(pool.reserved_bytes() >= bytes);
+    require_round_trip(ptr, mib, stream.get());
+    pool.deallocate(stream.ref(), ptr, bytes, pool_alignment);
+    stream.sync();
+  }
+  SECTION("synchronous")
+  {
+    void* const ptr = pool.allocate_sync(bytes);
+    CHECK(pool.reserved_bytes() >= bytes);
+    test_stream stream;
+    require_round_trip(ptr, mib, stream.get());
+    pool.deallocate_sync(ptr, bytes);
+  }
+  CHECK(pool.used_bytes() == 0);
+  CHECK(pool.reserved_bytes() == 0);
+}
+
+TEST_CASE("A finite non-zero release threshold matches a native CUDA pool", "[pinned_host_pool]")
+{
+  constexpr std::size_t threshold = 32 * mib;
+  test_stream stream;
+
+  auto const reserved_after_free = [&](auto allocate, auto deallocate, auto reserved_bytes) {
+    constexpr std::size_t first_bytes  = 16 * mib;
+    constexpr std::size_t second_bytes = 32 * mib;
+    std::size_t peak{};
+    {
+      void* const first = allocate(first_bytes);
+      cucascade::utils::on_scope_exit const free_first{
+        [&]() noexcept { deallocate(first, first_bytes); }};
+      stream.sync();
+      {
+        void* const second = allocate(second_bytes);
+        cucascade::utils::on_scope_exit const free_second{
+          [&]() noexcept { deallocate(second, second_bytes); }};
+        stream.sync();
+        peak = reserved_bytes();
+        REQUIRE(peak >= first_bytes + second_bytes);
+
+        require_round_trip(first, mib, stream.get(), 1);
+        require_round_trip(second, mib, stream.get(), 2);
+      }
+      stream.sync();
+    }
+    stream.sync();
+    auto const reserved = reserved_bytes();
+    CHECK(reserved <= peak);
+    return reserved;
+  };
+
+  auto const wrapped_reserved = [&] {
+    pinned_host_pool_memory_resource pool{
+      test_numa_node, pool_limit, {.release_threshold = threshold}};
+    auto const reserved = reserved_after_free(
+      [&](std::size_t bytes) { return pool.allocate(stream.ref(), bytes, pool_alignment); },
+      [&](void* ptr, std::size_t bytes) noexcept {
+        pool.deallocate(stream.ref(), ptr, bytes, pool_alignment);
+      },
+      [&] { return pool.reserved_bytes(); });
+    CHECK(pool.used_bytes() == 0);
+    return reserved;
+  }();
+
+  cudaMemPoolProps props{};
+  props.allocType     = cudaMemAllocationTypePinned;
+  props.handleTypes   = cudaMemHandleTypeNone;
+  props.location.type = cudaMemLocationTypeHostNuma;
+  props.location.id   = test_numa_node;
+  props.maxSize       = pool_limit;
+  cudaMemPool_t native_pool{};
+  REQUIRE(cudaMemPoolCreate(&native_pool, &props) == cudaSuccess);
+  cucascade::utils::on_scope_exit const destroy_pool{
+    [&]() noexcept { CUCASCADE_ASSERT_CUDA_SUCCESS(cudaMemPoolDestroy(native_pool)); }};
+
+  std::uint64_t native_threshold = threshold;
+  REQUIRE(cudaMemPoolSetAttribute(
+            native_pool, cudaMemPoolAttrReleaseThreshold, &native_threshold) == cudaSuccess);
+  int device_count{};
+  REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
+  for (int device = 0; device < device_count; ++device) {
+    cudaMemAccessDesc access{};
+    access.location.type = cudaMemLocationTypeDevice;
+    access.location.id   = device;
+    access.flags         = cudaMemAccessFlagsProtReadWrite;
+    REQUIRE(cudaMemPoolSetAccess(native_pool, &access, 1) == cudaSuccess);
+  }
+
+  auto const native_attribute = [&](cudaMemPoolAttr attribute) {
+    std::uint64_t value{};
+    REQUIRE(cudaMemPoolGetAttribute(native_pool, attribute, &value) == cudaSuccess);
+    return static_cast<std::size_t>(value);
+  };
+  auto const native_reserved = reserved_after_free(
+    [&](std::size_t bytes) {
+      void* ptr{};
+      REQUIRE(cudaMallocFromPoolAsync(&ptr, bytes, native_pool, stream.get()) == cudaSuccess);
+      return ptr;
+    },
+    [&](void* ptr, std::size_t) noexcept {
+      CUCASCADE_ASSERT_CUDA_SUCCESS(cudaFreeAsync(ptr, stream.get()));
+    },
+    [&] { return native_attribute(cudaMemPoolAttrReservedMemCurrent); });
+  CHECK(native_attribute(cudaMemPoolAttrUsedMemCurrent) == 0);
+  CHECK(wrapped_reserved == native_reserved);
+}
+
+TEST_CASE("trim_to releases idle memory", "[pinned_host_pool]")
+{
+  constexpr std::size_t bytes = 32 * mib;
+
+  SECTION("an idle pool respects a non-zero target and can trim to zero")
+  {
+    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+    test_stream stream;
+
+    void* const ptr = pool.allocate_sync(bytes);
+    pool.deallocate_sync(ptr, bytes);
+    auto const peak_reserved = pool.reserved_bytes();
+    REQUIRE(peak_reserved >= bytes);
+
+    // Keeping at least what is reserved releases nothing.
+    pool.trim_to(peak_reserved);
+    CHECK(pool.reserved_bytes() == peak_reserved);
+
+    // Backing allocations may be too large to release while keeping the requested bytes.
+    auto const target = peak_reserved / 2;
+    pool.trim_to(target);
+    auto const reserved = pool.reserved_bytes();
+    CHECK(reserved >= target);
+    CHECK(reserved <= peak_reserved);
+
+    pool.trim_to(0);
+    CHECK(pool.reserved_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+
+    void* const reused = pool.allocate_sync(mib);
+    cucascade::utils::on_scope_exit const free_reused{
+      [&]() noexcept { pool.deallocate_sync(reused, mib); }};
+    require_round_trip(reused, mib, stream.get());
+  }
+  SECTION("live memory is never released")
+  {
+    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+    void* const live = pool.allocate_sync(mib);
+    void* const idle = pool.allocate_sync(bytes);
+    pool.deallocate_sync(idle, bytes);
+    auto const reserved = pool.reserved_bytes();
+    REQUIRE(live != nullptr);
+    constexpr std::uint8_t pattern = 0xA5;
+    std::memset(live, pattern, mib);
+
+    // How much goes depends on how the driver placed the two allocations; the live one must
+    // survive either way.
+    pool.trim_to(0);
+    CHECK(pool.reserved_bytes() <= reserved);
+    CHECK(pool.reserved_bytes() >= pool.used_bytes());
+    CHECK(pool.used_bytes() >= mib);
+    auto const* const live_data = static_cast<std::uint8_t const*>(live);
+    CHECK(
+      std::all_of(live_data, live_data + mib, [](std::uint8_t byte) { return byte == pattern; }));
+    test_stream stream;
+    require_round_trip(live, mib, stream.get());
+    pool.deallocate_sync(live, mib);
+
+    pool.trim_to(0);
+    CHECK(pool.reserved_bytes() == 0);
+  }
 }
 
 namespace {
@@ -1005,7 +1269,10 @@ TEST_CASE("Shared host pool handles tolerate concurrent allocation churn",
             std::memset(ptr, pattern, bytes);
             bool const intact = std::all_of(
               ptr, ptr + bytes, [pattern](unsigned char value) { return value == pattern; });
-            // Exercise the counters while other threads queue allocations and frees.
+            // Exercise `trim_to` and the counters while other threads queue allocations and frees.
+            if ((iteration + worker) % 16 == 0) {
+              copy.trim_to((iteration % 32 == 0) ? 0 : 16 * mib);
+            }
             (void)copy.used_bytes();
             (void)copy.reserved_bytes();
             if (copy.allocated_bytes() > copy.max_pool_bytes()) {
