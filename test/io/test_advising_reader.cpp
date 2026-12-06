@@ -20,6 +20,7 @@
 
 #include <cucascade/io/advising_reader.hpp>
 #include <cucascade/io/column_admission.hpp>
+#include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/scan_cache.hpp>
 
 #include <cuda_runtime.h>
@@ -37,6 +38,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -44,6 +46,7 @@ namespace {
 using cucascade::io::scan_cache;
 using cucascade::io::scan_cache_config;
 using cucascade::test::loopback_range_server;
+using cucascade::test::range_fault_policy;
 
 constexpr char const* object_path  = "s3://bucket/object.bin";
 constexpr std::size_t object_bytes = 8UL << 20;
@@ -185,24 +188,16 @@ TEST_CASE("an asynchronous host read is served from the cache the next time",
   CHECK(matches_object(bytes, offset));
 }
 
-TEST_CASE("reopening a path asks the store again unless objects are immutable",
-          "[io][advising_reader]")
+/// A server whose responses carry @p etag, the version tag that lets a handle be kept.
+range_fault_policy tagged(std::string const& etag)
 {
-  loopback_range_server server(payload(object_bytes));
-  scan_cache cache(config_for(server));
-  auto first        = cache.open(object_path);
-  auto const opened = server.head_count() + server.get_count();
-  auto second       = cache.open(object_path);
-  CHECK(server.head_count() + server.get_count() > opened);
-  CHECK(second->size() == object_bytes);
+  return range_fault_policy{.successful_get_etag = etag, .successful_head_etag = etag};
 }
 
-TEST_CASE("reopening a path of an immutable object makes no request", "[io][advising_reader]")
+TEST_CASE("reopening a path makes no request", "[io][advising_reader]")
 {
-  loopback_range_server server(payload(object_bytes));
-  auto config              = config_for(server);
-  config.immutable_objects = true;
-  scan_cache cache(config);
+  loopback_range_server server(payload(object_bytes), tagged("\"v1\""));
+  scan_cache cache(config_for(server));
   auto first        = cache.open(object_path);
   auto const opened = server.head_count() + server.get_count();
   auto second       = cache.open(object_path);
@@ -211,13 +206,27 @@ TEST_CASE("reopening a path of an immutable object makes no request", "[io][advi
   CHECK(second->size() == object_bytes);
 }
 
-TEST_CASE("concurrent first opens of an immutable path make one open request",
-          "[io][advising_reader]")
+TEST_CASE("a path without a strong version tag is opened again every time", "[io][advising_reader]")
 {
-  loopback_range_server server(payload(object_bytes));
-  auto config              = config_for(server);
-  config.immutable_objects = true;
-  std::size_t one_open     = 0;
+  for (std::string const etag : {"", "W/\"v1\""}) {
+    DYNAMIC_SECTION("etag=" << etag)
+    {
+      loopback_range_server server(payload(object_bytes), tagged(etag));
+      scan_cache cache(config_for(server));
+      auto first        = cache.open(object_path);
+      auto const opened = server.head_count() + server.get_count();
+      auto second       = cache.open(object_path);
+      CHECK(server.head_count() + server.get_count() > opened);
+      CHECK(second->size() == object_bytes);
+    }
+  }
+}
+
+TEST_CASE("concurrent first opens of a path make one open request", "[io][advising_reader]")
+{
+  loopback_range_server server(payload(object_bytes), tagged("\"v1\""));
+  auto const config    = config_for(server);
+  std::size_t one_open = 0;
   {
     scan_cache cache(config);
     std::ignore = cache.open(object_path);
@@ -235,6 +244,56 @@ TEST_CASE("concurrent first opens of an immutable path make one open request",
     thread.join();
   }
   CHECK(server.head_count() + server.get_count() - before == one_open);
+}
+
+TEST_CASE("a read of an overwritten object fails and the next open reads the new version",
+          "[io][advising_reader]")
+{
+  using cucascade::io::object_changed_error;
+  using cucascade::test::key_response_script;
+  using cucascade::test::scripted_response;
+  constexpr std::uint8_t overwrite = 0x5a;
+  // The open's footer probe sees v1. The object is then overwritten: the store refuses the next
+  // read's If-Match, and every response after it is v2, whose bytes differ.
+  std::unordered_map<std::string, key_response_script> scripts;
+  scripts["object.bin"].gets = {
+    scripted_response{.etag = "\"v1\""},
+    scripted_response{.status = 412},
+    scripted_response{.etag = "\"v2\"", .body_xor = overwrite},
+  };
+  loopback_range_server server(payload(object_bytes), {}, {}, std::move(scripts));
+  scan_cache cache(config_for(server));
+  auto const read_through = [](auto& reader, bool async) {
+    std::vector<std::uint8_t> bytes(small_bytes);
+    auto const n = async ? reader->host_read_async(0, small_bytes, bytes.data()).get()
+                         : reader->host_read(0, small_bytes, bytes.data());
+    CHECK(n == small_bytes);
+    return bytes;
+  };
+
+  for (bool const async : {false, true}) {
+    DYNAMIC_SECTION("async=" << async)
+    {
+      auto stale = cache.open(object_path);
+      CHECK_THROWS_AS(read_through(stale, async), object_changed_error);
+      CHECK(server.get_requests().back().if_match == std::vector<std::string>{"\"v1\""});
+
+      auto const before = server.get_count();
+      auto fresh        = cache.open(object_path);
+      CHECK(server.get_count() > before);
+      auto const bytes    = read_through(fresh, async);
+      auto const original = payload(small_bytes);
+      for (std::size_t i = 0; i < small_bytes; ++i) {
+        REQUIRE(bytes[i] == (original[i] ^ overwrite));
+      }
+      CHECK(server.get_requests().back().if_match == std::vector<std::string>{"\"v2\""});
+
+      // The new version's handle is kept.
+      auto const reopened = server.get_count();
+      std::ignore         = cache.open(object_path);
+      CHECK(server.get_count() == reopened);
+    }
+  }
 }
 
 TEST_CASE("a reader can outlive its scan cache", "[io][advising_reader]")

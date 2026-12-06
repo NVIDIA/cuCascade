@@ -18,6 +18,7 @@
 
 #include <cucascade/io/advising_reader.hpp>
 #include <cucascade/io/details/std_future.hpp>
+#include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/rest/rest_reactor.hpp>
 #include <cucascade/log/logging.hpp>
 
@@ -31,11 +32,13 @@ namespace cucascade::io {
 advising_reader::advising_reader(std::shared_ptr<ioctx> context,
                                  std::shared_ptr<io_object> object,
                                  std::shared_ptr<column_admission> admission,
-                                 std::size_t min_advise_bytes)
+                                 std::size_t min_advise_bytes,
+                                 std::function<void(io_object const&)> on_object_changed)
   : _context(std::move(context)),
     _object(std::move(object)),
     _admission(std::move(admission)),
-    _min_advise_bytes(min_advise_bytes)
+    _min_advise_bytes(min_advise_bytes),
+    _on_object_changed(std::move(on_object_changed))
 {
   if (!_context || !_object || !_admission) {
     throw std::invalid_argument("advising_reader: context, object and admission must not be null");
@@ -86,10 +89,31 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset, 
   return std::make_unique<cache::cache_handle>(std::move(handle));
 }
 
+std::future<std::size_t> advising_reader::report_changes(std::future<std::size_t> read) const
+{
+  if (!_on_object_changed) { return read; }
+  // Still deferred, and dropping it still joins the read: that drops `read`.
+  return std::async(
+    std::launch::deferred,
+    [read = std::move(read), object = _object, on_changed = _on_object_changed]() mutable {
+      try {
+        return read.get();
+      } catch (object_changed_error const&) {
+        on_changed(*object);
+        throw;
+      }
+    });
+}
+
 std::size_t advising_reader::host_read(std::size_t offset, std::size_t size, std::uint8_t* dst)
 {
   auto const handle = route(offset, size);
-  return std::move(_context->host_read_async(*_object, offset, size, dst, handle.get())).get();
+  try {
+    return std::move(_context->host_read_async(*_object, offset, size, dst, handle.get())).get();
+  } catch (object_changed_error const&) {
+    if (_on_object_changed) { _on_object_changed(*_object); }
+    throw;
+  }
 }
 
 std::future<std::size_t> advising_reader::host_read_async(std::size_t offset,
@@ -97,8 +121,8 @@ std::future<std::size_t> advising_reader::host_read_async(std::size_t offset,
                                                           std::uint8_t* dst)
 {
   auto const handle = route(offset, size);
-  return bridge_semi_to_std(
-    [&] { return _context->host_read_async(*_object, offset, size, dst, handle.get()); });
+  return report_changes(bridge_semi_to_std(
+    [&] { return _context->host_read_async(*_object, offset, size, dst, handle.get()); }));
 }
 
 std::future<std::size_t> advising_reader::device_read_async(std::size_t offset,
@@ -107,8 +131,9 @@ std::future<std::size_t> advising_reader::device_read_async(std::size_t offset,
                                                             ::cuda::stream_ref stream)
 {
   auto const handle = route(offset, size);
-  return bridge_semi_to_std(
-    [&] { return _context->device_read_async(*_object, offset, size, dst, stream, handle.get()); });
+  return report_changes(bridge_semi_to_std([&] {
+    return _context->device_read_async(*_object, offset, size, dst, stream, handle.get());
+  }));
 }
 
 }  // namespace cucascade::io

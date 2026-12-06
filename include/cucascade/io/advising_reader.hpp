@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 
@@ -57,12 +58,15 @@ class advising_reader {
    * @param admission Policy that decides what to advise, keyed by the object's path. Shared
    * between all the files of a scan.
    * @param min_advise_bytes Reads smaller than this are not advised. 0 advises nothing.
+   * @param on_object_changed Called with @p object when a read fails with
+   * @ref object_changed_error, before the error reaches the caller. May be null.
    * @throws std::invalid_argument If @p context, @p object or @p admission is null.
    */
   advising_reader(std::shared_ptr<ioctx> context,
                   std::shared_ptr<io_object> object,
                   std::shared_ptr<column_admission> admission,
-                  std::size_t min_advise_bytes);
+                  std::size_t min_advise_bytes,
+                  std::function<void(io_object const&)> on_object_changed = {});
   ~advising_reader();
 
   advising_reader(advising_reader const&)            = delete;
@@ -100,10 +104,14 @@ class advising_reader {
   /// advised the admitted ranges, or null if the read is small, refused, or there is no cache.
   std::unique_ptr<cache::cache_handle> route(std::size_t offset, std::size_t size);
 
+  /// @p read, calling the object-changed callback if it fails with @ref object_changed_error.
+  std::future<std::size_t> report_changes(std::future<std::size_t> read) const;
+
   std::shared_ptr<ioctx> _context;
   std::shared_ptr<io_object> _object;
   std::shared_ptr<column_admission> _admission;
   std::size_t _min_advise_bytes;
+  std::function<void(io_object const&)> _on_object_changed;
 };
 
 }  // namespace cucascade::io

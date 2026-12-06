@@ -49,8 +49,9 @@ namespace cucascade::io {
  * that memory with a caller-supplied measure and keeps it within a byte budget, dropping the least
  * recently used handles beyond it; a dropped path is opened again on its next use.
  *
- * Objects are assumed not to change while their handle is kept, as the prefetching cache itself
- * assumes for the data it holds.
+ * A kept handle is not checked against the store when it is found again. The caller finds out that
+ * an object changed when a read on its handle fails, and then calls @ref forget so the next open
+ * asks the store.
  *
  * Thread-safe.
  */
@@ -131,6 +132,25 @@ class object_cache {
       drop_beyond_budget();
     }
     return object;
+  }
+
+  /**
+   * @brief Stop keeping @p object for @p path, so the next call of @ref find_or_open opens it
+   * again.
+   *
+   * Does nothing if the handle kept for @p path is another one, such as one opened after
+   * @p object was dropped, or if it is still being opened.
+   */
+  void forget(std::string const& path, io_object const& object)
+  {
+    std::lock_guard lock(_mutex);
+    auto const it = _objects.find(path);
+    if (it == _objects.end() || !it->second.kept || it->second.handle.get().get() != &object) {
+      return;
+    }
+    _retained_bytes -= it->second.bytes;
+    _lru.erase(it->second.lru);
+    _objects.erase(it);
   }
 
   /// Number of handles kept or being opened.

@@ -73,7 +73,7 @@ struct scan_cache::state {
   std::unique_ptr<io_context_registry> registry;
   std::shared_ptr<ioctx> context;
   std::shared_ptr<column_admission> admission;
-  std::unique_ptr<object_cache> objects;  // null unless objects are immutable
+  std::unique_ptr<object_cache> objects;
 
   state()                        = default;
   state(state const&)            = delete;
@@ -155,14 +155,12 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
     throw std::runtime_error("scan_cache: could not create the prefetching cache (see the log)");
   }
 
-  if (cfg.immutable_objects) {
-    // The footer bytes a probe saved are the memory an opened handle holds.
-    _state->objects =
-      std::make_unique<object_cache>(cfg.footer_cache_bytes, [](io_object const& object) {
-        auto const* rest = dynamic_cast<rest::rest_io_object const*>(&object);
-        return rest != nullptr && rest->stash() ? rest->stash()->size() : std::size_t{0};
-      });
-  }
+  // The footer bytes a probe saved are the memory an opened handle holds.
+  _state->objects =
+    std::make_unique<object_cache>(cfg.footer_cache_bytes, [](io_object const& object) {
+      auto const* rest = dynamic_cast<rest::rest_io_object const*>(&object);
+      return rest != nullptr && rest->stash() ? rest->stash()->size() : std::size_t{0};
+    });
 
   _state->admission = std::make_shared<column_admission>(column_admission_config{
     .budget_bytes =
@@ -174,20 +172,24 @@ scan_cache::~scan_cache() = default;
 
 std::unique_ptr<advising_reader> scan_cache::open(std::string const& path)
 {
-  // An open resolves the file's size, version tag and footer with one request. For immutable
-  // objects the handle is kept, so reopening needs none. Otherwise every open asks for the current
-  // version: chunks are cached by version, so those of an overwritten object are not read.
-  auto const open_object = [&] {
-    return _state->context->open_io_object(path, open_hint::parquet_footer_probe);
-  };
-  auto object = _state->objects ? _state->objects->find_or_open(path, open_object) : open_object();
+  // An open resolves the file's size, version tag and footer with one request. The handle is kept,
+  // so reopening needs none. The REST reactor sends the tag as If-Match on every data read, so a
+  // read of an object overwritten since fails instead of mixing versions; the handle is then
+  // dropped and the next open asks for the current version. Chunks are cached by version, so those
+  // of the old version are not read again.
+  auto object = _state->objects->find_or_open(
+    path, [&] { return _state->context->open_io_object(path, open_hint::parquet_footer_probe); });
+  // Without a strong tag the reads are not conditional, so the handle must not be reused.
+  if (!object->validation_tag_is_strong()) { _state->objects->forget(path, *object); }
   // The reader's context shares ownership of the whole cache, so the reader may outlive this
   // object. The aliasing pointer keeps `state` alive, not the context alone: it is safe only while
   // everything the context borrows (the reservation manager, the registry) is owned by `state`.
-  return std::make_unique<advising_reader>(std::shared_ptr<ioctx>(_state, _state->context.get()),
-                                           std::move(object),
-                                           _state->admission,
-                                           _min_advise_bytes);
+  return std::make_unique<advising_reader>(
+    std::shared_ptr<ioctx>(_state, _state->context.get()),
+    std::move(object),
+    _state->admission,
+    _min_advise_bytes,
+    [state = _state, path](io_object const& changed) { state->objects->forget(path, changed); });
 }
 
 void scan_cache::register_layout(std::string const& path,

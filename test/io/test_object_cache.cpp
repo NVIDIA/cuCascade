@@ -123,6 +123,25 @@ TEST_CASE("a handle larger than the budget is returned but not kept", "[io][obje
   CHECK(cache.retained_bytes() == 0);
 }
 
+TEST_CASE("a forgotten handle is opened again, and only its own handle is forgotten",
+          "[io][object_cache]")
+{
+  object_cache cache(100, [](io_object const&) { return std::size_t{10}; });
+  auto const old_version = std::make_shared<fake_object>("s3://b/a");
+  auto const new_version = std::make_shared<fake_object>("s3://b/a");
+  CHECK(cache.find_or_open("s3://b/a", [&] { return old_version; }) == old_version);
+  cache.forget("s3://b/a", *old_version);
+  CHECK(cache.size() == 0);
+  CHECK(cache.retained_bytes() == 0);
+  CHECK(cache.find_or_open("s3://b/a", [&] { return new_version; }) == new_version);
+  // A late report about the old handle leaves the new one kept.
+  cache.forget("s3://b/a", *old_version);
+  cache.forget("s3://b/other", *old_version);
+  CHECK(cache.size() == 1);
+  CHECK(cache.retained_bytes() == 10);
+  CHECK(cache.find_or_open("s3://b/a", [&] { return old_version; }) == new_version);
+}
+
 TEST_CASE("concurrent first opens of a path share one open", "[io][object_cache]")
 {
   object_cache cache;
