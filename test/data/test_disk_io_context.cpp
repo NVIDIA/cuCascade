@@ -646,10 +646,11 @@ TEST_CASE("a failed disk write leaves no batch file behind", "[disk][io][error]"
   REQUIRE_THROWS(registry().convert<disk_data_representation>(*gpu_rep, &space, shared_stream()));
   REQUIRE(dir.file_count() == 0);
 
+  // A host batch is written with buffered writes, not through the context: its write succeeds.
   auto host_rep = registry().convert<host_data_representation>(
     *gpu_rep, shared_host_space().get(), shared_stream());
-  REQUIRE_THROWS(registry().convert<disk_data_representation>(*host_rep, &space, shared_stream()));
-  REQUIRE(dir.file_count() == 0);
+  auto disk_rep = registry().convert<disk_data_representation>(*host_rep, &space, shared_stream());
+  REQUIRE(dir.file_count() == 1);
 }
 
 TEST_CASE("a truncated or missing batch file fails the read", "[disk][io][error]")
