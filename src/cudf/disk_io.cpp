@@ -20,7 +20,12 @@
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -120,16 +125,37 @@ void write_disk_file_device(io::ioctx& ctx,
 void write_disk_file_host(io::ioctx& ctx,
                           std::string const& path,
                           std::span<io::write_slice const> slices,
-                          std::size_t file_size)
+                          [[maybe_unused]] std::size_t file_size)
 {
   if (!ctx.supports_write()) {
     throw std::logic_error("disk tier: the io context of the DISK memory space cannot write");
   }
   if (slices.empty()) { return; }
-  auto const expected = total_bytes(slices);
-  auto const object   = ctx.open_io_object_for_write(path, batch_file_open_options(file_size));
-  await_on_unwind request{ctx.host_writev_async(*object, slices)};
-  check_transferred(request.get(), expected, "write", path);
+  // Buffered writes on a descriptor of this call, not a request to @p ctx: the tier above waits
+  // for a host batch to reach the file, and a context that writes host memory with O_DIRECT on
+  // one reactor empties a host tier at half the speed of the page cache on a parallel file system
+  // (0.8 against 1.8 GB/s per process on GPFS). generate_disk_file_path() created the file.
+  int const fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    throw std::runtime_error("disk tier: open of '" + path + "' failed: " + std::strerror(errno));
+  }
+  for (auto const& slice : slices) {
+    std::size_t done = 0;
+    while (done < slice.size()) {
+      auto const n = ::pwrite(
+        fd, slice.src + done, slice.size() - done, static_cast<off_t>(slice.offset() + done));
+      if (n < 0 && errno == EINTR) { continue; }
+      if (n <= 0) {
+        auto const why = n < 0 ? std::strerror(errno) : "no bytes written";
+        ::close(fd);
+        throw std::runtime_error("disk tier: write of '" + path + "' failed: " + why);
+      }
+      done += static_cast<std::size_t>(n);
+    }
+  }
+  if (::close(fd) != 0) {
+    throw std::runtime_error("disk tier: close of '" + path + "' failed: " + std::strerror(errno));
+  }
 }
 
 void read_disk_file_device(io::ioctx& ctx,

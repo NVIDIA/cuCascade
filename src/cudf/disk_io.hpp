@@ -87,11 +87,14 @@ void write_disk_file_device(io::ioctx& ctx,
                             std::size_t file_size);
 
 /**
- * @brief Write host buffers into an existing (freshly created) batch file and wait.
+ * @brief Write host buffers into an existing (freshly created) batch file with buffered writes.
  *
- * @param file_size Size the file will have; used as a preallocation hint.
+ * The bytes go through the page cache on a descriptor of this call, not through @p ctx; reads of
+ * the file and device writes stay on @p ctx.
+ *
+ * @param file_size Size the file will have; unused, kept beside write_disk_file_device's.
  * @throws std::logic_error if @p ctx cannot write.
- * @throws std::system_error / std::runtime_error on any I/O or short-write failure.
+ * @throws std::runtime_error on any I/O failure.
  */
 void write_disk_file_host(io::ioctx& ctx,
                           std::string const& path,
