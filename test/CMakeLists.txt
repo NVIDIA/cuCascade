@@ -173,6 +173,8 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     cucascade_cudf_tests
     # Utils
     utils/cudf_test_utils.cpp
+    # Replaces the global operator new for the whole test binary
+    utils/allocation_counter.cpp
     # Data tests (cudf-backed representations / converters / profiler)
     data/test_bandwidth_profiler.cpp
     data/test_data_batch.cpp

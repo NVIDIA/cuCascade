@@ -414,11 +414,47 @@ The core registry ships empty. `register_builtin_converters(registry)`, declared
 | `gpu_table_representation` | `host_data_packed_representation` | `cudf::pack()` on GPU -> `cudaMemcpyAsync` (D2H) to multi-block host allocation |
 | `host_data_packed_representation` | `gpu_table_representation` | `cudaMemcpyAsync` (H2D) from host blocks -> `cudf::unpack()` -> copy into a new `cudf::table` |
 | `host_data_packed_representation` | `host_data_packed_representation` | Block-by-block `std::memcpy` + metadata copy (cross-NUMA copy) |
-| `gpu_table_representation` | `gpu_table_representation` | Same device: `clone()`. Cross device: per-buffer `cudaMemcpyPeerAsync`, or a copy staged through pinned host blocks when peer DMA does not work |
+| `gpu_table_representation` | `gpu_table_representation` | Same device: `clone()`. Cross-device: the peer route (`cudaMemcpyPeerAsync`) or the host-staged pipeline (see below) |
 | `host_data_representation` | `disk_data_representation` | Writes each column buffer from the host blocks to a new file through the disk space's io context |
 | `disk_data_representation` | `host_data_representation` | Reads each column buffer from the file into newly allocated pinned host blocks |
 | `gpu_table_representation` | `disk_data_representation` | Writes all GPU column buffers to a new file with one vectored request on the disk space's io context |
 | `disk_data_representation` | `gpu_table_representation` | Allocates device buffers and fills them with one vectored request on the disk space's io context (the uring context stages the data through its own pinned host memory), then reconstructs the `cudf::column` tree |
+
+### GPU to GPU: Copy Routes
+
+The GPU -> GPU converter rebuilds the column tree on the destination GPU and copies every leaf
+buffer (data, validity mask, offsets, chars) into a newly allocated destination buffer. It does not
+pack or unpack the table. The bytes take one of two copy routes:
+
+- **Peer route**: each leaf buffer is copied directly between the two GPUs with
+  `cudaMemcpyPeerAsync` on the target stream.
+- **Host-staged route**: the bytes go from the source GPU into pinned host memory and from there to
+  the destination GPU. It runs as the host-staged pipeline: the table's leaf buffers are treated as
+  one byte stream and cut into chunks, and each chunk passes through one of a few staging slots, so
+  that the source-to-host copy of one chunk overlaps the host-to-destination copy of another. The
+  staging slots are reserved from a HOST memory space for the duration of the conversion.
+
+`register_builtin_converters(registry, manager, config)` takes the `memory_reservation_manager`
+providing HOST staging spaces and an optional `cross_gpu_copy_config` with the chunk size, the
+pipeline depth (number of staging slots) and the route selection. By default the route is chosen
+per device pair: the peer route when a byte-verified peer copy between the two GPUs works, the
+host-staged route otherwise. `copy_route_selection::peer` and `copy_route_selection::host_staged`
+force one route.
+
+```cpp
+// Defaults: automatic route, 8 MiB chunks, 4 staging slots.
+register_builtin_converters(registry, manager);
+
+// Always stage through host memory, with 16 MiB chunks.
+register_builtin_converters(
+    registry,
+    manager,
+    {.chunk_size_bytes = 16ULL << 20, .route = copy_route_selection::host_staged});
+```
+
+Both routes learn the chars size of every strings column up front with one batched read, reject a
+source table whose column views are sliced, and have completed every copy when the conversion
+returns.
 
 ### Conversion Flow
 

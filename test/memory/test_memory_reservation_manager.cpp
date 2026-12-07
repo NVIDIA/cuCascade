@@ -42,6 +42,7 @@
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
+#include <cucascade/memory/topology_discovery.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
@@ -52,6 +53,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -119,6 +121,148 @@ TEST_CASE("Single-Device Memory Space Access", "[memory_space]")
 
   // Verify all memory spaces are different objects
   REQUIRE(gpu_device_0 != host_numa_0);
+}
+
+TEST_CASE("get_host_memory_space_near_gpu selects the paired HOST space or falls back to the first",
+          "[memory_space]")
+{
+  constexpr std::size_t capacity   = 1UL << 20;
+  constexpr std::size_t block_size = 1UL << 16;
+  auto make_manager                = [&](std::initializer_list<int> host_numa_ids,
+                          std::optional<int> preferred_host_id = std::nullopt) {
+    std::vector<memory_space_config> configs;
+    configs.emplace_back(
+      gpu_memory_space_config{.device_id       = 0,
+                                             .memory_capacity = 64UL << 20,
+                                             .mr_factory_fn = cucascade::test::make_shared_current_device_resource,
+                                             .preferred_host_id = preferred_host_id});
+    for (int numa_id : host_numa_ids) {
+      configs.emplace_back(
+        cucascade::test::malloc_host_space_config(numa_id, capacity, block_size, 4));
+    }
+    return std::make_unique<memory_reservation_manager>(std::move(configs));
+  };
+
+  int gpu_node = -1;
+  {
+    topology_discovery discovery;
+    if (discovery.discover() && !discovery.get_topology().gpus.empty()) {
+      gpu_node = discovery.get_topology().gpus.front().numa_node;
+    }
+  }
+
+  SECTION("no HOST space")
+  {
+    auto manager = make_manager({});
+    CHECK(manager->get_host_memory_space_near_gpu(0) == nullptr);
+  }
+  SECTION("HOST spaces on other NUMA nodes only: the first one configured")
+  {
+    auto manager = make_manager({gpu_node + 7, gpu_node + 3});
+    CHECK(manager->get_host_memory_space_near_gpu(0) ==
+          manager->get_memory_space(Tier::HOST, gpu_node + 7));
+  }
+  SECTION("a HOST space on the GPU's discovered NUMA node, configured last")
+  {
+    if (gpu_node < 0) { SKIP("the NUMA node of GPU 0 is unknown"); }
+    auto manager = make_manager({gpu_node + 7, gpu_node});
+    CHECK(manager->get_host_memory_space_near_gpu(0) ==
+          manager->get_memory_space(Tier::HOST, gpu_node));
+  }
+  SECTION("preferred_host_id pairs each GPU with its configured HOST space across regions")
+  {
+    std::vector<memory_space_config> configs;
+    configs.emplace_back(
+      gpu_memory_space_config{.device_id       = 0,
+                              .memory_capacity = 64UL << 20,
+                              .mr_factory_fn = cucascade::test::make_shared_current_device_resource,
+                              .preferred_host_id = 20});
+    configs.emplace_back(
+      gpu_memory_space_config{.device_id       = 1,
+                              .memory_capacity = 64UL << 20,
+                              .mr_factory_fn = cucascade::test::make_shared_current_device_resource,
+                              .preferred_host_id = 10});
+    configs.emplace_back(cucascade::test::malloc_host_space_config(10, capacity, block_size, 4));
+    configs.emplace_back(cucascade::test::malloc_host_space_config(20, capacity, block_size, 4));
+
+    memory_reservation_manager manager{std::move(configs)};
+    CHECK(manager.get_host_memory_space_near_gpu(0) == manager.get_memory_space(Tier::HOST, 20));
+    CHECK(manager.get_host_memory_space_near_gpu(1) == manager.get_memory_space(Tier::HOST, 10));
+    const memory_reservation_manager& const_manager = manager;
+    CHECK(const_manager.get_host_memory_space_near_gpu(0) ==
+          const_manager.get_memory_space(Tier::HOST, 20));
+  }
+  SECTION("configurator pairs GPUs with HOST spaces under both host ID policies")
+  {
+    topology_discovery discovery;
+    if (!discovery.discover() || discovery.get_topology().gpus.empty()) {
+      SKIP("requires at least one GPU in topology");
+    }
+    auto const host_mr_factory =
+      [](int, std::size_t) -> cuda::mr::any_resource<cuda::mr::device_accessible> {
+      return cucascade::test::malloc_host_space_config(0, capacity, block_size, 4)
+        .mr_factory_fn(0, capacity);
+    };
+
+    // Single-GPU synthetic NUMA check: runs even on single-GPU CI machines.
+    {
+      system_topology_info topology = discovery.get_topology();
+      int const dev0                = static_cast<int>(topology.gpus.front().id);
+      topology.gpus.resize(1);
+      topology.num_gpus          = 1;
+      topology.gpus[0].numa_node = 42;
+      topology.numa_nodes        = {numa_topology_info{.id               = 42,
+                                                       .memory_capacity  = 64ULL << 30,
+                                                       .free_memory      = 32ULL << 30,
+                                                       .has_cpus         = true,
+                                                       .is_device_memory = false}};
+      topology.num_numa_nodes    = 1;
+
+      reservation_manager_configurator builder;
+      builder.set_gpu_ids({dev0})
+        .set_gpu_usage_limit(64UL << 20)
+        .set_gpu_memory_resource_factory(cucascade::test::make_shared_current_device_resource)
+        .use_numa_id_as_host_id()
+        .set_per_numa_region_capacity(capacity)
+        .set_host_pool_features(block_size, 4, 1)
+        .set_host_memory_resource_factory(host_mr_factory);
+
+      std::vector<memory_space_config> configs;
+      // Place an unrelated HOST space first so fallback hosts.front() would pick the wrong one.
+      configs.push_back(cucascade::test::malloc_host_space_config(7, capacity, block_size, 4));
+      for (auto& cfg : builder.build(topology)) {
+        configs.push_back(std::move(cfg));
+      }
+      memory_reservation_manager manager{std::move(configs)};
+      CHECK(manager.get_host_memory_space_near_gpu(dev0) ==
+            manager.get_memory_space(Tier::HOST, 42));
+    }
+
+    if (discovery.get_topology().gpus.size() >= 2) {
+      system_topology_info topology = discovery.get_topology();
+      topology.gpus.resize(2);
+      topology.num_gpus          = 2;
+      topology.gpus[0].numa_node = 0;
+      topology.gpus[1].numa_node = 0;  // Both GPUs on NUMA 0, yet distinct HOST space IDs
+      reservation_manager_configurator builder;
+      builder.set_gpu_ids({0, 1})
+        .set_gpu_usage_limit(64UL << 20)
+        .set_gpu_memory_resource_factory(cucascade::test::make_shared_current_device_resource)
+        .use_gpu_id_as_host_id()
+        .set_per_numa_region_capacity(capacity)
+        .set_host_pool_features(block_size, 4, 1)
+        .set_host_memory_resource_factory(host_mr_factory);
+      memory_reservation_manager manager{builder.build(topology)};
+      CHECK(manager.get_host_memory_space_near_gpu(0) == manager.get_memory_space(Tier::HOST, 0));
+      CHECK(manager.get_host_memory_space_near_gpu(1) == manager.get_memory_space(Tier::HOST, 1));
+    }
+  }
+  SECTION("a GPU that does not exist: the first HOST space")
+  {
+    auto manager = make_manager({5, 2});
+    CHECK(manager->get_host_memory_space_near_gpu(1 << 20) ==
+          manager->get_memory_space(Tier::HOST, 5));
+  }
 }
 
 TEST_CASE("Downgrade decisions measure the bytes in use from the capacity", "[memory_space]")

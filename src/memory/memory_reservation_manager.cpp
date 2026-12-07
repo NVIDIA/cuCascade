@@ -20,6 +20,7 @@
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/numa_region_pinned_host_allocator.hpp>
+#include <cucascade/memory/topology_discovery.hpp>
 #include <cucascade/utils/overloaded.hpp>
 
 #include <rmm/cuda_device.hpp>
@@ -124,13 +125,29 @@ memory_reservation_manager::memory_reservation_manager(std::vector<memory_space_
     throw std::invalid_argument("At least one memory_space configuration must be provided");
   }
 
+  std::unordered_map<int, int> preferred_host_ids;
+  std::size_t gpu_count          = 0;
+  bool missing_preferred_host_id = false;
+
   // Create memory_space instances
-  for (auto& config : configs) {
+  for (const auto& config : configs) {
     std::visit(utils::overloaded{
-                 [&](auto&& specific_config) {
-                   _memory_spaces.emplace_back(std::make_unique<memory_space>(specific_config));
+                 [&](const gpu_memory_space_config& gpu_config) {
+                   ++gpu_count;
+                   if (gpu_config.preferred_host_id.has_value()) {
+                     preferred_host_ids[gpu_config.device_id] = *gpu_config.preferred_host_id;
+                   } else {
+                     missing_preferred_host_id = true;
+                   }
+                   _memory_spaces.emplace_back(std::make_unique<memory_space>(gpu_config));
                  },
-                 [](std::monostate&) {
+                 [&](const host_memory_space_config& host_config) {
+                   _memory_spaces.emplace_back(std::make_unique<memory_space>(host_config));
+                 },
+                 [&](const disk_memory_space_config& disk_config) {
+                   _memory_spaces.emplace_back(std::make_unique<memory_space>(disk_config));
+                 },
+                 [](const std::monostate&) {
                    throw std::invalid_argument("Unknown memory_space configuration type");
                  }},
                config);
@@ -138,6 +155,27 @@ memory_reservation_manager::memory_reservation_manager(std::vector<memory_space_
 
   // Build lookup tables
   build_lookup_tables();
+
+  // Resolve GPU -> HOST affinity once when there is a choice among HOST spaces.
+  if (get_mutable_memory_spaces_for_tier(Tier::HOST).size() > 1) {
+    for (auto const& [gpu_id, host_id] : preferred_host_ids) {
+      if (memory_space* local = get_mutable_memory_space(Tier::HOST, host_id)) {
+        _gpu_to_host_space[gpu_id] = local;
+      }
+    }
+    if (gpu_count == 0 || missing_preferred_host_id) {
+      topology_discovery discovery;
+      if (discovery.discover()) {
+        for (auto const& gpu : discovery.get_topology().gpus) {
+          int const gpu_id = static_cast<int>(gpu.id);
+          if (preferred_host_ids.contains(gpu_id)) { continue; }
+          if (memory_space* local = get_mutable_memory_space(Tier::HOST, gpu.numa_node)) {
+            _gpu_to_host_space[gpu_id] = local;
+          }
+        }
+      }
+    }
+  }
 }
 
 memory_reservation_manager::~memory_reservation_manager()
@@ -174,6 +212,25 @@ const memory_space* memory_reservation_manager::get_memory_space(Tier tier, int3
 memory_space* memory_reservation_manager::get_memory_space(Tier tier, int32_t device_id)
 {
   return get_mutable_memory_space(tier, device_id);
+}
+
+const memory_space* memory_reservation_manager::get_host_memory_space_near_gpu(
+  int gpu_device_id) const noexcept
+{
+  if (auto it = _gpu_to_host_space.find(gpu_device_id); it != _gpu_to_host_space.end()) {
+    return it->second;
+  }
+  std::span<const memory_space*> const hosts = get_memory_spaces_for_tier(Tier::HOST);
+  return hosts.empty() ? nullptr : hosts.front();
+}
+
+memory_space* memory_reservation_manager::get_host_memory_space_near_gpu(int gpu_device_id) noexcept
+{
+  if (auto it = _gpu_to_host_space.find(gpu_device_id); it != _gpu_to_host_space.end()) {
+    return it->second;
+  }
+  std::span<memory_space*> const hosts = get_mutable_memory_spaces_for_tier(Tier::HOST);
+  return hosts.empty() ? nullptr : hosts.front();
 }
 
 std::span<const memory_space*> memory_reservation_manager::get_memory_spaces_for_tier(
