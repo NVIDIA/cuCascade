@@ -26,7 +26,6 @@
 
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
-#include <cucascade/memory/small_pinned_host_memory_resource.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/filling.hpp>
@@ -47,7 +46,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -55,13 +53,12 @@
 namespace {
 
 using cucascade::memory::pinned_host_pool_memory_resource;
-using cucascade::memory::small_pinned_host_memory_resource;
 
 /**
  * @brief Forwards every request to an upstream pinned resource and records the largest requested
  *        size in a counter the caller owns.
  *
- * cudf keeps a non-owning reference to the installed resource, so the recorder, its upstream and
+ * cudf keeps a non-owning reference to the installed resource, so the recorder, its upstream, and
  * the counter must outlive the installation.
  */
 class largest_request_recorder {
@@ -174,10 +171,13 @@ class scoped_cudf_pinned_provider {
 TEST_CASE("cudf serves pinned requests above 8 KiB from the pinned host pool",
           "[pinned_host_pool][cudf]")
 {
+  // Maximum slab size of the legacy small_pinned_host_memory_resource (and the pinned threshold
+  // documented for it); cudf's unconditional pinned paths still request buffers above it.
+  constexpr std::size_t legacy_slab_limit = std::size_t{8} << 10;
   constexpr int test_numa_node            = 0;
   constexpr std::size_t pool_limit        = std::size_t{64} << 20;
   constexpr cudf::size_type num_rows      = 1 << 18;
-  constexpr cudf::size_type rows_per_page = 1 << 10;
+  constexpr cudf::size_type rows_per_page = 1 << 8;
   pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   REQUIRE(pool.reserved_bytes() == 0);
 
@@ -185,7 +185,7 @@ TEST_CASE("cudf serves pinned requests above 8 KiB from the pinned host pool",
   largest_request_recorder recorder{pool, largest_request};
   auto const stream = cudf::get_default_stream();
   {
-    scoped_cudf_pinned_threshold const threshold{std::numeric_limits<std::size_t>::max()};
+    scoped_cudf_pinned_threshold const threshold{legacy_slab_limit};
     scoped_cudf_pinned_provider const installed{recorder};
 
     std::vector<std::unique_ptr<cudf::column>> columns;
@@ -193,12 +193,14 @@ TEST_CASE("cudf serves pinned requests above 8 KiB from the pinned host pool",
       cudf::sequence(num_rows, cudf::numeric_scalar<std::int64_t>{0, true, stream}));
     cudf::table const expected{std::move(columns)};
 
-    // cudf's largest pinned requests here are per-page metadata arrays, so many small pages push
-    // them above 8 KiB.
+    // cudf's largest pinned requests here are per-page metadata arrays, and pages are bounded below
+    // by the page fragment size (default 5000 rows), so shrinking both pushes the metadata request
+    // well above 8 KiB.
     std::vector<char> buffer;
     auto const write_options =
       cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected.view())
         .max_page_size_rows(rows_per_page)
+        .max_page_fragment_size(rows_per_page)
         .build();
     cudf::io::write_parquet(write_options);
     REQUIRE_FALSE(buffer.empty());
@@ -214,6 +216,6 @@ TEST_CASE("cudf serves pinned requests above 8 KiB from the pinned host pool",
   }
   stream.sync();
 
-  CHECK(largest_request.load() > small_pinned_host_memory_resource::MAX_SLAB_SIZE);
+  CHECK(largest_request.load() > legacy_slab_limit);
   CHECK(pool.allocated_bytes() == 0);
 }
