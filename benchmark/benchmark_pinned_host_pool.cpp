@@ -66,13 +66,19 @@ constexpr std::size_t kColdGrowthThreads = 8;
 using clock_type = std::chrono::steady_clock;
 
 [[nodiscard]] double seconds_since(clock_type::time_point start)
-{ return std::chrono::duration<double>(clock_type::now() - start).count(); }
+{
+  return std::chrono::duration<double>(clock_type::now() - start).count();
+}
 
 [[nodiscard]] std::size_t size_arg(benchmark::State const& state)
-{ return static_cast<std::size_t>(state.range(0)); }
+{
+  return static_cast<std::size_t>(state.range(0));
+}
 
 [[nodiscard]] rmm::cuda_stream make_stream()
-{ return rmm::cuda_stream{rmm::cuda_stream::flags::non_blocking}; }
+{
+  return rmm::cuda_stream{rmm::cuda_stream::flags::non_blocking};
+}
 
 /**
  * @brief Returns the message of the exception held by @p error.
@@ -108,7 +114,9 @@ void run_or_skip_with_error(benchmark::State& state, Fn&& fn)
  * which can exceed small requests, so the limit is floored at @c kMinPoolBytes and doubled.
  */
 [[nodiscard]] constexpr std::size_t pool_limit(std::size_t bytes)
-{ return std::max(kMinPoolBytes, 2 * bytes); }
+{
+  return std::max(kMinPoolBytes, 2 * bytes);
+}
 
 /**
  * @brief Allocates `bytes` on `stream`, waits for the allocation and writes its first byte from the
