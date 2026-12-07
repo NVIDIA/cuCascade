@@ -27,9 +27,7 @@ Tooling and environments come from pixi (`pixi.toml`); lint tool versions are pi
 - Test everything: `pixi run test` (`ctest` in `build/release`; it does not build first).
 - Run a subset: filter test binaries with Catch2 tags, e.g.
   `./build/release/test/cucascade_cudf_tests "[data_batch]"` (`--list-tags` to discover them).
-  Binaries run without `pixi run`. For pinned host pool concurrency, use
-  `ctest --test-dir build/release -R '^cucascade_pinned_host_pool_concurrency$' --output-on-failure`
-  to enforce the watchdog deadline.
+  Binaries run without `pixi run`.
 - Lint and format: `pixi run lint` (pre-commit; hooks rewrite files in place). Run one hook with
   `pixi run pre-commit run clang-format --files <paths>`; don't use another clang-format version.
 - Benchmarks: `./build/release/benchmark/cucascade_benchmarks --benchmark_filter=<regex>` (the

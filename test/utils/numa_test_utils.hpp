@@ -23,14 +23,17 @@
  *        dependency.
  */
 
+#include "memory/numa_affinity.hpp"
+
 #include <catch2/catch_all.hpp>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
-#include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
@@ -48,48 +51,14 @@ namespace detail {
  */
 [[nodiscard]] inline std::vector<int> parse_node_list(std::string_view text)
 {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ||
-                           text.back() == '\n')) {
-    text.remove_suffix(1);
-  }
-  if (text.empty()) { return {}; }
-
-  auto const parse_id = [text](std::string_view token) {
-    int value{};
-    auto const [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
-    if (error != std::errc{} || end != token.data() + token.size() || value < 0) {
-      throw std::runtime_error{"invalid NUMA node list: '" + std::string{text} + "'"};
-    }
-    return value;
-  };
-
-  std::vector<int> nodes;
-  std::string_view rest = text;
-  while (!rest.empty()) {
-    auto const comma      = rest.find(',');
-    std::string_view item = rest.substr(0, comma);
-    rest            = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
-    auto const dash = item.find('-');
-    int const first = parse_id(item.substr(0, dash));
-    int const last  = dash == std::string_view::npos ? first : parse_id(item.substr(dash + 1));
-    if (last < first) {
-      throw std::runtime_error{"invalid NUMA node list: '" + std::string{text} + "'"};
-    }
-    for (int node = first; node <= last; ++node) {
-      nodes.push_back(node);
-    }
-  }
-  std::sort(nodes.begin(), nodes.end());
-  nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
-  return nodes;
+  auto const mask = cucascade::memory::detail::kernel_bitmask::parse_list(text);
+  if (!mask) { throw std::runtime_error{"invalid NUMA node list: '" + std::string{text} + "'"}; }
+  return mask->ids();
 }
 
 /**
- * @brief Reads one line from `path` and parses it as a kernel node range list, or returns
- *        `std::nullopt` if `path` cannot be opened.
+ * @brief Reads one line from @p path and parses it as a kernel node range list, or returns
+ *        @c std::nullopt if @p path cannot be opened.
  */
 [[nodiscard]] inline std::optional<std::vector<int>> read_node_list_file(char const* path)
 {
@@ -101,7 +70,7 @@ namespace detail {
 }
 
 /**
- * @brief Reads `Mems_allowed_list` from `/proc/self/status`, or returns `std::nullopt` if
+ * @brief Reads `Mems_allowed_list` from `/proc/self/status`, or returns @c std::nullopt if
  *        unavailable.
  */
 [[nodiscard]] inline std::optional<std::vector<int>> read_mems_allowed()
@@ -118,7 +87,7 @@ namespace detail {
 }
 
 /**
- * @brief Keeps only elements of sorted `nodes` that also appear in sorted `allowed`.
+ * @brief Keeps only elements of sorted @p nodes that also appear in sorted @p allowed.
  */
 inline void intersect_sorted(std::vector<int>& nodes, std::vector<int> const& allowed)
 {
@@ -130,12 +99,12 @@ inline void intersect_sorted(std::vector<int>& nodes, std::vector<int> const& al
 }  // namespace detail
 
 /**
- * @brief Returns the ids of the host NUMA nodes usable by this process, in increasing order.
+ * @brief Returns the ids of the process-usable host NUMA nodes, in increasing order.
  *
- * Intersects `/sys/devices/system/node/has_memory` with `has_cpu` (excluding CPU-less GPU HBM and
- * CXL device-memory nodes) and `/proc/self/status`'s `Mems_allowed_list` (respecting `cpuset`
- * memory constraints). A kernel built without NUMA support has no `has_memory` file and counts as
- * the single node 0.
+ * Identifies hardware host-backing NUMA nodes by intersecting `/sys/devices/system/node/has_memory`
+ * with `has_cpu` (excluding CPU-less GPU HBM and CXL device-memory nodes), then intersects with
+ * `/proc/self/status`'s `Mems_allowed_list` to respect process `cpuset` memory constraints. A
+ * kernel built without NUMA support has no `has_memory` file and counts as the single node 0.
  *
  * @throws std::runtime_error if a present node-list file does not hold a valid range list.
  */
@@ -153,12 +122,12 @@ inline void intersect_sorted(std::vector<int>& nodes, std::vector<int> const& al
 }
 
 /**
- * @brief Returns the number of host NUMA nodes usable by this process.
+ * @brief Returns the number of process-usable host NUMA nodes.
  */
 [[nodiscard]] inline std::size_t numa_node_count() { return host_numa_nodes().size(); }
 
 /**
- * @brief Returns the NUMA node that holds the page containing `address`.
+ * @brief Returns the NUMA node that holds the page containing @p address.
  *
  * Queries the kernel through the raw `move_pages` system call with no target nodes, which reports
  * placement without moving anything. The page must already be backed by memory, for example by
@@ -167,12 +136,27 @@ inline void intersect_sorted(std::vector<int>& nodes, std::vector<int> const& al
  *
  * @param address Any address inside the page to look up.
  * @return The NUMA node id holding the page.
- * @throws std::system_error if the system call fails for another reason or reports an error for the
- *         page.
+ * @throws std::system_error if querying the page size or calling `move_pages` fails for another
+ *         reason, or if `move_pages` reports an error for the page.
+ * @throws std::runtime_error if `sysconf(_SC_PAGESIZE)` does not report a power-of-two page size.
  */
 [[nodiscard]] inline int numa_node_of_page(void const* address)
 {
-  void* page = const_cast<void*>(address);
+  errno                = 0;
+  long const raw_bytes = ::sysconf(_SC_PAGESIZE);
+  if (raw_bytes <= 0) {
+    int const error = errno;
+    if (error != 0) {
+      throw std::system_error{error, std::generic_category(), "sysconf(_SC_PAGESIZE)"};
+    }
+    throw std::runtime_error{"sysconf(_SC_PAGESIZE) returned a non-positive page size"};
+  }
+  auto const page_bytes = static_cast<std::uintptr_t>(raw_bytes);
+  if (!std::has_single_bit(page_bytes)) {
+    throw std::runtime_error{"OS page size is not a power of two"};
+  }
+  void* page = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(address) &
+                                       ~(page_bytes - std::uintptr_t{1}));
   int status{};
   long const result =
     ::syscall(SYS_move_pages, 0L, 1UL, &page, static_cast<int const*>(nullptr), &status, 0L);

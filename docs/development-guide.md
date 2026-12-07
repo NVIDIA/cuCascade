@@ -332,7 +332,7 @@ A `device_sync_listener` synchronizes the GPU after each test case to catch asyn
 
 ### Running Specific Tests
 
-CTest registers each test executable as a single test, so `ctest -R` selects whole executables. To run a subset, pass a Catch2 test spec (tags, test names, `*` wildcards) to the executable:
+CTest registers each test executable at the suite level (with `[pinned_host_pool_concurrency]` split into its own serial watchdog entry `cucascade_pinned_host_pool_concurrency`), so `ctest -R` selects CTest entries rather than individual Catch2 cases. To run a subset, pass a Catch2 test spec (tags, test names, `*` wildcards) to the executable:
 
 ```bash
 # Run all tests
@@ -340,6 +340,9 @@ pixi run test
 
 # Run one executable through CTest
 ctest --test-dir build/release -R cucascade_io_tests --output-on-failure
+
+# Run pinned host pool concurrency tests under their 120s CTest watchdog
+ctest --test-dir build/release -R '^cucascade_pinned_host_pool_concurrency$' --output-on-failure
 
 # Run with Catch2 filters
 ./build/release/test/cucascade_cudf_tests "[data_batch]"

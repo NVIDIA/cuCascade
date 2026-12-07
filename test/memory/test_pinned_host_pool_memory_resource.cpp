@@ -16,6 +16,7 @@
  */
 
 #include "utils/child_test_runner.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/numa_test_utils.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -28,7 +29,6 @@
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
-#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
@@ -38,9 +38,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -69,28 +71,26 @@ constexpr std::size_t pool_alignment = pinned_host_pool_memory_resource::pool_al
 /** @brief How long any single wait made by these helpers may take before the test fails. */
 constexpr auto wait_timeout = std::chrono::seconds{30};
 
-/** @brief Thrown when a bounded wait in a test helper exceeds `wait_timeout`. */
+/** @brief Thrown when a bounded wait in a test helper exceeds @c wait_timeout. */
 struct wait_timeout_error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
 /**
- * @brief Polls `done` until it returns true.
- *
- * Yields between the first polls and then sleeps briefly, so a long wait does not occupy a core.
- *
- * @throws wait_timeout_error naming `what` if `done` is still false after `wait_timeout`.
+ * @brief Polls @p done until it returns true, yielding for the first @p yielding_polls iterations
+ *        and then sleeping briefly so a long wait does not occupy a core.
+ * @throws wait_timeout_error if @p done does not return true before @p wait_timeout.
  */
 template <typename Predicate>
-void wait_until(Predicate&& done, char const* what)
+void wait_until(Predicate&& done, char const* what, int yielding_polls = 64)
 {
-  constexpr int yielding_polls = 64;
-  auto const deadline          = std::chrono::steady_clock::now() + wait_timeout;
-  for (int poll = 0; !done(); ++poll) {
+  auto const deadline = std::chrono::steady_clock::now() + wait_timeout;
+  for (int poll = 0; !done();) {
     if (std::chrono::steady_clock::now() > deadline) {
       throw wait_timeout_error{std::string{what} + " timed out"};
     }
     if (poll < yielding_polls) {
+      ++poll;
       std::this_thread::yield();
     } else {
       std::this_thread::sleep_for(std::chrono::microseconds{50});
@@ -98,11 +98,14 @@ void wait_until(Predicate&& done, char const* what)
   }
 }
 
-/** @brief Owns a non-blocking CUDA stream on the current device. */
+/** @brief Scoped non-blocking CUDA stream on the current device. */
 class test_stream {
  public:
   test_stream() { CUCASCADE_CUDA_TRY(cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)); }
-  ~test_stream() { (void)cudaStreamDestroy(_stream); }
+  ~test_stream()
+  {
+    if (_stream != nullptr) { (void)cudaStreamDestroy(_stream); }
+  }
   test_stream(test_stream const&)            = delete;
   test_stream& operator=(test_stream const&) = delete;
 
@@ -110,11 +113,14 @@ class test_stream {
   [[nodiscard]] cuda::stream_ref ref() const noexcept { return cuda::stream_ref{_stream}; }
   void sync() const { CUCASCADE_CUDA_TRY(cudaStreamSynchronize(_stream)); }
 
+  /// Drops ownership without destroying the stream, deferring reclamation to process exit.
+  void abandon() noexcept { _stream = nullptr; }
+
  private:
   cudaStream_t _stream{};
 };
 
-/** @brief Owns a CUDA event created without timing. */
+/** @brief Scoped CUDA event without timing */
 class test_event {
  public:
   test_event() { CUCASCADE_CUDA_TRY(cudaEventCreateWithFlags(&_event, cudaEventDisableTiming)); }
@@ -128,21 +134,33 @@ class test_event {
   cudaEvent_t _event{};
 };
 
-/** @brief Owns a device buffer from `cudaMalloc`. */
+/** @brief Scoped device buffer from @c cudaMalloc. */
 class device_buffer {
  public:
   explicit device_buffer(std::size_t bytes) { CUCASCADE_CUDA_TRY(cudaMalloc(&_ptr, bytes)); }
-  ~device_buffer() { (void)cudaFree(_ptr); }
+  ~device_buffer()
+  {
+    if (_ptr != nullptr) { (void)cudaFree(_ptr); }
+  }
   device_buffer(device_buffer const&)            = delete;
   device_buffer& operator=(device_buffer const&) = delete;
 
   [[nodiscard]] void* get() const noexcept { return _ptr; }
 
+  /**
+   * @brief Drops ownership without calling synchronous @c cudaFree, deferring reclamation to
+   *        process exit.
+   */
+  void abandon() noexcept { _ptr = nullptr; }
+
  private:
   void* _ptr{};
 };
 
-/** @brief Records `event` on `stream` and waits up to `wait_timeout` for it to complete. */
+/**
+ * @brief Records @p event on @p stream and waits up to @c wait_timeout for it to complete.
+ * @throws wait_timeout_error if @p event does not complete before @c wait_timeout.
+ */
 void wait_for_event(cudaEvent_t event, cudaStream_t stream)
 {
   CUCASCADE_CUDA_TRY(cudaEventRecord(event, stream));
@@ -157,10 +175,7 @@ void wait_for_event(cudaEvent_t event, cudaStream_t stream)
 }
 
 /**
- * @brief Waits for the work queued so far on `stream`.
- *
- * Waits on an event rather than the whole stream, so work that other threads keep adding to a
- * shared stream cannot delay the caller indefinitely.
+ * @brief Waits for the work queued so far on @p stream.
  */
 void wait_for_stream(cudaStream_t stream)
 {
@@ -168,7 +183,7 @@ void wait_for_stream(cudaStream_t stream)
   wait_for_event(event.get(), stream);
 }
 
-/** @brief Returns byte `i` of the test pattern derived from `seed`. */
+/** @brief Returns byte @p i of the test pattern derived from @p seed. */
 [[nodiscard]] constexpr std::uint8_t pattern_byte(std::size_t i, std::uint8_t seed) noexcept
 {
   auto const mixed = i ^ (i >> 8) ^ (i >> 16);
@@ -176,7 +191,9 @@ void wait_for_stream(cudaStream_t stream)
                                    std::size_t{0xFF});
 }
 
-/** @brief Throws `std::runtime_error` unless `pinned` holds the pattern for `seed`. */
+/**
+ * @brief Throws @c std::runtime_error unless @p pinned holds the pattern for @p seed.
+ */
 void require_pattern(void const* pinned, std::size_t bytes, std::uint8_t seed)
 {
   auto const* const host = static_cast<std::uint8_t const*>(pinned);
@@ -188,40 +205,27 @@ void require_pattern(void const* pinned, std::size_t bytes, std::uint8_t seed)
   }
 }
 
+/// Checks that `pinned` holds data through a host -> device -> host trip on `stream`.
+/// The host writes the pattern for `seed`, the pattern is copied to `device`, the host clears
+/// `pinned`, the device copy is copied back and the bytes are compared. The caller must have made
+/// `pinned` usable by the host and by `stream`, and `device` must hold `bytes`.
+/// Throws `std::runtime_error` if a CUDA call fails, a wait times out or the bytes differ.
+
 /**
- * @brief Checks that `pinned` holds data through a host -> device -> host trip on `stream`.
+ * @brief Checks that @p pinned holds data through a host -> device -> host trip on @p stream.
  *
- * The host writes the pattern for `seed`, the pattern is copied to `device`, the host clears
- * `pinned`, the device copy is copied back and the bytes are compared. The caller must have made
- * `pinned` usable by the host and by `stream`, and `device` must hold `bytes`.
- *
+ * The host writes the pattern for @p seed, the pattern is copied to @p device, the host clears @p
+ * pinned, the device copy is copied back and the bytes are compared. The caller must have made @p
+ * pinned usable by the host and by @p stream, and @p device must hold @p bytes.
  * @throws std::runtime_error if a CUDA call fails, a wait times out or the bytes differ.
  */
 void round_trip(
   void* pinned, std::size_t bytes, void* device, cudaStream_t stream, std::uint8_t seed)
 {
   test_event const event;
-  bool copy_in_flight         = false;
-  bool copy_timed_out         = false;
-  auto const drain_on_failure = cucascade::utils::on_scope_exit([&]() noexcept {
-    if (!copy_in_flight || copy_timed_out) { return; }
-    auto const deadline = std::chrono::steady_clock::now() + wait_timeout;
-    while (cudaStreamQuery(stream) == cudaErrorNotReady) {
-      if (std::chrono::steady_clock::now() > deadline) { return; }
-      std::this_thread::sleep_for(std::chrono::microseconds{50});
-    }
-  });
-
   auto const run_copy = [&](void* dst, void const* src, cudaMemcpyKind kind) {
     CUCASCADE_CUDA_TRY(cudaMemcpyAsync(dst, src, bytes, kind, stream));
-    copy_in_flight = true;
-    try {
-      wait_for_event(event.get(), stream);
-      copy_in_flight = false;
-    } catch (wait_timeout_error const&) {
-      copy_timed_out = true;
-      throw;
-    }
+    wait_for_event(event.get(), stream);
   };
 
   auto* const host = static_cast<std::uint8_t*>(pinned);
@@ -234,20 +238,25 @@ void round_trip(
   require_pattern(pinned, bytes, seed);
 }
 
-/** @brief Runs `round_trip` for `pinned` through a new device buffer of `bytes`. */
+/**
+ * @brief Runs @c round_trip for @p pinned through a new device buffer of @p bytes.
+ * @throws std::runtime_error if a CUDA call fails, a wait times out or the bytes differ.
+ */
 void require_round_trip(void* pinned, std::size_t bytes, cudaStream_t stream, std::uint8_t seed = 0)
 {
   REQUIRE(pinned != nullptr);
-  device_buffer const device{bytes};
-  round_trip(pinned, bytes, device.get(), stream, seed);
+  device_buffer device{bytes};
+  try {
+    round_trip(pinned, bytes, device.get(), stream, seed);
+  } catch (wait_timeout_error const&) {
+    device.abandon();
+    throw;
+  }
 }
 
 /**
- * @brief Returns the CUDA driver function `name` as a `Function` pointer.
- *
- * The driver functions in this file are reached through the runtime's driver entry point, so the
- * test needs no link to `libcuda`. They throw `std::runtime_error` instead of using Catch2 so
- * worker threads may call them.
+ * @brief Returns the CUDA driver function @p name as a @p Function.
+ * @throws std::runtime_error if @p name is not available.
  */
 template <typename Function>
 [[nodiscard]] Function driver_function(char const* name)
@@ -262,7 +271,10 @@ template <typename Function>
   return reinterpret_cast<Function>(function);
 }
 
-/** @brief Returns the calling thread's current CUDA context, or `nullptr` if it has none. */
+/**
+ * @brief Returns the calling thread's current CUDA context, or @c nullptr if it has none.
+ * @throws std::runtime_error if @c cuCtxGetCurrent fails.
+ */
 [[nodiscard]] CUcontext current_context()
 {
   static auto const get_current = driver_function<PFN_cuCtxGetCurrent_v4000>("cuCtxGetCurrent");
@@ -468,7 +480,10 @@ TEST_CASE("Zero bytes on a default stream return nullptr", "[pinned_host_pool]")
 
 namespace {
 
-/// What one fresh thread observed in "Default streams work on a thread without a CUDA context".
+/**
+ * @brief What one fresh thread observed in "Default streams work on a thread without a CUDA
+ *        context".
+ */
 struct fresh_thread_result {
   std::exception_ptr failure;
   CUcontext before{};
@@ -477,7 +492,10 @@ struct fresh_thread_result {
   bool intact{false};
 };
 
-/// Fills `bytes` of host-visible `ptr` with 0x5A from the host and checks it reads back.
+/**
+ * @brief Fills @p bytes of host-visible @p ptr with 0x5A from the host and checks it reads back.
+ * @returns @c true if the bytes read back as 0x5A, @c false otherwise.
+ */
 [[nodiscard]] bool host_fill_and_check(void* ptr, std::size_t bytes)
 {
   auto* const data = static_cast<std::uint8_t*>(ptr);
@@ -485,7 +503,9 @@ struct fresh_thread_result {
   return std::all_of(data, data + bytes, [](std::uint8_t b) { return b == 0x5A; });
 }
 
-/// Throws `std::runtime_error` naming `what` if `status` is not `cudaSuccess`.
+/**
+ * @brief Throws @c std::runtime_error naming @p what if @p status is not @c cudaSuccess.
+ */
 void require_success(cudaError_t status, char const* what)
 {
   if (status != cudaSuccess) {
@@ -583,7 +603,10 @@ TEST_CASE("Freed memory stays reserved", "[pinned_host_pool]")
 
 namespace {
 
-/// Shared state between "Destroying the last handle with a free still queued" and its host task.
+/**
+ * @brief Shared state between "Destroying the last handle with a free still queued" and its host
+ *        task.
+ */
 struct stream_gate {
   std::atomic<bool> release{false};
   std::atomic<bool> timed_out{false};
@@ -663,7 +686,9 @@ TEST_CASE("Every visible device can use the pool; sync calls from another device
 
 namespace {
 
-/// Returns whether the primary context of visible device `device` is active in this process.
+/**
+ * @brief Returns whether the primary context of visible device @p device is active in this process.
+ */
 [[nodiscard]] bool primary_context_active(int device)
 {
   static auto const get_device = driver_function<PFN_cuDeviceGet_v2000>("cuDeviceGet");
@@ -756,10 +781,10 @@ namespace {
 constexpr std::size_t oom_step = 8 * mib;
 
 /**
- * @brief Allocates `oom_step` bytes at a time on `stream` until the pool throws.
+ * @brief Allocates @c oom_step bytes at a time on @p stream until the pool throws.
  *
- * Requires the throw to be `rmm::out_of_memory` and to come within `pool_limit / oom_step + 1`
- * tries. Returns the allocations that succeeded; the caller frees them.
+ * Requires the throw to be @c rmm::out_of_memory and to come within @c pool_limit / @c oom_step + 1
+ * tries.
  */
 [[nodiscard]] std::vector<void*> fill_until_out_of_memory(pinned_host_pool_memory_resource& pool,
                                                           cuda::stream_ref stream)
@@ -780,7 +805,9 @@ constexpr std::size_t oom_step = 8 * mib;
   return live;
 }
 
-/// Round-trips data through each allocation from `fill_until_out_of_memory`, then frees it.
+/**
+ * @brief Round-trips data through each allocation from @c fill_until_out_of_memory, then frees it.
+ */
 void round_trip_and_free(pinned_host_pool_memory_resource& pool,
                          std::vector<void*> const& live,
                          test_stream const& stream)
@@ -870,7 +897,10 @@ TEST_CASE("Live allocations together never exceed the limit", "[pinned_host_pool
 #ifdef NDEBUG
 namespace {
 
-/// Installs a temporary log sink for the lifetime of a test and restores the previous sink on exit.
+/**
+ * @brief Installs a temporary log sink for the lifetime of a test and restores the previous sink on
+ *        exit.
+ */
 class scoped_log_capture {
  public:
   scoped_log_capture()
@@ -878,7 +908,7 @@ class scoped_log_capture {
       _previous_level{cucascade::log::get_min_level()}
   {
     cucascade::log::set_sink(cucascade::log::make_sink([this](cucascade::log::record const& rec) {
-                               std::lock_guard const lock{_mutex};
+                               std::scoped_lock const lock{_mutex};
                                _records.emplace_back(rec.lvl, std::string{rec.message});
                              }),
                              cucascade::log::level::error);
@@ -898,7 +928,7 @@ class scoped_log_capture {
 
   [[nodiscard]] std::vector<std::pair<cucascade::log::level, std::string>> records() const
   {
-    std::lock_guard const lock{_mutex};
+    std::scoped_lock const lock{_mutex};
     return _records;
   }
 
@@ -1086,7 +1116,9 @@ TEST_CASE("Mixed sync and stream-ordered pairs", "[pinned_host_pool]")
 
 namespace {
 
-/** @brief Checks that all allocations registered before use have disjoint address ranges. */
+/**
+ * @brief Checks that all allocations registered before use have disjoint address ranges.
+ */
 class live_range_tracker {
  public:
   explicit live_range_tracker(std::size_t max_live) { _ranges.reserve(max_live); }
@@ -1105,8 +1137,10 @@ class live_range_tracker {
     _ranges.push_back({begin, end});
   }
 
-  // Erase after the last use and before queuing the free. CUDA can return the address to
-  // another caller before deallocate returns.
+  /**
+   * @brief Erase after the last use and before queuing the free. CUDA can return the address to
+   *        another caller before deallocate returns.
+   */
   void erase(void const* ptr) noexcept
   {
     auto const begin = reinterpret_cast<std::uintptr_t>(ptr);
@@ -1146,26 +1180,45 @@ class patterned_allocation {
   }
   ~patterned_allocation()
   {
-    _ranges->erase(_ptr);
-    _pool->deallocate(cuda::stream_ref{_stream}, _ptr, _bytes, pool_alignment);
+    if (_ptr != nullptr) {
+      _ranges->erase(_ptr);
+      _pool->deallocate(cuda::stream_ref{_stream}, _ptr, _bytes, pool_alignment);
+    }
   }
   patterned_allocation(patterned_allocation const&)            = delete;
   patterned_allocation& operator=(patterned_allocation const&) = delete;
 
   /**
-   * @brief Writes the pattern and checks it through a trip to `device_scratch` and back.
+   * @brief Writes the pattern and checks it through a trip to @p device_scratch and back.
    *
-   * Waits for the allocation to become usable on its stream first. `device_scratch` must hold the
+   * Waits for the allocation to become usable on its stream first. @p device_scratch must hold the
    * allocation's size.
    */
-  void round_trip_pattern(void* device_scratch) const
+  void round_trip_pattern(void* device_scratch)
   {
-    wait_for_stream(_stream);
-    round_trip(_ptr, _bytes, device_scratch, _stream, _seed);
+    try {
+      wait_for_stream(_stream);
+      round_trip(_ptr, _bytes, device_scratch, _stream, _seed);
+    } catch (wait_timeout_error const&) {
+      // Work on `_stream` may still be reading or writing `_ptr`; keep its range registered and
+      // defer reclamation to process exit.
+      abandon();
+      throw;
+    }
   }
 
-  /** @brief Throws `std::runtime_error` unless the allocation still holds the pattern. */
+  /**
+   * @brief Throws @c std::runtime_error unless the allocation still holds the pattern.
+   */
   void require_intact() const { require_pattern(_ptr, _bytes, _seed); }
+
+  [[nodiscard]] std::size_t bytes() const noexcept { return _bytes; }
+
+  /**
+   * @brief Drops ownership without erasing from @p ranges or freeing, deferring reclamation to
+   *        process exit.
+   */
+  void abandon() noexcept { _ptr = nullptr; }
 
  private:
   pinned_host_pool_memory_resource* _pool;
@@ -1176,7 +1229,9 @@ class patterned_allocation {
   void* _ptr;
 };
 
-/** @brief Checks that `slot`, if engaged, still holds its pattern and frees it. */
+/**
+ * @brief Checks that @p slot, if engaged, still holds its pattern and frees it.
+ */
 void verify_and_free(std::optional<patterned_allocation>& slot)
 {
   if (slot) {
@@ -1186,14 +1241,60 @@ void verify_and_free(std::optional<patterned_allocation>& slot)
 }
 
 /**
- * @brief Coordinates a fixed-size team of worker threads with a start gate and rendezvous.
+ * @brief Coordinates a fixed-size team of worker threads with a start gate and single-use
+ *        rendezvous phases.
  *
- * The start gate and each rendezvous are bounded by `wait_timeout`. They release waiting
- * threads if thread creation fails or a worker reports an exception.
+ * The start gate and each rendezvous are bounded by @c wait_timeout and release
+ * waiting threads if thread creation fails or a worker reports an exception.
  */
 class worker_team {
  public:
-  explicit worker_team(std::size_t thread_count) : _thread_count{thread_count} {}
+  /** @brief Single-use counter for one `rendezvous` barrier across the team */
+  struct phase {
+    std::atomic<std::size_t> arrived{0};
+  };
+
+  explicit worker_team(std::size_t thread_count, bool log_first_failure = true)
+    : _thread_count{thread_count}, _log_first_failure{log_first_failure}
+  {
+  }
+
+  void abort() noexcept { _aborted.store(true, std::memory_order_release); }
+
+  void abort_for_timeout() noexcept
+  {
+    _timed_out.store(true, std::memory_order_release);
+    _aborted.store(true, std::memory_order_release);
+  }
+
+  [[nodiscard]] bool aborted() const noexcept { return _aborted.load(std::memory_order_acquire); }
+
+  [[nodiscard]] bool timed_out() const noexcept
+  {
+    return _timed_out.load(std::memory_order_acquire);
+  }
+
+  /**
+   * @brief Runs @p work, signaling team abort before caller-owned CUDA objects unwind and calling
+   *        @p abandon_resources whenever any worker in the team timed out.
+   */
+  template <typename AbandonFn, typename WorkFn>
+    requires std::is_nothrow_invocable_v<AbandonFn&>
+  void guard(AbandonFn abandon_resources, WorkFn&& work)
+  {
+    try {
+      work();
+    } catch (wait_timeout_error const&) {
+      abort_for_timeout();
+      abandon_resources();
+      throw;
+    } catch (...) {
+      abort();
+      if (timed_out()) { abandon_resources(); }
+      throw;
+    }
+    if (timed_out()) { abandon_resources(); }
+  }
 
   template <typename Body>
   void run(Body const& body)
@@ -1203,7 +1304,7 @@ class worker_team {
       workers.reserve(_thread_count);
       // Destroyed before `workers`, so every waiting thread is released before join.
       auto const release_all = cucascade::utils::on_scope_exit([this, &workers]() noexcept {
-        if (workers.size() < _thread_count) { _aborted.store(true, std::memory_order_release); }
+        if (workers.size() < _thread_count) { abort(); }
         _gate_open.store(true, std::memory_order_release);
       });
       for (std::size_t worker = 0; worker < _thread_count; ++worker) {
@@ -1214,15 +1315,16 @@ class worker_team {
                 return _gate_open.load(std::memory_order_acquire) ||
                        _aborted.load(std::memory_order_acquire);
               },
-              "waiting at the start gate");
+              "waiting at the start gate",
+              barrier_yielding_polls);
             if (_aborted.load(std::memory_order_acquire)) { return; }
             body(worker);
+          } catch (wait_timeout_error const&) {
+            record_failure(std::current_exception());
+            abort_for_timeout();
           } catch (...) {
-            // Only the first failing thread records its exception; joining publishes it.
-            if (!_failed.exchange(true, std::memory_order_relaxed)) {
-              _first_failure = std::current_exception();
-            }
-            _aborted.store(true, std::memory_order_release);
+            record_failure(std::current_exception());
+            abort();
           }
         });
       }
@@ -1230,28 +1332,120 @@ class worker_team {
     if (_first_failure) { std::rethrow_exception(_first_failure); }
   }
 
-  /** @brief Waits for every worker at this phase's counter. Returns false on team abort. */
-  [[nodiscard]] bool rendezvous(std::atomic<std::size_t>& arrived, char const* what) const
+  /** Waits for every worker at @p stage. Returns false on team abort. */
+  [[nodiscard]] bool rendezvous(phase& stage, char const* what) const
   {
-    arrived.fetch_add(1, std::memory_order_acq_rel);
+    if (stage.arrived.fetch_add(1, std::memory_order_acq_rel) >= _thread_count) {
+      throw std::logic_error{"worker_team::phase reused"};
+    }
     wait_until(
-      [this, &arrived] {
-        return arrived.load(std::memory_order_acquire) == _thread_count ||
+      [this, &stage] {
+        return stage.arrived.load(std::memory_order_acquire) == _thread_count ||
                _aborted.load(std::memory_order_acquire);
       },
-      what);
+      what,
+      barrier_yielding_polls);
     return !_aborted.load(std::memory_order_acquire);
   }
 
  private:
+  // CUDA stream and device-buffer setup before a rendezvous can stagger arrivals across >100 us;
+  // stay in `yield()` longer so workers release together instead of across 50 us timer sleeps.
+  static constexpr int barrier_yielding_polls = 65'536;
+
+  void record_failure(std::exception_ptr failure) noexcept
+  {
+    // Only the first failing thread records its exception; joining publishes it. Print it to
+    // stderr immediately as well in case another worker blocks in CUDA cleanup until CTest's
+    // watchdog kills the process.
+    if (!_failed.exchange(true, std::memory_order_relaxed)) {
+      if (_log_first_failure) {
+        try {
+          std::rethrow_exception(failure);
+        } catch (std::exception const& e) {
+          (void)std::fprintf(stderr, "worker_team first failure: %s\n", e.what());
+        } catch (...) {
+          (void)std::fprintf(stderr, "worker_team first failure: unknown exception\n");
+        }
+        (void)std::fflush(stderr);
+      }
+      _first_failure = std::move(failure);
+    }
+  }
+
   std::size_t _thread_count;
+  bool _log_first_failure;
   std::atomic<bool> _gate_open{false};
   std::atomic<bool> _aborted{false};
+  std::atomic<bool> _timed_out{false};
   std::atomic<bool> _failed{false};
   std::exception_ptr _first_failure;
 };
 
 }  // namespace
+
+TEST_CASE("Worker team opens rendezvous before unwinding and abandons on timeout",
+          "[pinned_host_pool]")
+{
+  constexpr std::size_t thread_count = 4;
+
+  SECTION("timeout signals abort and abandons resources on every worker before destructors run")
+  {
+    worker_team team{thread_count, false};
+    worker_team::phase entered;
+    worker_team::phase peer_barrier;
+    std::array<bool, thread_count> abandoned{};
+    std::atomic<bool> aborted_before_raii_dtor{false};
+
+    auto const start = std::chrono::steady_clock::now();
+    CHECK_THROWS_AS(team.run([&](std::size_t worker) {
+      auto const raii_dtor = cucascade::utils::on_scope_exit([&]() noexcept {
+        if (worker == 0) {
+          aborted_before_raii_dtor.store(team.aborted() && abandoned[0], std::memory_order_relaxed);
+        }
+      });
+      team.guard([&]() noexcept { abandoned[worker] = true; },
+                 [&] {
+                   if (!team.rendezvous(entered, "entering timeout test")) { return; }
+                   if (worker == 0) { throw wait_timeout_error{"simulated stream timeout"}; }
+                   (void)team.rendezvous(peer_barrier, "waiting at peer barrier");
+                 });
+    }),
+                    wait_timeout_error);
+
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{5});
+    CHECK(aborted_before_raii_dtor.load(std::memory_order_relaxed));
+    CHECK(std::all_of(abandoned.begin(), abandoned.end(), [](bool v) { return v; }));
+  }
+
+  SECTION("non-timeout exception signals abort before destructors run without abandoning")
+  {
+    worker_team team{thread_count, false};
+    worker_team::phase entered;
+    worker_team::phase peer_barrier;
+    std::array<bool, thread_count> abandoned{};
+    std::atomic<bool> aborted_before_raii_dtor{false};
+
+    CHECK_THROWS_AS(team.run([&](std::size_t worker) {
+      auto const raii_dtor = cucascade::utils::on_scope_exit([&]() noexcept {
+        if (worker == 0) {
+          aborted_before_raii_dtor.store(team.aborted() && !team.timed_out(),
+                                         std::memory_order_relaxed);
+        }
+      });
+      team.guard([&]() noexcept { abandoned[worker] = true; },
+                 [&] {
+                   if (!team.rendezvous(entered, "entering failure test")) { return; }
+                   if (worker == 0) { throw std::runtime_error{"simulated failure"}; }
+                   (void)team.rendezvous(peer_barrier, "waiting at peer barrier");
+                 });
+    }),
+                    std::runtime_error);
+
+    CHECK(aborted_before_raii_dtor.load(std::memory_order_relaxed));
+    CHECK(std::none_of(abandoned.begin(), abandoned.end(), [](bool v) { return v; }));
+  }
+}
 
 TEST_CASE("Concurrent mixed-size allocations on per-thread and shared streams",
           "[pinned_host_pool][pinned_host_pool_concurrency]")
@@ -1261,57 +1455,106 @@ TEST_CASE("Concurrent mixed-size allocations on per-thread and shared streams",
   constexpr std::size_t slot_count   = 4;
   constexpr std::size_t max_bytes    = 512 * 1024;
   pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
-  test_stream const shared;
+  test_stream shared;
   live_range_tracker ranges{thread_count * (slot_count + 1)};
+  worker_team team{thread_count};
+  auto const abandon_shared_on_timeout = cucascade::utils::on_scope_exit([&]() noexcept {
+    if (team.timed_out()) { shared.abandon(); }
+  });
 
-  worker_team{thread_count}.run([&](std::size_t worker) {
+  team.run([&](std::size_t worker) {
     auto handle = pool;
-    test_stream const own;
-    device_buffer const device{max_bytes};
+    test_stream own;
+    device_buffer device{max_bytes};
     // Keep allocations live across iterations to exercise overlap checks during allocation churn.
     // Declared after `own` so they are freed before it is destroyed.
     std::array<std::optional<patterned_allocation>, slot_count> live;
+    std::size_t worker_live_bytes = 0;
 
-    for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
-      std::size_t const bytes = 1 + (iteration * 7919 + worker * 997) % max_bytes;
-      auto const seed =
-        static_cast<std::uint8_t>((worker * std::size_t{31} + iteration) & std::size_t{0xFF});
-      if (iteration % 4 == 3) {
-        // The sync calls share the pool's private stream with every other thread.
-        void* const ptr = handle.allocate_sync(bytes);
-        ranges.insert(ptr, bytes);
-        bool round_trip_complete = false;
-        auto const freed         = cucascade::utils::on_scope_exit([&]() noexcept {
-          ranges.erase(ptr);
-          if (round_trip_complete) {
-            handle.deallocate_sync(ptr, bytes);
-          } else {
-            // A failed event record or wait can leave a copy pending on `own`.
-            handle.deallocate(own.ref(), ptr, bytes, pool_alignment);
+    auto const check_allocated_bounds = [&] {
+      std::size_t const allocated = handle.allocated_bytes();
+      if (allocated < worker_live_bytes || allocated > handle.max_pool_bytes()) {
+        throw std::runtime_error{"allocated_bytes() (" + std::to_string(allocated) + ") outside [" +
+                                 std::to_string(worker_live_bytes) + ", " +
+                                 std::to_string(handle.max_pool_bytes()) + "]"};
+      }
+    };
+
+    team.guard(
+      [&]() noexcept {
+        for (auto& slot : live) {
+          if (slot) { slot->abandon(); }
+        }
+        device.abandon();
+        own.abandon();
+      },
+      [&] {
+        for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
+          if (team.aborted()) { return; }
+          std::size_t const bytes = 1 + (iteration * 7919 + worker * 997) % max_bytes;
+          auto const seed =
+            static_cast<std::uint8_t>((worker * std::size_t{31} + iteration) & std::size_t{0xFF});
+          if (iteration % 4 == 3) {
+            // The sync calls share the pool's private stream with every other thread.
+            void* ptr = handle.allocate_sync(bytes);
+            ranges.insert(ptr, bytes);
+            worker_live_bytes += bytes;
+            bool round_trip_complete = false;
+            auto const freed         = cucascade::utils::on_scope_exit([&]() noexcept {
+              worker_live_bytes -= bytes;
+              if (ptr == nullptr) { return; }
+              ranges.erase(ptr);
+              if (round_trip_complete && !team.timed_out()) {
+                handle.deallocate_sync(ptr, bytes);
+              } else if (!team.timed_out()) {
+                // A failed event record can leave a copy pending on `own`.
+                handle.deallocate(own.ref(), ptr, bytes, pool_alignment);
+              }
+            });
+            check_allocated_bounds();
+            try {
+              round_trip(ptr, bytes, device.get(), own.get(), seed);
+              round_trip_complete = true;
+            } catch (wait_timeout_error const&) {
+              // Copy is still pending on `own`; keep the range registered and defer reclamation.
+              ptr = nullptr;
+              throw;
+            }
+            check_allocated_bounds();
+            continue;
           }
-        });
-        round_trip(ptr, bytes, device.get(), own.get(), seed);
-        round_trip_complete = true;
-        continue;
-      }
-      auto& slot = live[iteration % slot_count];
-      verify_and_free(slot);
-      cudaStream_t const stream = (iteration + worker) % 2 == 0 ? own.get() : shared.get();
-      slot.emplace(handle, ranges, stream, bytes, seed).round_trip_pattern(device.get());
-      // Read the counters while other threads queue allocations and frees.
-      (void)handle.used_bytes();
-      (void)handle.reserved_bytes();
-      if (handle.allocated_bytes() > handle.max_pool_bytes()) {
-        throw std::runtime_error{"allocated_bytes() exceeded max_pool_bytes()"};
-      }
-    }
-    for (auto& slot : live) {
-      verify_and_free(slot);
-    }
-    wait_for_stream(own.get());
+          auto& slot = live[iteration % slot_count];
+          if (slot) {
+            worker_live_bytes -= slot->bytes();
+            verify_and_free(slot);
+          }
+          cudaStream_t const stream = (iteration + worker) % 2 == 0 ? own.get() : shared.get();
+          slot.emplace(handle, ranges, stream, bytes, seed);
+          worker_live_bytes += bytes;
+          check_allocated_bounds();
+          slot->round_trip_pattern(device.get());
+          // Read the counters while other threads queue allocations and frees.
+          (void)handle.used_bytes();
+          (void)handle.reserved_bytes();
+          check_allocated_bounds();
+        }
+        for (auto& slot : live) {
+          if (slot) {
+            worker_live_bytes -= slot->bytes();
+            verify_and_free(slot);
+            check_allocated_bounds();
+          }
+        }
+        wait_for_stream(own.get());
+      });
   });
 
-  wait_for_stream(shared.get());
+  try {
+    wait_for_stream(shared.get());
+  } catch (wait_timeout_error const&) {
+    shared.abandon();
+    throw;
+  }
   CHECK(pool.allocated_bytes() == 0);
   CHECK(pool.used_bytes() == 0);
 }
@@ -1325,101 +1568,91 @@ TEST_CASE("Concurrent allocations contend cleanly at max_pool_bytes",
   constexpr std::size_t iterations   = 80;
 
   pinned_host_pool_memory_resource pool{test_numa_node, limit};
-  std::array<std::exception_ptr, thread_count> failures{};
-  std::atomic<std::size_t> arrived{0};
   std::atomic<std::size_t> oom_count{0};
-  std::atomic<bool> timed_out{false};
+  worker_team team{thread_count};
+  worker_team::phase burst_done;
 
-  {
-    std::vector<std::jthread> workers;
-    workers.reserve(thread_count);
-    for (std::size_t worker = 0; worker < thread_count; ++worker) {
-      workers.emplace_back(
-        [copy = pool, worker, &failures, &arrived, &oom_count, &timed_out]() mutable {
-          bool counted_arrival    = false;
-          auto const mark_arrived = [&]() noexcept {
-            if (!counted_arrival) {
-              counted_arrival = true;
-              arrived.fetch_add(1, std::memory_order_acq_rel);
-            }
-          };
+  team.run([&](std::size_t worker) {
+    auto handle = pool;
+    test_stream stream;
 
+    team.guard(
+      [&]() noexcept { stream.abandon(); },
+      [&] {
+        // Phase 1: all 8 threads request 4 MiB simultaneously against a 16 MiB limit, so 4 succeed
+        // and 4 observe rmm::out_of_memory before anyone frees.
+        {
+          void* held           = nullptr;
+          auto const free_held = cucascade::utils::on_scope_exit([&]() noexcept {
+            if (held != nullptr && !team.timed_out()) { handle.deallocate_sync(held, slice); }
+          });
           try {
-            cuda::stream stream{cuda::device_ref{0}};
-
-            // Phase 1: all 8 threads request 4 MiB simultaneously against a 16 MiB limit, so 4
-            // succeed and 4 observe rmm::out_of_memory before anyone frees.
-            void* held = nullptr;
-            try {
-              held = copy.allocate_sync(slice);
-            } catch (rmm::out_of_memory const&) {
-              oom_count.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (copy.allocated_bytes() > limit) {
-              throw std::runtime_error{"allocated_bytes exceeded max_pool_bytes in burst"};
-            }
-            mark_arrived();
-
-            auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-            while (arrived.load(std::memory_order_acquire) < thread_count) {
-              if (std::chrono::steady_clock::now() > deadline) {
-                timed_out.store(true, std::memory_order_release);
-                break;
-              }
-              std::this_thread::yield();
-            }
-            if (held != nullptr) {
-              bool const ok = host_fill_and_check(held, 4096);
-              copy.deallocate_sync(held, slice);
-              if (!ok) { throw std::runtime_error{"burst allocation corrupted"}; }
-            }
-
-            // Phase 2: free-running mixed sync/async churn at the byte limit.
-            for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
-              bool const synchronous = ((iteration + worker) % 2 == 0);
-              unsigned char* ptr     = nullptr;
-              try {
-                ptr = static_cast<unsigned char*>(synchronous
-                                                    ? copy.allocate_sync(slice)
-                                                    : copy.allocate(stream, slice, pool_alignment));
-              } catch (rmm::out_of_memory const&) {
-                oom_count.fetch_add(1, std::memory_order_relaxed);
-                continue;
-              }
-              if (copy.allocated_bytes() > limit) {
-                if (synchronous) {
-                  copy.deallocate_sync(ptr, slice);
-                } else {
-                  copy.deallocate(stream, ptr, slice, pool_alignment);
-                  stream.sync();
-                }
-                throw std::runtime_error{"allocated_bytes exceeded max_pool_bytes"};
-              }
-              if (!synchronous) { stream.sync(); }
-              auto const pattern = static_cast<unsigned char>((iteration + worker) & 0xFFu);
-              std::memset(ptr, pattern, 4096);
-              bool const intact = std::all_of(
-                ptr, ptr + 4096, [pattern](unsigned char value) { return value == pattern; });
-              if (synchronous) {
-                copy.deallocate_sync(ptr, slice);
-              } else {
-                copy.deallocate(stream, ptr, slice, pool_alignment);
-                stream.sync();
-              }
-              if (!intact) { throw std::runtime_error{"concurrent limit churn corrupted data"}; }
-            }
-          } catch (...) {
-            mark_arrived();
-            failures[worker] = std::current_exception();
+            held = handle.allocate_sync(slice);
+          } catch (rmm::out_of_memory const&) {
+            oom_count.fetch_add(1, std::memory_order_relaxed);
           }
-        });
-    }
-  }
+          if (handle.allocated_bytes() > limit) {
+            throw std::runtime_error{"allocated_bytes() exceeded max_pool_bytes() in burst"};
+          }
+          if (!team.rendezvous(burst_done, "waiting for burst allocations")) { return; }
+          if (held != nullptr) {
+            bool const ok = host_fill_and_check(held, 4096);
+            handle.deallocate_sync(std::exchange(held, nullptr), slice);
+            if (!ok) { throw std::runtime_error{"burst allocation corrupted"}; }
+          }
+        }
 
-  for (auto const& failure : failures) {
-    if (failure) { std::rethrow_exception(failure); }
-  }
-  CHECK_FALSE(timed_out.load(std::memory_order_acquire));
+        // Phase 2: free-running mixed sync/async churn at the byte limit.
+        for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
+          if (team.aborted()) { return; }
+          bool const synchronous = (iteration + worker) % 2 == 0;
+          std::uint8_t* ptr      = nullptr;
+          try {
+            ptr = static_cast<std::uint8_t*>(
+              synchronous ? handle.allocate_sync(slice)
+                          : handle.allocate(stream.ref(), slice, pool_alignment));
+          } catch (rmm::out_of_memory const&) {
+            oom_count.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+
+          auto const free_ptr = cucascade::utils::on_scope_exit([&]() noexcept {
+            if (ptr == nullptr || team.timed_out()) { return; }
+            if (synchronous) {
+              handle.deallocate_sync(ptr, slice);
+            } else {
+              handle.deallocate(stream.ref(), ptr, slice, pool_alignment);
+            }
+          });
+
+          if (handle.allocated_bytes() > limit) {
+            throw std::runtime_error{"allocated_bytes() exceeded max_pool_bytes()"};
+          }
+          if (!synchronous) {
+            try {
+              wait_for_stream(stream.get());
+            } catch (wait_timeout_error const&) {
+              // Allocation is still pending on `stream`; defer reclamation to process exit.
+              ptr = nullptr;
+              throw;
+            }
+          }
+          auto const pattern = static_cast<std::uint8_t>((iteration + worker) & std::size_t{0xFF});
+          std::memset(ptr, pattern, 4096);
+          bool const intact = std::all_of(
+            ptr, ptr + 4096, [pattern](std::uint8_t value) { return value == pattern; });
+          if (synchronous) {
+            handle.deallocate_sync(std::exchange(ptr, nullptr), slice);
+          } else {
+            handle.deallocate(stream.ref(), std::exchange(ptr, nullptr), slice, pool_alignment);
+            wait_for_stream(stream.get());
+          }
+          if (!intact) { throw std::runtime_error{"concurrent limit churn corrupted data"}; }
+        }
+        wait_for_stream(stream.get());
+      });
+  });
+
   CHECK(oom_count.load(std::memory_order_relaxed) >= thread_count - (limit / slice));
   CHECK(pool.allocated_bytes() == 0);
   CHECK(pool.used_bytes() == 0);
@@ -1433,39 +1666,110 @@ TEST_CASE("Concurrent first allocations grow an empty pool",
   REQUIRE(pool.reserved_bytes() == 0);
   live_range_tracker ranges{thread_count};
   worker_team team{thread_count};
-  std::atomic<std::size_t> ready{0};
-  std::atomic<std::size_t> allocated{0};
+  worker_team::phase ready;
+  worker_team::phase allocated;
 
   team.run([&](std::size_t worker) {
     auto handle = pool;
     // 1 to 3 MiB plus an uneven tail; together well under `pool_limit`.
     std::size_t const bytes =
       (std::size_t{1} + worker % std::size_t{3}) * mib + worker * std::size_t{4099};
-    test_stream const stream;
-    device_buffer const device{bytes};
+    test_stream stream;
+    device_buffer device{bytes};
     std::optional<patterned_allocation> allocation;
-    if (!team.rendezvous(ready, "waiting for each worker to finish setup")) { return; }
-    allocation.emplace(handle, ranges, stream.get(), bytes, static_cast<std::uint8_t>(worker))
-      .round_trip_pattern(device.get());
 
-    if (!team.rendezvous(allocated, "waiting for each worker to allocate")) { return; }
-    allocation->require_intact();
-    allocation.reset();
-    wait_for_stream(stream.get());
+    team.guard(
+      [&]() noexcept {
+        if (allocation) { allocation->abandon(); }
+        device.abandon();
+        stream.abandon();
+      },
+      [&] {
+        if (!team.rendezvous(ready, "waiting for each worker to finish setup")) { return; }
+        allocation.emplace(handle, ranges, stream.get(), bytes, static_cast<std::uint8_t>(worker))
+          .round_trip_pattern(device.get());
+
+        if (!team.rendezvous(allocated, "waiting for each worker to allocate")) { return; }
+        allocation->require_intact();
+        allocation.reset();
+        wait_for_stream(stream.get());
+      });
   });
 
   CHECK(pool.allocated_bytes() == 0);
   CHECK(pool.used_bytes() == 0);
 }
 
-TEST_CASE("Pool pages land on the configured NUMA node", "[pinned_host_pool][.numa-placement]")
+TEST_CASE("NUMA test helpers parse node lists and page-align lookups", "[pinned_host_pool]")
 {
-  auto const node_count = cucascade::test::numa_node_count();
-  if (node_count < 2) { SKIP("needs at least two host NUMA nodes, found " << node_count); }
-  auto const nodes          = cucascade::test::host_numa_nodes();
+  using cucascade::test::detail::parse_node_list;
+  CHECK(parse_node_list("").empty());
+  CHECK(parse_node_list(" \t\r\n ").empty());
+  CHECK(parse_node_list("0") == std::vector<int>{0});
+  CHECK(parse_node_list("0-1,4") == std::vector<int>{0, 1, 4});
+  CHECK(parse_node_list("0-3,8,10-11") == std::vector<int>{0, 1, 2, 3, 8, 10, 11});
+  CHECK(parse_node_list(" 3-5,1,2-4\n") == std::vector<int>{1, 2, 3, 4, 5});
+  CHECK(parse_node_list("\t0-1\r\n") == std::vector<int>{0, 1});
+  CHECK(parse_node_list("2048") == std::vector<int>{2048});
+  CHECK(parse_node_list("4194303") == std::vector<int>{4194303});
+  CHECK_THROWS_AS(parse_node_list("-1"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("4-2"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("3-1"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("abc"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("0,a"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("1-"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list(",1"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("1,,2"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("0,"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("4194304"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("0-2147483647"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("2147483647"), std::runtime_error);
+  CHECK_THROWS_AS(parse_node_list("18446744073709551616"), std::runtime_error);
+
+  auto const nodes = cucascade::test::host_numa_nodes();
+  REQUIRE(!nodes.empty());
+  CHECK(cucascade::test::numa_node_count() == nodes.size());
+
   long const raw_page_bytes = ::sysconf(_SC_PAGESIZE);
   REQUIRE(raw_page_bytes > 0);
-  auto const page_bytes       = static_cast<std::size_t>(raw_page_bytes);
+  auto const page_bytes = static_cast<std::uintptr_t>(raw_page_bytes);
+  REQUIRE(std::has_single_bit(page_bytes));
+
+  // Two pages guarantee at least one full OS page inside `[ptr, ptr + alloc_bytes)` regardless of
+  // `ptr`'s sub-page offset.
+  std::size_t const alloc_bytes = std::size_t{2} * static_cast<std::size_t>(page_bytes);
+  pinned_host_pool_memory_resource pool{nodes.front(), pool_limit};
+  void* const ptr  = pool.allocate_sync(alloc_bytes);
+  auto const freed = cucascade::utils::on_scope_exit(
+    [&pool, ptr, alloc_bytes]() noexcept { pool.deallocate_sync(ptr, alloc_bytes); });
+  std::memset(ptr, 0xA5, alloc_bytes);
+
+  auto const base         = reinterpret_cast<std::uintptr_t>(ptr);
+  auto const mask         = ~(page_bytes - std::uintptr_t{1});
+  auto const aligned_page = (base + page_bytes - std::uintptr_t{1}) & mask;
+  int const base_node =
+    cucascade::test::numa_node_of_page(reinterpret_cast<void const*>(aligned_page));
+  CHECK(base_node >= 0);
+  CHECK(cucascade::test::numa_node_of_page(
+          reinterpret_cast<void const*>(aligned_page + pool_alignment)) == base_node);
+  CHECK(cucascade::test::numa_node_of_page(reinterpret_cast<void const*>(
+          aligned_page + page_bytes - std::uintptr_t{1})) == base_node);
+}
+
+// Placement on `numa_node` is requested through `cudaMemLocationTypeHostNuma`, not guaranteed by
+// CUDA's contract (`docs/memory-management.md`). A first failure on a multi-socket host may
+// therefore be a CUDA driver finding rather than a bug in `pinned_host_pool_memory_resource`.
+TEST_CASE("Pool pages land on the configured NUMA node", "[pinned_host_pool][.numa-placement]")
+{
+  auto const nodes = cucascade::test::host_numa_nodes();
+  CHECK(cucascade::test::numa_node_count() == nodes.size());
+  if (nodes.size() < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("needs at least two host NUMA nodes, found " << nodes.size());
+  }
+  long const raw_page_bytes = ::sysconf(_SC_PAGESIZE);
+  REQUIRE(raw_page_bytes > 0);
+  auto const page_bytes = static_cast<std::uintptr_t>(raw_page_bytes);
+  REQUIRE(std::has_single_bit(page_bytes));
   constexpr std::size_t bytes = 8 * mib;
 
   for (int const node : nodes) {
@@ -1474,19 +1778,27 @@ TEST_CASE("Pool pages land on the configured NUMA node", "[pinned_host_pool][.nu
     void* const ptr  = pool.allocate_sync(bytes);
     auto const freed = cucascade::utils::on_scope_exit(
       [&pool, ptr]() noexcept { pool.deallocate_sync(ptr, bytes); });
-    // Touch every page so each is backed before the kernel is asked where it is.
+    // Touch every byte so each spanned page is backed before the kernel is asked where it is.
     std::memset(ptr, 0xA5, bytes);
 
-    std::size_t misplaced = 0;
+    auto const base       = reinterpret_cast<std::uintptr_t>(ptr);
+    auto const mask       = ~(page_bytes - std::uintptr_t{1});
+    auto const first_page = base & mask;
+    auto const last_page  = (base + bytes - std::size_t{1}) & mask;
+
+    std::size_t total_pages = 0;
+    std::size_t misplaced   = 0;
     std::optional<int> first_misplaced_node;
-    for (std::size_t offset = 0; offset < bytes; offset += page_bytes) {
-      int const page_node = cucascade::test::numa_node_of_page(static_cast<char*>(ptr) + offset);
+    for (std::uintptr_t page = first_page;; page += page_bytes) {
+      ++total_pages;
+      int const page_node = cucascade::test::numa_node_of_page(reinterpret_cast<void const*>(page));
       if (page_node != node) {
         ++misplaced;
         if (!first_misplaced_node) { first_misplaced_node = page_node; }
       }
+      if (page == last_page) { break; }
     }
-    INFO(misplaced << " of " << bytes / page_bytes << " pages are on another node, first on node "
+    INFO(misplaced << " of " << total_pages << " pages are on another node, first on node "
                    << first_misplaced_node.value_or(-1));
     CHECK(misplaced == 0);
   }
