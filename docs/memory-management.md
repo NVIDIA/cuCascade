@@ -474,10 +474,10 @@ Every GPU visible at construction is a configured device.
 | Benchmark | Measures |
 |---|---|
 | `BM_PoolWarmCycle` | One cycle on one thread, 64 B to 256 MiB, on a pool that already holds the size. |
-| `BM_PoolWarmCycleThreads` | 4 KiB cycles at 1, 2, 8 and 32 threads, one stream per thread. 4 KiB is the size the baseline was taken at; a warm cycle's time does not depend on its size (see `BM_PoolWarmCycle`), so one size shows how the threads contend. The `Time` column is the mean wall time one thread spends per cycle, and `cycles_per_s` is the aggregate throughput across all threads. |
+| `BM_PoolWarmCycleThreads` | 4 KiB cycles at 1, 2, 8 and 32 threads, one stream per thread, in batches of at least 256 cycles per thread. 4 KiB is the size the baseline was taken at; a warm cycle's time does not depend on its size (see `BM_PoolWarmCycle`), so one size shows how the threads contend. The `Time` column is the wall time of one batch, `us_per_cycle` is the mean wall time one thread spends per cycle, and `cycles_per_s` is the aggregate throughput across all threads (both counters come from the same total time and cycle count). |
 | `BM_PoolFirstAllocation` | One allocation from a new, empty pool, 16 MiB and 256 MiB. As in the baseline, the time covers `allocate(stream)` (where the driver grows, faults and zeroes the backing pages), the synchronize and the one-byte host write; creating the pool and the free are not timed. |
 | `BM_PoolColdGrowth` | Eight ready threads at once each make one allocation from a new, empty pool; the argument is the total over all threads (16 MiB and 256 MiB). The time runs until every thread has synchronized and written its allocation; pool creation and frees are not timed. No baseline exists for this case. |
-| `BM_PoolCopy/h2d`, `BM_PoolCopy/d2h` | `cudaMemcpyAsync` of 256 MiB between pool memory and device memory after an untimed warm-up copy, reported in the `GB_per_s` counter (10^9 bytes per second). |
+| `BM_PoolCopy/h2d`, `BM_PoolCopy/d2h` | `cudaMemcpyAsync` plus stream synchronize for 256 MiB between already-allocated pool memory and device memory after an untimed warm-up copy, reported in the `GB_per_s` counter (10^9 bytes per second). Allocation and free are outside the timed loop, so this reports platform transfer bandwidth over pool memory rather than pool work. |
 
 ```bash
 ./build/release/benchmark/cucascade_benchmarks --benchmark_filter=BM_Pool
