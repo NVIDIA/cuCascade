@@ -585,6 +585,8 @@ TEST_CASE("A release threshold of 0 returns all idle memory at synchronization",
     pool.deallocate_sync(ptr, bytes);
   }
   CHECK(pool.used_bytes() == 0);
+  // CUDA documents reclamation as best effort, but once every allocation is freed and its stream is
+  // synchronized no backing step holds live memory; pin that the driver releases down to 0 here.
   CHECK(pool.reserved_bytes() == 0);
 }
 
@@ -677,31 +679,119 @@ TEST_CASE("A finite non-zero release threshold matches a native CUDA pool", "[pi
   CHECK(wrapped_reserved == native_reserved);
 }
 
+namespace {
+
+/// Returns the bytes a fresh pool reserves for a 1 MiB allocation (one minimal backing step).
+[[nodiscard]] std::size_t probe_backing_step()
+{
+  pinned_host_pool_memory_resource probe{test_numa_node, pool_limit};
+  void* const ptr = probe.allocate_sync(mib);
+  auto const step = probe.reserved_bytes();
+  probe.deallocate_sync(ptr, mib);
+  REQUIRE(step >= mib);
+  return step;
+}
+
+}  // namespace
+
+TEST_CASE("A finite release threshold takes effect after initial_pool_bytes pre-grows the pool",
+          "[pinned_host_pool]")
+{
+  auto const first_step = probe_backing_step();
+  auto const limit      = std::max(pool_limit, 2 * first_step);
+
+  SECTION("threshold covering the rounded pre-grow keeps it and reclaims a second idle step")
+  {
+    pinned_host_pool_memory_resource pool{
+      test_numa_node, limit, {.release_threshold = first_step, .initial_pool_bytes = mib}};
+    test_stream stream;
+
+    auto const pre_grown = pool.reserved_bytes();
+    REQUIRE(pre_grown >= first_step);
+    CHECK(pool.used_bytes() == 0);
+    CHECK(pool.allocated_bytes() == 0);
+
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(pool.reserved_bytes() == pre_grown);
+
+    std::size_t peak_reserved{};
+    {
+      void* const first = pool.allocate_sync(first_step);
+      cucascade::utils::on_scope_exit const free_first{
+        [&]() noexcept { pool.deallocate_sync(first, first_step); }};
+      void* const second = pool.allocate_sync(first_step);
+      cucascade::utils::on_scope_exit const free_second{
+        [&]() noexcept { pool.deallocate_sync(second, first_step); }};
+      peak_reserved = pool.reserved_bytes();
+      REQUIRE(peak_reserved >= 2 * first_step);
+
+      require_round_trip(first, mib, stream.get(), 1);
+      require_round_trip(second, mib, stream.get(), 2);
+    }
+
+    // Pin reclamation of the idle second step on current drivers so omitting the post-pre_grow
+    // set_release_threshold call (which leaves the threshold at SIZE_MAX) fails here.
+    auto const reserved = pool.reserved_bytes();
+    CHECK(pool.used_bytes() == 0);
+    CHECK(reserved >= first_step);
+    CHECK(reserved < peak_reserved);
+  }
+
+  SECTION("rounded pre-grow above release_threshold survives construction then releases on sync")
+  {
+    if (first_step <= mib) {
+      SKIP("backing step equals 1 MiB; pre-grow of 1 MiB does not round above release_threshold");
+    }
+    pinned_host_pool_memory_resource pool{
+      test_numa_node, pool_limit, {.release_threshold = mib, .initial_pool_bytes = mib}};
+    CHECK(pool.reserved_bytes() == first_step);
+
+    // Pin reclamation on current drivers once a synchronized free runs under the lowered threshold.
+    void* const ptr = pool.allocate_sync(mib);
+    pool.deallocate_sync(ptr, mib);
+    CHECK(pool.used_bytes() == 0);
+    CHECK(pool.reserved_bytes() == 0);
+  }
+}
+
 TEST_CASE("trim_to releases idle memory", "[pinned_host_pool]")
 {
-  constexpr std::size_t bytes = 32 * mib;
+  auto const first_step = probe_backing_step();
+  auto const limit      = std::max(pool_limit, 2 * first_step);
 
   SECTION("an idle pool respects a non-zero target and can trim to zero")
   {
-    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+    pinned_host_pool_memory_resource pool{test_numa_node, limit};
     test_stream stream;
 
-    void* const ptr = pool.allocate_sync(bytes);
-    pool.deallocate_sync(ptr, bytes);
-    auto const peak_reserved = pool.reserved_bytes();
-    REQUIRE(peak_reserved >= bytes);
+    std::size_t peak_reserved{};
+    {
+      void* const first = pool.allocate_sync(first_step);
+      cucascade::utils::on_scope_exit const free_first{
+        [&]() noexcept { pool.deallocate_sync(first, first_step); }};
+      void* const second = pool.allocate_sync(first_step);
+      cucascade::utils::on_scope_exit const free_second{
+        [&]() noexcept { pool.deallocate_sync(second, first_step); }};
+      peak_reserved = pool.reserved_bytes();
+      REQUIRE(peak_reserved >= 2 * first_step);
+
+      require_round_trip(first, mib, stream.get(), 1);
+      require_round_trip(second, mib, stream.get(), 2);
+    }
+    REQUIRE(pool.reserved_bytes() == peak_reserved);
 
     // Keeping at least what is reserved releases nothing.
     pool.trim_to(peak_reserved);
     CHECK(pool.reserved_bytes() == peak_reserved);
 
-    // Backing allocations may be too large to release while keeping the requested bytes.
-    auto const target = peak_reserved / 2;
-    pool.trim_to(target);
+    // Pin reclamation of the idle second step on current drivers so non-zero trim_to is verified
+    // to release memory rather than passing as a no-op.
+    pool.trim_to(first_step);
     auto const reserved = pool.reserved_bytes();
-    CHECK(reserved >= target);
-    CHECK(reserved <= peak_reserved);
+    CHECK(reserved >= first_step);
+    CHECK(reserved < peak_reserved);
 
+    // Pin full release when no live allocations remain and freeing streams are synchronized.
     pool.trim_to(0);
     CHECK(pool.reserved_bytes() == 0);
     CHECK(pool.used_bytes() == 0);
@@ -713,10 +803,10 @@ TEST_CASE("trim_to releases idle memory", "[pinned_host_pool]")
   }
   SECTION("live memory is never released")
   {
-    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+    pinned_host_pool_memory_resource pool{test_numa_node, limit};
     void* const live = pool.allocate_sync(mib);
-    void* const idle = pool.allocate_sync(bytes);
-    pool.deallocate_sync(idle, bytes);
+    void* const idle = pool.allocate_sync(first_step);
+    pool.deallocate_sync(idle, first_step);
     auto const reserved = pool.reserved_bytes();
     REQUIRE(live != nullptr);
     constexpr std::uint8_t pattern = 0xA5;
@@ -735,6 +825,7 @@ TEST_CASE("trim_to releases idle memory", "[pinned_host_pool]")
     require_round_trip(live, mib, stream.get());
     pool.deallocate_sync(live, mib);
 
+    // Pin full release once the last live allocation has been freed and synchronized.
     pool.trim_to(0);
     CHECK(pool.reserved_bytes() == 0);
   }

@@ -19,14 +19,45 @@
 
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp>
-#include <cucascade/memory/pinned_host_pool_options.hpp>
 
 #include <cuda/memory_resource>
 
 #include <cstddef>
+#include <limits>
 
 namespace cucascade {
 namespace memory {
+
+/**
+ * @brief Optional settings of a `pinned_host_pool_memory_resource`, fixed at construction.
+ *
+ * The defaults keep every freed byte for reuse and grow the pool only on demand.
+ */
+struct pinned_host_pool_options {
+  /**
+   * @brief The reserved bytes (in use plus idle) the pool holds onto; when `reserved_bytes()`
+   *        exceeds this threshold and a stream, event or device is synchronized, the driver tries
+   *        to return idle backing memory to the operating system.
+   *
+   * 0 is legal: each synchronization then tries to release all idle memory. Only whole growth
+   * steps with no live allocations can be released, so `reserved_bytes()` may stay above the
+   * threshold.
+   */
+  std::size_t release_threshold = std::numeric_limits<std::size_t>::max();
+
+  /**
+   * @brief The bytes reserved at construction, so the first allocations do not pay for growing the
+   *        pool.
+   *
+   * At most `max_pool_bytes` and at most `release_threshold`. Because the driver rounds backing
+   * reservations up to whole growth steps and releases whole idle steps when `reserved_bytes()`
+   * exceeds `release_threshold`, `initial_pool_bytes <= release_threshold` alone is not enough to
+   * retain a rounded pre-grow: keeping the pre-grown memory across later synchronizations requires
+   * `release_threshold` to be at least the rounded reservation (`reserved_bytes()` after
+   * construction, or `SIZE_MAX`).
+   */
+  std::size_t initial_pool_bytes = 0;
+};
 
 /**
  * @brief A pinned host memory resource backed by a CUDA HostNuma memory pool.
@@ -99,7 +130,7 @@ class pinned_host_pool_memory_resource
    *
    * Does nothing when the pool reserves no more than `bytes`. The driver releases only whole growth
    * steps that hold no live allocation, so the pool may keep more than `bytes`. Memory freed on a
-   * stream counts as idle only once the free has completed.
+   * stream counts as idle only once the freeing stream has been synchronized.
    *
    * @param bytes The reserved bytes to keep.
    * @throws cucascade::cuda_error if the CUDA call fails.

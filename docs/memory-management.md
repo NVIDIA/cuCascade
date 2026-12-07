@@ -415,19 +415,19 @@ Two options and one method decide how much memory the pool holds from the operat
 
 | Control | Default | Rule |
 |---|---|---|
-| `pinned_host_pool_options::release_threshold` | `SIZE_MAX` | The idle bytes the pool keeps. When a stream, event or device is synchronized, the driver tries to return idle memory above this amount to the operating system. 0 is legal: each synchronization then tries to release all idle memory. |
-| `pinned_host_pool_options::initial_pool_bytes` | 0 | Bytes reserved at construction, so the first allocations do not pay the driver's page-faulting cost. Must be at most `max_pool_bytes` and at most `release_threshold`. |
+| `pinned_host_pool_options::release_threshold` | `SIZE_MAX` | The reserved bytes (in use plus idle) the pool holds onto before trying to release memory. When total reserved memory exceeds this threshold and a stream, event or device is synchronized, the driver tries to return idle backing memory to the operating system. 0 is legal: each synchronization then tries to release all idle memory. |
+| `pinned_host_pool_options::initial_pool_bytes` | 0 | Bytes reserved at construction, so the first allocations do not pay the driver's page-faulting cost. Must be at most `max_pool_bytes` and at most `release_threshold`; because the driver rounds backing reservations up to whole growth steps, keeping the pre-grown memory across later synchronizations requires `release_threshold` to be at least the rounded reservation (`reserved_bytes()` after construction, or `SIZE_MAX`). |
 
 `trim_to(bytes)` returns idle memory to the operating system while keeping at least `bytes` reserved, and does nothing when the pool reserves no more than `bytes`.
 
 - With the defaults, freed memory stays reserved for reuse until `trim_to` is called or the pool is destroyed with no allocations outstanding.
-- Construction validates both options before any CUDA call. The CUDA pool starts empty; when `initial_pool_bytes` is set, the constructor allocates that many bytes on the private stream, frees them and synchronizes the stream. The pre-grow does not count toward `allocated_bytes()`. The driver may reserve more than asked (a 16 MiB request has been observed to reserve 32 MiB), so `reserved_bytes()` is at least `initial_pool_bytes` afterwards and `used_bytes()` is 0. The configured `release_threshold` takes effect only after the pre-grow, so the pre-grow's own synchronization never releases it; a later synchronization may, when the driver's reservation exceeds `release_threshold` (observed: with a 1 MiB threshold, a synchronization releases all of a 1 MiB pre-grow).
-- Releasing is best effort: CUDA guarantees only that `trim_to(bytes)` keeps at least `bytes`, not that it reaches `bytes` or that a synchronization reaches `release_threshold`. The driver releases memory only in whole growth steps that hold no live allocation, so the pool may still hold more, even with nothing allocated. Memory freed on a stream is idle only once the free has completed on that stream.
+- Construction validates both options before any CUDA call. The CUDA pool starts empty; when `initial_pool_bytes` is set, the constructor allocates that many bytes on the private stream, frees them and synchronizes the stream. The pre-grow does not count toward `allocated_bytes()`. The driver rounds backing reservations up to whole growth steps (a 16 MiB request has been observed to reserve 32 MiB), so `reserved_bytes()` is at least `initial_pool_bytes` afterwards and `used_bytes()` is 0. The configured `release_threshold` takes effect only after the pre-grow, so the pre-grow's own synchronization never releases it. Because `initial_pool_bytes <= release_threshold` checks the unrounded request, it alone is not enough when rounding pushes `reserved_bytes()` above `release_threshold` (observed: with both options at 1 MiB, the driver reserves 32 MiB and a later synchronization drops `reserved_bytes()` to 0); keeping the pre-grown memory across later synchronizations requires `release_threshold` to be at least the rounded reservation (`reserved_bytes()` after construction, or `SIZE_MAX`).
+- Releasing is best effort: CUDA guarantees only that `trim_to(bytes)` keeps at least `bytes`, not that it reaches `bytes` or that a synchronization reaches `release_threshold`. The driver releases memory only in whole growth steps that hold no live allocation, so the pool may still hold more, even with nothing allocated. Memory freed on a stream counts as idle only once the freeing stream has been synchronized.
 
 ```cpp
 pinned_host_pool_memory_resource pool{
   /*numa_node=*/0, /*max_pool_bytes=*/4ull << 30, {.initial_pool_bytes = 1ull << 30}};
-// ... later, after the frees have completed:
+// ... later, once the freeing stream has been synchronized:
 pool.trim_to(0);  // return the idle memory the driver can release
 ```
 
@@ -619,7 +619,6 @@ auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::
 | `include/cucascade/memory/reservation_aware_resource_adaptor.hpp` | GPU allocator with per-stream tracking |
 | `include/cucascade/memory/fixed_size_host_memory_resource.hpp` | Block-based pinned host allocator |
 | `include/cucascade/memory/pinned_host_pool_memory_resource.hpp` | The HostNuma pinned pool handle |
-| `include/cucascade/memory/pinned_host_pool_options.hpp` | Optional retention settings for the pinned host pool |
 | `include/cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp` | Shared state behind the pinned host pool handle |
 | `include/cucascade/memory/disk_access_limiter.hpp` | Disk tier reservation tracker |
 | `include/cucascade/memory/notification_channel.hpp` | Cross-reservation signaling |

@@ -18,6 +18,7 @@
 #include <cucascade/error.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
+#include <cucascade/nvtx.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
@@ -164,7 +165,7 @@ void require_valid_alignment(std::size_t alignment)
 }
 
 /**
- * @brief Sets how many idle bytes the pool keeps when a stream, event or device is synchronized.
+ * @brief Sets the reserved-byte threshold above which synchronization tries to release idle memory.
  */
 void set_release_threshold(cudaMemPool_t pool, std::size_t release_threshold, int numa_node)
 {
@@ -510,7 +511,7 @@ std::size_t pinned_host_pool_memory_resource_impl::used_bytes() const
 pinned_host_pool_memory_resource::pinned_host_pool_memory_resource(
   int numa_node, std::size_t max_pool_bytes, pinned_host_pool_options const& options)
   : shared_base{[&] {
-      CUCASCADE_FUNC_RANGE();
+      nvtx3::scoped_range_in<libcucascade_domain> const range{"pinned_host_pool_memory_resource"};
       return ::cuda::mr::make_shared_resource<detail::pinned_host_pool_memory_resource_impl>(
         numa_node, max_pool_bytes, options);
     }()}

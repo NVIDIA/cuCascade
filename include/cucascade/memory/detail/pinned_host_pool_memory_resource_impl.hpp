@@ -18,7 +18,6 @@
 #pragma once
 
 #include <cucascade/cuda/stream.hpp>
-#include <cucascade/memory/pinned_host_pool_options.hpp>
 
 #include <rmm/cuda_stream.hpp>
 
@@ -32,6 +31,8 @@
 
 namespace cucascade {
 namespace memory {
+
+struct pinned_host_pool_options;
 
 namespace detail {
 
