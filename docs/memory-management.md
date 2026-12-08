@@ -28,6 +28,7 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Errors](#errors)
   - [Lifetime](#lifetime)
   - [Guarantees](#guarantees)
+  - [Use as cudf's Pinned Provider](#use-as-cudfs-pinned-provider)
   - [Benchmark](#benchmark)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
@@ -457,6 +458,29 @@ The exception type is chosen from the CUDA status code, never from the message. 
 - **Never promised:** registered with `cudaHostRegister`; managed; access from unconfigured devices; any particular `cudaPointerGetAttributes` type; zero-filled memory; IPC export.
 
 Every GPU visible at construction is a configured device.
+
+### Use as cudf's Pinned Provider
+
+The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it.
+
+```cpp
+struct scoped_cudf_pinned_provider {
+  rmm::host_device_async_resource_ref previous;
+  explicit scoped_cudf_pinned_provider(rmm::host_device_async_resource_ref mr)
+    : previous(cudf::set_pinned_memory_resource(mr)) {}
+  ~scoped_cudf_pinned_provider() { cudf::set_pinned_memory_resource(previous); }
+  scoped_cudf_pinned_provider(scoped_cudf_pinned_provider const&)            = delete;
+  scoped_cudf_pinned_provider& operator=(scoped_cudf_pinned_provider const&) = delete;
+};
+
+pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/4ull << 30};
+{
+  scoped_cudf_pinned_provider const installed{pool};  // restored before `pool` is destroyed, even on throw
+  // ... cudf work ...
+}
+```
+
+Unlike `small_pinned_host_memory_resource`, which sends requests above 8 KiB to `cudaHostAlloc`, the pool serves cudf's pinned requests up to `max_pool_bytes`; every live allocation counts against that limit and exceeding it throws `rmm::out_of_memory`. Because raising `cudf::set_allocate_host_as_pinned_threshold` routes larger cudf host vectors into the same pool, the threshold and `max_pool_bytes` must be sized together.
 
 ### Design Notes
 
