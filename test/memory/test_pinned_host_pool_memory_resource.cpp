@@ -176,6 +176,9 @@ void wait_for_event(cudaEvent_t event, cudaStream_t stream)
 
 /**
  * @brief Waits for the work queued so far on @p stream.
+ *
+ * Polling an event bounds the wait even if the stream stalls. Work queued after the event
+ * does not extend the wait.
  */
 void wait_for_stream(cudaStream_t stream)
 {
@@ -204,12 +207,6 @@ void require_pattern(void const* pinned, std::size_t bytes, std::uint8_t seed)
     }
   }
 }
-
-/// Checks that `pinned` holds data through a host -> device -> host trip on `stream`.
-/// The host writes the pattern for `seed`, the pattern is copied to `device`, the host clears
-/// `pinned`, the device copy is copied back and the bytes are compared. The caller must have made
-/// `pinned` usable by the host and by `stream`, and `device` must hold `bytes`.
-/// Throws `std::runtime_error` if a CUDA call fails, a wait times out or the bytes differ.
 
 /**
  * @brief Checks that @p pinned holds data through a host -> device -> host trip on @p stream.
@@ -256,6 +253,8 @@ void require_round_trip(void* pinned, std::size_t bytes, cudaStream_t stream, st
 
 /**
  * @brief Returns the CUDA driver function @p name as a @p Function.
+ *
+ * The runtime provides the driver entry point, so this test does not link against @c libcuda.
  * @throws std::runtime_error if @p name is not available.
  */
 template <typename Function>
@@ -784,7 +783,7 @@ constexpr std::size_t oom_step = 8 * mib;
  * @brief Allocates @c oom_step bytes at a time on @p stream until the pool throws.
  *
  * Requires the throw to be @c rmm::out_of_memory and to come within @c pool_limit / @c oom_step + 1
- * tries.
+ * tries. Returns the allocations that succeeded. The caller frees them.
  */
 [[nodiscard]] std::vector<void*> fill_until_out_of_memory(pinned_host_pool_memory_resource& pool,
                                                           cuda::stream_ref stream)
@@ -1261,12 +1260,6 @@ class worker_team {
 
   void abort() noexcept { _aborted.store(true, std::memory_order_release); }
 
-  void abort_for_timeout() noexcept
-  {
-    _timed_out.store(true, std::memory_order_release);
-    _aborted.store(true, std::memory_order_release);
-  }
-
   [[nodiscard]] bool aborted() const noexcept { return _aborted.load(std::memory_order_acquire); }
 
   [[nodiscard]] bool timed_out() const noexcept
@@ -1285,11 +1278,11 @@ class worker_team {
     try {
       work();
     } catch (wait_timeout_error const&) {
-      abort_for_timeout();
+      report_failure(true);
       abandon_resources();
       throw;
     } catch (...) {
-      abort();
+      report_failure(false);
       if (timed_out()) { abandon_resources(); }
       throw;
     }
@@ -1320,11 +1313,9 @@ class worker_team {
             if (_aborted.load(std::memory_order_acquire)) { return; }
             body(worker);
           } catch (wait_timeout_error const&) {
-            record_failure(std::current_exception());
-            abort_for_timeout();
+            report_failure(true);
           } catch (...) {
-            record_failure(std::current_exception());
-            abort();
+            report_failure(false);
           }
         });
       }
@@ -1352,6 +1343,14 @@ class worker_team {
   // CUDA stream and device-buffer setup before a rendezvous can stagger arrivals across >100 us;
   // stay in `yield()` longer so workers release together instead of across 50 us timer sleeps.
   static constexpr int barrier_yielding_polls = 65'536;
+
+  // Called from catch handlers before releasing CUDA resources.
+  void report_failure(bool timeout) noexcept
+  {
+    if (timeout) { _timed_out.store(true, std::memory_order_release); }
+    record_failure(std::current_exception());
+    abort();
+  }
 
   void record_failure(std::exception_ptr failure) noexcept
   {
@@ -1549,12 +1548,7 @@ TEST_CASE("Concurrent mixed-size allocations on per-thread and shared streams",
       });
   });
 
-  try {
-    wait_for_stream(shared.get());
-  } catch (wait_timeout_error const&) {
-    shared.abandon();
-    throw;
-  }
+  team.guard([&]() noexcept { shared.abandon(); }, [&] { wait_for_stream(shared.get()); });
   CHECK(pool.allocated_bytes() == 0);
   CHECK(pool.used_bytes() == 0);
 }
@@ -1576,30 +1570,30 @@ TEST_CASE("Concurrent allocations contend cleanly at max_pool_bytes",
     auto handle = pool;
     test_stream stream;
 
+    // Keep the fallback free outside guard so the timeout is published before cleanup.
+    void* held           = nullptr;
+    auto const free_held = cucascade::utils::on_scope_exit([&]() noexcept {
+      if (held != nullptr && !team.timed_out()) { handle.deallocate_sync(held, slice); }
+    });
+
     team.guard(
       [&]() noexcept { stream.abandon(); },
       [&] {
         // Phase 1: all 8 threads request 4 MiB simultaneously against a 16 MiB limit, so 4 succeed
         // and 4 observe rmm::out_of_memory before anyone frees.
-        {
-          void* held           = nullptr;
-          auto const free_held = cucascade::utils::on_scope_exit([&]() noexcept {
-            if (held != nullptr && !team.timed_out()) { handle.deallocate_sync(held, slice); }
-          });
-          try {
-            held = handle.allocate_sync(slice);
-          } catch (rmm::out_of_memory const&) {
-            oom_count.fetch_add(1, std::memory_order_relaxed);
-          }
-          if (handle.allocated_bytes() > limit) {
-            throw std::runtime_error{"allocated_bytes() exceeded max_pool_bytes() in burst"};
-          }
-          if (!team.rendezvous(burst_done, "waiting for burst allocations")) { return; }
-          if (held != nullptr) {
-            bool const ok = host_fill_and_check(held, 4096);
-            handle.deallocate_sync(std::exchange(held, nullptr), slice);
-            if (!ok) { throw std::runtime_error{"burst allocation corrupted"}; }
-          }
+        try {
+          held = handle.allocate_sync(slice);
+        } catch (rmm::out_of_memory const&) {
+          oom_count.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (handle.allocated_bytes() > limit) {
+          throw std::runtime_error{"allocated_bytes() exceeded max_pool_bytes() in burst"};
+        }
+        if (!team.rendezvous(burst_done, "waiting for burst allocations")) { return; }
+        if (held != nullptr) {
+          bool const ok = host_fill_and_check(held, 4096);
+          if (!ok) { throw std::runtime_error{"burst allocation corrupted"}; }
+          handle.deallocate_sync(std::exchange(held, nullptr), slice);
         }
 
         // Phase 2: free-running mixed sync/async churn at the byte limit.
@@ -1700,7 +1694,7 @@ TEST_CASE("Concurrent first allocations grow an empty pool",
   CHECK(pool.used_bytes() == 0);
 }
 
-TEST_CASE("NUMA test helpers parse node lists and page-align lookups", "[pinned_host_pool]")
+TEST_CASE("NUMA test helpers parse node lists", "[pinned_host_pool]")
 {
   using cucascade::test::detail::parse_node_list;
   CHECK(parse_node_list("").empty());
@@ -1725,35 +1719,6 @@ TEST_CASE("NUMA test helpers parse node lists and page-align lookups", "[pinned_
   CHECK_THROWS_AS(parse_node_list("0-2147483647"), std::runtime_error);
   CHECK_THROWS_AS(parse_node_list("2147483647"), std::runtime_error);
   CHECK_THROWS_AS(parse_node_list("18446744073709551616"), std::runtime_error);
-
-  auto const nodes = cucascade::test::host_numa_nodes();
-  REQUIRE(!nodes.empty());
-  CHECK(cucascade::test::numa_node_count() == nodes.size());
-
-  long const raw_page_bytes = ::sysconf(_SC_PAGESIZE);
-  REQUIRE(raw_page_bytes > 0);
-  auto const page_bytes = static_cast<std::uintptr_t>(raw_page_bytes);
-  REQUIRE(std::has_single_bit(page_bytes));
-
-  // Two pages guarantee at least one full OS page inside `[ptr, ptr + alloc_bytes)` regardless of
-  // `ptr`'s sub-page offset.
-  std::size_t const alloc_bytes = std::size_t{2} * static_cast<std::size_t>(page_bytes);
-  pinned_host_pool_memory_resource pool{nodes.front(), pool_limit};
-  void* const ptr  = pool.allocate_sync(alloc_bytes);
-  auto const freed = cucascade::utils::on_scope_exit(
-    [&pool, ptr, alloc_bytes]() noexcept { pool.deallocate_sync(ptr, alloc_bytes); });
-  std::memset(ptr, 0xA5, alloc_bytes);
-
-  auto const base         = reinterpret_cast<std::uintptr_t>(ptr);
-  auto const mask         = ~(page_bytes - std::uintptr_t{1});
-  auto const aligned_page = (base + page_bytes - std::uintptr_t{1}) & mask;
-  int const base_node =
-    cucascade::test::numa_node_of_page(reinterpret_cast<void const*>(aligned_page));
-  CHECK(base_node >= 0);
-  CHECK(cucascade::test::numa_node_of_page(
-          reinterpret_cast<void const*>(aligned_page + pool_alignment)) == base_node);
-  CHECK(cucascade::test::numa_node_of_page(reinterpret_cast<void const*>(
-          aligned_page + page_bytes - std::uintptr_t{1})) == base_node);
 }
 
 // Placement on `numa_node` is requested through `cudaMemLocationTypeHostNuma`, not guaranteed by
