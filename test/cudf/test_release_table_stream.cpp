@@ -62,6 +62,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -538,6 +539,31 @@ TEST_CASE("gpu_table_representation clone waits for pending writer work without 
   REQUIRE(cloned != nullptr);
   REQUIRE(readback_status == cudaSuccess);
   REQUIRE(copied_post_gate_bytes);
+}
+
+TEST_CASE("column allocation sizes are available only while the representation owns the table",
+          "[release_table][column_alloc_size]")
+{
+  auto const stream = shared_stream();
+  auto table        = make_patterned_table(stream);
+  std::vector<std::size_t> sizes;
+  for (cudf::size_type i = 0; i < table->num_columns(); ++i) {
+    sizes.push_back(table->get_column(i).alloc_size());
+  }
+  {
+    gpu_table_representation view_rep(
+      table->view(), table.get(), table->alloc_size(), *shared_gpu_space(), stream);
+    CHECK_FALSE(view_rep.get_column_alloc_size(0).has_value());
+  }
+
+  gpu_table_representation owned_rep(std::move(table), *shared_gpu_space(), stream);
+  for (cudf::size_type i = 0; i < owned_rep.get_table_view().num_columns(); ++i) {
+    CHECK(owned_rep.get_column_alloc_size(i) == sizes[static_cast<std::size_t>(i)]);
+  }
+  CHECK_THROWS_AS(owned_rep.get_column_alloc_size(3), std::out_of_range);
+  CHECK(owned_rep.get_size_in_bytes() == std::accumulate(sizes.begin(), sizes.end(), std::size_t{0}));
+  REQUIRE(owned_rep.release_table(stream) != nullptr);
+  CHECK_FALSE(owned_rep.get_column_alloc_size(0).has_value());
 }
 
 TEST_CASE("release_table rebinds owned-table buffers to the release stream",

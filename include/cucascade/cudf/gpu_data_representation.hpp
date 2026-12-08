@@ -29,6 +29,7 @@
 #include <any>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <variant>
 
 namespace cucascade {
@@ -151,6 +152,19 @@ class gpu_table_representation : public idata_representation {
    * @return std::size_t The number of bytes used to store this representation
    */
   std::size_t get_size_in_bytes() const override;
+
+  /**
+   * @brief Return the cuDF allocation size of a column in an owned table.
+   *
+   * Reads host-side allocation metadata, including the column's null mask and children.
+   * This does not enqueue CUDA work or transfer or change ownership. A view-backed or
+   * released table has no owned allocation to report.
+   *
+   * @param column_index Zero-based index into the owned table.
+   * @return cuDF's allocation size in bytes, or std::nullopt without an owned table.
+   * @throws std::out_of_range if the index is outside the owned table.
+   */
+  [[nodiscard]] std::optional<std::size_t> get_column_alloc_size(cudf::size_type column_index) const;
 
   /**
    * @copydoc idata_representation::get_logical_data_size_in_bytes

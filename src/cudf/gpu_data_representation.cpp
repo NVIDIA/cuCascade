@@ -158,6 +158,15 @@ std::size_t gpu_table_representation::get_uncompressed_data_size_in_bytes() cons
   return get_size_in_bytes();
 }
 
+std::optional<std::size_t> gpu_table_representation::get_column_alloc_size(
+  cudf::size_type column_index) const
+{
+  auto const* owned = std::get_if<std::unique_ptr<cudf::table>>(&_table);
+  if (owned == nullptr || *owned == nullptr) { return std::nullopt; }
+  cudf::table const& table = **owned;
+  return table.get_column(column_index).alloc_size();
+}
+
 cudf::table_view gpu_table_representation::get_table_view() const
 {
   if (std::holds_alternative<std::unique_ptr<cudf::table>>(_table)) {
