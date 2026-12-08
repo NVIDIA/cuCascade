@@ -477,7 +477,7 @@ pool.trim_to(0);  // return the idle memory the driver can release
 | `allocate`, `allocate_sync` | Invalid alignment | `cucascade::logic_error` |
 | `allocate`, `allocate_sync` | Request that would raise `allocated_bytes()` above `max_pool_bytes` (checked before the driver call) | `rmm::out_of_memory` |
 | `allocate`, `allocate_sync` | CUDA status `cudaErrorMemoryAllocation` (the byte limit or host memory is exhausted) | `rmm::out_of_memory` |
-| `allocate`, `allocate_sync` | Any other CUDA failure, including a failure to make the private stream's context current in `allocate_sync` | `rmm::bad_alloc` |
+| `allocate`, `allocate_sync` | Any other CUDA failure, including a failure to switch to or restore from the private stream's context in `allocate_sync` | `rmm::bad_alloc` |
 | `is_accessible_from` | Device id outside `[0, cudaGetDeviceCount())` | `cucascade::logic_error` |
 | `reserved_bytes`, `used_bytes`, `is_accessible_from` | CUDA query failure | `cucascade::cuda_error` |
 | `trim_to` | CUDA failure | `cucascade::cuda_error` |

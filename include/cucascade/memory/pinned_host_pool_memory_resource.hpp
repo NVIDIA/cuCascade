@@ -103,9 +103,9 @@ struct pinned_host_pool_options {
  * - Callers must order each use after allocation and each free after allocation and all uses,
  *   including across streams.
  * - Only the GPUs in `accessing_devices()` may access the memory. Streams are not checked against
- *   that list: a kernel that touches the memory from another GPU is a caller bug that typically
- *   ends in a CUDA error that leaves CUDA unusable in the whole process. Copies with
- *   `cudaMemcpyAsync` work from any GPU.
+ *   that list: a kernel touching the memory from an unlisted GPU is a caller bug; expect a CUDA
+ *   error that leaves CUDA unusable in the whole process, while `cudaMemcpyAsync` is unaffected by
+ *   the list. That behavior on unlisted GPUs is observed driver behavior and is not promised.
  * - `allocate` and `deallocate` use the CUDA runtime on the calling thread. On a thread with no
  *   current CUDA context, such a call that reaches CUDA makes the primary context of the thread's
  *   current device current (device 0 unless the thread called `cudaSetDevice`), as `cudaHostAlloc`

@@ -576,9 +576,8 @@ void require_success(cudaError_t status, char const* what)
   }
 }
 
-/// Checks the context immediately after each synchronous call on a fresh thread.
-void check_sync_calls_on_fresh_thread(pinned_host_pool_memory_resource& pool,
-                                      CUcontext expected_context)
+/// Checks that synchronous calls on a fresh thread leave it without a CUDA context.
+void check_sync_calls_on_fresh_thread(pinned_host_pool_memory_resource& pool)
 {
   fresh_thread_result result;
   std::thread{[&] {
@@ -597,8 +596,8 @@ void check_sync_calls_on_fresh_thread(pinned_host_pool_memory_resource& pool,
   }}.join();
   if (result.failure) { std::rethrow_exception(result.failure); }
   CHECK(result.before == nullptr);
-  CHECK(result.after_allocate == expected_context);
-  CHECK(result.after == expected_context);
+  CHECK(result.after_allocate == nullptr);
+  CHECK(result.after == nullptr);
   CHECK(result.intact);
 }
 
@@ -649,7 +648,7 @@ TEST_CASE("Default streams work on a thread without a CUDA context", "[pinned_ho
 
   {
     INFO("synchronous calls leave a fresh thread without a context");
-    check_sync_calls_on_fresh_thread(pool, nullptr);
+    check_sync_calls_on_fresh_thread(pool);
   }
   CHECK(pool.used_bytes() == 0);
 
@@ -662,7 +661,7 @@ TEST_CASE("Default streams work on a thread without a CUDA context", "[pinned_ho
     std::iota(all_devices.begin(), all_devices.end(), 0);
     pinned_host_pool_memory_resource all_listed{
       test_numa_node, pool_limit, pinned_host_pool_options{.accessing_devices = all_devices}};
-    check_sync_calls_on_fresh_thread(all_listed, nullptr);
+    check_sync_calls_on_fresh_thread(all_listed);
     CHECK(all_listed.used_bytes() == 0);
   }
 }
@@ -2092,7 +2091,7 @@ class current_device_guard {
     REQUIRE(cudaGetDevice(&_previous) == cudaSuccess);
     REQUIRE(cudaSetDevice(device) == cudaSuccess);
   }
-  ~current_device_guard() { (void)cudaSetDevice(_previous); }
+  ~current_device_guard() { CUCASCADE_ASSERT_CUDA_SUCCESS(cudaSetDevice(_previous)); }
   current_device_guard(current_device_guard const&)            = delete;
   current_device_guard& operator=(current_device_guard const&) = delete;
 
@@ -2255,7 +2254,7 @@ TEST_CASE("A pool without device 0 never creates a context on device 0",
       }
       CHECK(current_context() == nullptr);
 
-      check_sync_calls_on_fresh_thread(pool, nullptr);
+      check_sync_calls_on_fresh_thread(pool);
       CHECK(pool.used_bytes() == 0);
       pool.trim_to(0);
       CHECK(pool.reserved_bytes() == 0);
@@ -2268,6 +2267,8 @@ TEST_CASE("A pool without device 0 never creates a context on device 0",
 TEST_CASE("Steady-state calls, noexcept frees, and destruction do not heap-allocate",
           "[pinned_host_pool]")
 {
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_NO_HEAP_ALLOC_CHILD")) { return; }
+
   test_stream stream;
   std::optional<pinned_host_pool_memory_resource> pool{
     std::in_place, test_numa_node, pool_limit, pinned_host_pool_options{.initial_pool_bytes = mib}};
@@ -2276,6 +2277,7 @@ TEST_CASE("Steady-state calls, noexcept frees, and destruction do not heap-alloc
   void* const warm = pool->allocate_sync(mib);
   pool->deallocate_sync(warm, mib);
 
+  std::size_t steady_state_allocations{};
   {
     cucascade::test::scoped_allocation_counter counter;
     counter.fail_from(1);
@@ -2285,8 +2287,9 @@ TEST_CASE("Steady-state calls, noexcept frees, and destruction do not heap-alloc
     pool->deallocate_sync(sync_ptr, mib);
     stream.sync();
     pool.reset();
-    CHECK(counter.count() == 0);
+    steady_state_allocations = counter.count();
   }
+  CHECK(steady_state_allocations == 0);
 
   // Sweeping `fail_at` across construction with pre-growth verifies no `std::bad_alloc` strands
   // async CUDA work or leaks pool state.

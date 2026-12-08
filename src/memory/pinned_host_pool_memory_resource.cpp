@@ -715,7 +715,7 @@ void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, st
   // Reserve before switching context so an over-limit request throws out_of_memory without any
   // CUDA call.
   reserve_bytes(bytes);
-  context_scope const scope{_private_stream.context()};
+  context_scope scope{_private_stream.context()};
   if (auto const status = scope.status(); status != CUDA_SUCCESS) {
     release_bytes(bytes);
     throw rmm::bad_alloc{
@@ -728,6 +728,19 @@ void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, st
     // Best-effort rollback: release the counter only if the free is enqueued and completes.
     if (free_on_private_stream(ptr, bytes) != cudaSuccess) { (void)cudaGetLastError(); }
     throw_allocation_failure(status, bytes);
+  }
+  if (auto const status = scope.restore(); status != CUDA_SUCCESS) {
+    // Re-enter the private stream's context for best-effort rollback so a runtime free cannot
+    // lazily create a context on device 0 when the thread was left without a current context.
+    context_scope const rollback_scope{_private_stream.context()};
+    if (rollback_scope.status() == CUDA_SUCCESS &&
+        free_on_private_stream(ptr, bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
+    throw rmm::bad_alloc{
+      failure_message("restore the calling thread's context after an allocation of " +
+                        std::to_string(bytes) + " bytes",
+                      describe(status))};
   }
   return ptr;
 }
