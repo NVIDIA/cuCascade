@@ -1073,7 +1073,7 @@ void fs_cache::lower_eviction_priority(std::string const& identity_key,
       if (!chunk->state.try_pin_covering(chunk->offset, _chunk_size, held.offset, held.end())) {
         continue;
       }
-      chunk->clear_eviction_priority();
+      chunk->lower_pinned_eviction_priority();
       chunk->state.release_read();
     }
   }

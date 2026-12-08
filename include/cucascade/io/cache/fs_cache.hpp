@@ -533,7 +533,9 @@ class fs_cache {
 
   /// Clear the eviction priority of the cached chunks of @p ranges of @p obj, so that they are
   /// evicted oldest-first again, for example after the admission policy released them. Chunks that
-  /// are not cached, or are being filled or reclaimed, are skipped.
+  /// are not cached, or are being filled or reclaimed, are skipped. A request that names one of
+  /// these chunks at the same time can have its raise undone, so lower only chunks that no request
+  /// still wants kept (see @c cached_chunk::lower_pinned_eviction_priority).
   void lower_eviction_priority(const io_object& obj, std::span<const byte_range> ranges);
 
   /// As above, for the version of an object whose @c io_object::identity_cache_key() is
