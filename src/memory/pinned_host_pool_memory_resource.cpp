@@ -18,6 +18,7 @@
 #include <cucascade/error.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
+#include <cucascade/nvtx.hpp>
 
 #include <rmm/error.hpp>
 
@@ -37,6 +38,7 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cucascade {
@@ -44,6 +46,19 @@ namespace memory {
 namespace detail {
 
 namespace {
+
+constexpr auto no_release_threshold = std::numeric_limits<std::size_t>::max();
+
+void require_at_most(std::string_view name,
+                     std::size_t value,
+                     std::string_view limit_name,
+                     std::size_t limit)
+{
+  if (value > limit) {
+    CUCASCADE_FAIL("pinned_host_pool: " + std::string{name} + "=" + std::to_string(value) +
+                   " exceeds " + std::string{limit_name} + "=" + std::to_string(limit));
+  }
+}
 
 /**
  * @brief Builds the message of every CUDA failure this file reports.
@@ -196,11 +211,11 @@ void require_visible_device(int device, int device_count)
 }
 
 /**
- * @brief Keeps freed memory reserved in the pool for reuse instead of returning it at each sync.
+ * @brief Sets the reserved-byte threshold above which synchronization tries to release idle memory.
  */
-void keep_freed_memory(cudaMemPool_t pool, int numa_node)
+void set_release_threshold(cudaMemPool_t pool, std::size_t release_threshold, int numa_node)
 {
-  std::uint64_t threshold = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t threshold = release_threshold;
   if (auto const status =
         cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
       status != cudaSuccess) {
@@ -272,18 +287,17 @@ void set_device_access(cudaMemPool_t pool,
  */
 [[nodiscard]] pool_handle make_pool(int numa_node,
                                     std::size_t max_pool_bytes,
+                                    pinned_host_pool_options const& options,
                                     std::vector<int> const& accessing_devices,
                                     int device_count)
 {
   auto pool = create_pool(numa_node, max_pool_bytes);
-  keep_freed_memory(pool.get(), numa_node);
+  // The driver releases whole growth steps, so a finite threshold could reclaim the pre-grown
+  // backing at its own synchronization. Apply the requested threshold after pre-growth instead.
+  auto const initial_threshold =
+    options.initial_pool_bytes > 0 ? no_release_threshold : options.release_threshold;
+  set_release_threshold(pool.get(), initial_threshold, numa_node);
   set_device_access(pool.get(), accessing_devices, device_count, numa_node);
-  CUCASCADE_LOG_DEBUG(
-    "pinned_host_pool: created on NUMA node {} with max_pool_bytes={}, accessible from devices "
-    "[{}]",
-    numa_node,
-    max_pool_bytes,
-    join(accessing_devices));
   return pool;
 }
 
@@ -397,13 +411,7 @@ class context_scope {
   {
   }
 
-  ~context_scope()
-  {
-    if (_status == CUDA_SUCCESS) {
-      CUcontext popped{};
-      report_failure(driver().pop_current_context(&popped));
-    }
-  }
+  ~context_scope() { report_failure(restore()); }
 
   context_scope(context_scope const&)            = delete;
   context_scope& operator=(context_scope const&) = delete;
@@ -415,8 +423,19 @@ class context_scope {
    */
   [[nodiscard]] CUresult status() const noexcept { return _status; }
 
+  /**
+   * @brief Pops the context once so a caller can check restoration before returning success.
+   */
+  [[nodiscard]] CUresult restore() noexcept
+  {
+    if (!std::exchange(_active, false)) { return CUDA_SUCCESS; }
+    CUcontext popped{};
+    return driver().pop_current_context(&popped);
+  }
+
  private:
-  CUresult _status;
+  CUresult const _status;
+  bool _active{_status == CUDA_SUCCESS};
 };
 
 /**
@@ -459,6 +478,46 @@ class context_scope {
   return stream_handle{stream};
 }
 
+/**
+ * @brief Grows the pool by `bytes` by allocating and freeing them on `stream`, then waits for
+ *        `stream`, so the memory is reserved and idle when the function returns.
+ *
+ * Runs in the private stream's context and bypasses `allocated_bytes()`, since no caller holds it.
+ */
+void pre_grow(cudaMemPool_t pool,
+              cudaStream_t stream,
+              CUcontext stream_context,
+              std::size_t bytes,
+              int numa_node)
+{
+  CUCASCADE_FUNC_RANGE();
+  auto const operation =
+    "pre-grow of " + std::to_string(bytes) + " bytes on NUMA node " + std::to_string(numa_node);
+  context_scope scope{stream_context};
+  if (scope.status() != CUDA_SUCCESS) {
+    throw cucascade::cuda_error{
+      failure_message("context switch before " + operation, describe(scope.status()))};
+  }
+  void* ptr{};
+  if (auto const status = cudaMallocFromPoolAsync(&ptr, bytes, pool, stream);
+      status != cudaSuccess) {
+    throw_cuda_error(status, operation);
+  }
+  if (auto const status = cudaFreeAsync(ptr, stream); status != cudaSuccess) {
+    // Best-effort release, so a destroyed pool is not kept alive by an allocation nobody holds.
+    // `cudaFree` does not wait for `stream`, so wait for the allocation on `stream` first.
+    if (cudaStreamSynchronize(stream) == cudaSuccess) { (void)cudaFree(ptr); }
+    throw_cuda_error(status, operation);
+  }
+  if (auto const status = cudaStreamSynchronize(stream); status != cudaSuccess) {
+    throw_cuda_error(status, operation);
+  }
+  if (auto const status = scope.restore(); status != CUDA_SUCCESS) {
+    throw cucascade::cuda_error{
+      failure_message("context restore after " + operation, describe(status))};
+  }
+}
+
 [[nodiscard]] std::size_t read_attribute(cudaMemPool_t pool,
                                          cudaMemPoolAttr attribute,
                                          char const* name)
@@ -497,6 +556,12 @@ pinned_host_pool_memory_resource_impl::validate_arguments(int numa_node,
                    std::to_string(numa_node));
   }
   if (max_pool_bytes == 0) { CUCASCADE_FAIL("pinned_host_pool: max_pool_bytes must not be 0"); }
+  require_at_most(
+    "initial_pool_bytes", options.initial_pool_bytes, "max_pool_bytes", max_pool_bytes);
+  require_at_most("initial_pool_bytes",
+                  options.initial_pool_bytes,
+                  "release_threshold",
+                  options.release_threshold);
   for (int const device : options.accessing_devices) {
     if (device < 0) {
       CUCASCADE_FAIL("pinned_host_pool: device " + std::to_string(device) +
@@ -520,10 +585,29 @@ pinned_host_pool_memory_resource_impl::pinned_host_pool_memory_resource_impl(
       visible_device_count("pool setup on NUMA node " + std::to_string(numa_node))},
     _scoped_sync_calls{!options.accessing_devices.empty()},
     _accessing_devices{resolve_accessing_devices(options.accessing_devices, _visible_device_count)},
-    _pool{make_pool(numa_node, _max_pool_bytes, _accessing_devices, _visible_device_count)},
+    _pool{
+      make_pool(numa_node, _max_pool_bytes, options, _accessing_devices, _visible_device_count)},
     _private_context{retain_primary_context(_accessing_devices.front())},
     _private_stream{make_private_stream(_private_context.get(), _accessing_devices.front())}
 {
+  if (options.initial_pool_bytes > 0) {
+    pre_grow(_pool.get(),
+             _private_stream.get(),
+             _private_context.get(),
+             options.initial_pool_bytes,
+             numa_node);
+    if (options.release_threshold != no_release_threshold) {
+      set_release_threshold(_pool.get(), options.release_threshold, numa_node);
+    }
+  }
+  CUCASCADE_LOG_DEBUG(
+    "pinned_host_pool: created on NUMA node {} with max_pool_bytes={}, release_threshold={}, "
+    "initial_pool_bytes={}, accessible from devices [{}]",
+    numa_node,
+    max_pool_bytes,
+    options.release_threshold,
+    options.initial_pool_bytes,
+    join(_accessing_devices));
 }
 
 void pinned_host_pool_memory_resource_impl::reserve_bytes(std::size_t bytes)
@@ -668,6 +752,14 @@ void pinned_host_pool_memory_resource_impl::deallocate_sync(
   }
 }
 
+void pinned_host_pool_memory_resource_impl::trim_to(std::size_t bytes)
+{
+  CUCASCADE_FUNC_RANGE();
+  if (auto const status = cudaMemPoolTrimTo(_pool.get(), bytes); status != cudaSuccess) {
+    throw_cuda_error(status, "trim to " + std::to_string(bytes) + " bytes");
+  }
+}
+
 std::size_t pinned_host_pool_memory_resource_impl::reserved_bytes() const
 {
   return read_attribute(_pool.get(), cudaMemPoolAttrReservedMemCurrent, "reserved_bytes");
@@ -688,8 +780,11 @@ bool pinned_host_pool_memory_resource_impl::is_accessible_from(int device) const
 
 pinned_host_pool_memory_resource::pinned_host_pool_memory_resource(
   int numa_node, std::size_t max_pool_bytes, pinned_host_pool_options const& options)
-  : shared_base{::cuda::mr::make_shared_resource<detail::pinned_host_pool_memory_resource_impl>(
-      numa_node, max_pool_bytes, options)}
+  : shared_base{[&] {
+      nvtx3::scoped_range_in<libcucascade_domain> const range{"pinned_host_pool_memory_resource"};
+      return ::cuda::mr::make_shared_resource<detail::pinned_host_pool_memory_resource_impl>(
+        numa_node, max_pool_bytes, options);
+    }()}
 {
 }
 

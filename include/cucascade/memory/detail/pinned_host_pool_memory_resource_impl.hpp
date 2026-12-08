@@ -89,18 +89,19 @@ class pinned_host_pool_memory_resource_impl {
  public:
   /**
    * @brief Validates the arguments, then creates the pool, sets each visible device's access to
-   *        it, and creates the private stream on the lowest id in `accessing_devices()`.
+   *        it, and pre-grows the pool on its private stream on the lowest id in
+   *        `accessing_devices()`.
    *
    * @param numa_node The NUMA node requested for the pool's memory; 0 or more.
    * @param max_pool_bytes The most bytes that may be allocated to callers at once; not 0.
    * @param options The optional settings.
    * @throws cucascade::logic_error if an argument is invalid.
-   * @throws cucascade::cuda_error if CUDA cannot create the pool, set a device's access to it, or
-   *         create the private stream, e.g., when no GPU is visible.
+   * @throws cucascade::cuda_error if a CUDA step of construction fails, e.g., when no GPU is
+   *         visible.
    */
-  explicit pinned_host_pool_memory_resource_impl(int numa_node,
-                                                 std::size_t max_pool_bytes,
-                                                 pinned_host_pool_options const& options);
+  pinned_host_pool_memory_resource_impl(int numa_node,
+                                        std::size_t max_pool_bytes,
+                                        pinned_host_pool_options const& options);
 
   ~pinned_host_pool_memory_resource_impl()                                            = default;
   pinned_host_pool_memory_resource_impl(pinned_host_pool_memory_resource_impl const&) = delete;
@@ -161,6 +162,14 @@ class pinned_host_pool_memory_resource_impl {
    * @param alignment The alignment passed to the matching allocation; checked only in debug builds.
    */
   void deallocate_sync(void* ptr, std::size_t bytes, std::size_t alignment) noexcept;
+
+  /**
+   * @brief Returns idle memory to the operating system while keeping at least `bytes` reserved.
+   *
+   * @param bytes The reserved bytes to keep.
+   * @throws cucascade::cuda_error if the CUDA call fails.
+   */
+  void trim_to(std::size_t bytes);
 
   /**
    * @brief Returns the configured byte limit.
