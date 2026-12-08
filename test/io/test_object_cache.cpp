@@ -23,10 +23,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -173,52 +175,118 @@ TEST_CASE("concurrent first opens of a path share one open", "[io][object_cache]
   CHECK(seen[7]->object_path() == "s3://b/7");
 }
 
+namespace {
+
+constexpr auto test_deadline = std::chrono::seconds{5};
+
+/// Run @p f on a detached thread. A test that times out waiting on the result fails instead of
+/// hanging; the thread is left behind, so it must own what it uses.
+template <typename F>
+auto run_detached(F f) -> std::future<decltype(f())>
+{
+  std::packaged_task<decltype(f())()> task(std::move(f));
+  auto result = task.get_future();
+  std::thread(std::move(task)).detach();
+  return result;
+}
+
+/// Spin until @p flag is set or the test deadline passes; returns whether it was set.
+bool wait_for_flag(std::atomic<bool> const& flag)
+{
+  auto const deadline = std::chrono::steady_clock::now() + test_deadline;
+  while (!flag.load()) {
+    if (std::chrono::steady_clock::now() > deadline) { return false; }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+}  // namespace
+
 TEST_CASE("callers waiting on a failed open get its error, and later opens do not hang",
           "[io][object_cache]")
 {
   constexpr int n_waiters = 4;
-  auto const object       = std::make_shared<fake_object>("s3://b/a");
   for (int round = 0; round < 50; ++round) {
-    object_cache cache;
-    std::atomic<bool> opening{false};
-    std::atomic<int> waiting{0};
-    std::thread opener([&] {
-      CHECK_THROWS_WITH(
-        cache.find_or_open("s3://b/a",
-                           [&]() -> std::shared_ptr<io_object> {
-                             opening = true;
-                             while (waiting.load() < n_waiters) {
-                               std::this_thread::yield();
-                             }
-                             // Vary how far the waiters are into their wait.
-                             std::this_thread::sleep_for(std::chrono::microseconds{round * 20});
-                             throw std::runtime_error("unreachable endpoint");
-                           }),
-        "unreachable endpoint");
+    // Shared with the threads, which outlive the test if it times out.
+    struct shared {
+      object_cache cache;
+      std::shared_ptr<io_object> object = std::make_shared<fake_object>("s3://b/a");
+      std::atomic<bool> opening{false};
+      std::atomic<int> waiting{0};
+    };
+    auto const state = std::make_shared<shared>();
+    // 0: the open's error; 1: the object, opened again; 2: anything else.
+    auto const open_again = [state] {
+      try {
+        auto const got = state->cache.find_or_open("s3://b/a", [&] { return state->object; });
+        return got == state->object ? 1 : 2;
+      } catch (std::runtime_error const& e) {
+        return std::string{e.what()} == "unreachable endpoint" ? 0 : 2;
+      }
+    };
+    auto opener = run_detached([state, round] {
+      try {
+        std::ignore = state->cache.find_or_open("s3://b/a", [&]() -> std::shared_ptr<io_object> {
+          state->opening      = true;
+          auto const deadline = std::chrono::steady_clock::now() + test_deadline;
+          while (state->waiting.load() < n_waiters && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+          }
+          // Vary how far the waiters are into their wait.
+          std::this_thread::sleep_for(std::chrono::microseconds{round * 20});
+          throw std::runtime_error("unreachable endpoint");
+        });
+      } catch (std::runtime_error const& e) {
+        return std::string{e.what()};
+      }
+      return std::string{};
     });
-    while (!opening.load()) {
-      std::this_thread::yield();
-    }
+    REQUIRE(wait_for_flag(state->opening));
     // Each waiter either waits on the failed open and gets its error, or, arriving after it was
     // dropped, opens again itself. None sees a broken promise or blocks for good.
-    std::vector<std::thread> waiters;
-    std::atomic<int> errors{0};
-    std::atomic<int> reopened{0};
+    std::vector<std::future<int>> waiters;
     for (int w = 0; w < n_waiters; ++w) {
-      waiters.emplace_back([&] {
-        ++waiting;
-        try {
-          if (cache.find_or_open("s3://b/a", [&] { return object; }) == object) { ++reopened; }
-        } catch (std::runtime_error const& e) {
-          if (std::string{e.what()} == "unreachable endpoint") { ++errors; }
-        }
-      });
+      waiters.push_back(run_detached([state, open_again] {
+        ++state->waiting;
+        return open_again();
+      }));
     }
-    opener.join();
+    REQUIRE(opener.wait_for(test_deadline) == std::future_status::ready);
+    CHECK(opener.get() == "unreachable endpoint");
     for (auto& waiter : waiters) {
-      waiter.join();
+      REQUIRE(waiter.wait_for(test_deadline) == std::future_status::ready);
+      CHECK(waiter.get() != 2);
     }
-    CHECK(errors.load() + reopened.load() == n_waiters);
-    CHECK(cache.find_or_open("s3://b/a", [&] { return object; }) == object);
+    CHECK(state->cache.find_or_open("s3://b/a", [&] { return state->object; }) == state->object);
   }
+}
+
+TEST_CASE("a handle the keep predicate refuses is returned but neither kept nor measured",
+          "[io][object_cache]")
+{
+  int measured = 0;
+  object_cache cache(
+    10,
+    [&](io_object const&) {
+      ++measured;
+      return std::size_t{10};
+    },
+    [](io_object const& object) { return object.object_path() != "s3://b/weak"; });
+  auto const kept = std::make_shared<fake_object>("s3://b/a");
+  CHECK(cache.find_or_open("s3://b/a", [&] { return kept; }) == kept);
+  REQUIRE(cache.retained_bytes() == 10);
+  // A refused handle does not push the kept one out of the full budget.
+  auto const weak = std::make_shared<fake_object>("s3://b/weak");
+  CHECK(cache.find_or_open("s3://b/weak", [&] { return weak; }) == weak);
+  CHECK(measured == 1);
+  CHECK(cache.size() == 1);
+  CHECK(cache.find("s3://b/a") == kept);
+  CHECK(cache.find("s3://b/weak") == nullptr);
+  int opens   = 0;
+  std::ignore = cache.find_or_open("s3://b/weak", [&] {
+    ++opens;
+    return weak;
+  });
+  CHECK(opens == 1);
 }

@@ -24,6 +24,7 @@
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/object_cache.hpp>
 #include <cucascade/io/object_store_config.hpp>
+#include <cucascade/io/rest/config.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 
 #include <cstddef>
@@ -61,13 +62,18 @@ struct scan_cache_config {
   /// REST reactor threads.
   std::size_t reactors{4};
 
-  /// Connections each REST reactor drives. Reading from S3, 4 x 256 was faster than 16 x 128,
-  /// which spent time on connect and stall retries.
-  std::size_t connections{256};
-
-  /// A GET that moves under 64 KiB/s for this many seconds is aborted and retried, so a request
-  /// that gets no bytes does not hold a query up for the 30 s default.
-  long stall_seconds{5};
+  /// REST reactor settings, assigned whole to the io context. The defaults differ from
+  /// @c rest::config's in two places, from measurement: 256 connections per reactor (reading from
+  /// S3, 4 x 256 was faster than 16 x 128, which spent time on connect and stall retries), and a
+  /// 5 s @c stall_time_s, so a GET that gets no bytes is retried instead of holding a query up for
+  /// the 30 s default. Cache fills of one read are merged into slices of up to
+  /// @c max_segment_bytes.
+  rest::config rest = [] {
+    rest::config c;
+    c.max_connections = 256;
+    c.stall_time_s    = 5;
+    return c;
+  }();
 
   /// The footer bytes the kept handles of opened files may hold, in pageable host memory (see
   /// @ref scan_cache::open). Beyond it the least recently opened files are dropped and opened again
@@ -133,7 +139,8 @@ class scan_cache {
    * Every read the store serves carries the version tag as @c If-Match, so bytes of two versions
    * of an object are never mixed. If the object was overwritten since it was opened, such a read
    * fails with @ref object_changed_error and the handle is dropped, so the next open reads the new
-   * version. Until a read reaches the store, an overwritten object whose footer and chunks are
+   * version, and its layout is forgotten by the admission policy, so registering the new footer
+   * takes effect. Until a read reaches the store, an overwritten object whose footer and chunks are
    * all cached is read at the version it was opened at. An object opened without a strong version
    * tag cannot be checked and is opened again every time.
    */
@@ -153,6 +160,9 @@ class scan_cache {
 
   /// Counters of the prefetching cache (reads, hits, misses, evictions) as text.
   [[nodiscard]] std::string summary() const;
+
+  /// The same counters as numbers, cumulative since the cache was created.
+  [[nodiscard]] cache::fs_cache::counters_snapshot counters() const;
 
  private:
   /// What the cache is made of, owned jointly by this object and every reader it opened.

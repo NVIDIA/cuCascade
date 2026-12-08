@@ -116,10 +116,12 @@ TEST_CASE("a registered layout shows up in the column statistics", "[cache][scan
 
   auto const stats = cache.stats();
   REQUIRE(stats.size() == 2);
-  CHECK(stats[0].name == "s3://bucket/t/a");
+  CHECK(stats[0].table == "s3://bucket/t");
+  CHECK(stats[0].column == "a");
   CHECK(stats[0].registered == 4000);
   CHECK(stats[0].requested == 0);
-  CHECK(stats[1].name == "s3://bucket/t/b");
+  CHECK(stats[1].table == "s3://bucket/t");
+  CHECK(stats[1].column == "b");
 }
 
 TEST_CASE("a malformed layout is rejected", "[cache][scan_cache]")

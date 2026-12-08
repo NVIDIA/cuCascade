@@ -59,15 +59,21 @@ class object_cache {
  public:
   /// Bytes a handle holds, for the budget.
   using measure_fn = std::function<std::size_t(io_object const&)>;
+  /// Whether an opened handle may be kept.
+  using keep_fn = std::function<bool(io_object const&)>;
 
   /**
    * @param max_retained_bytes Budget for the bytes the kept handles hold, by @p measure. Handles
    * beyond it are dropped, least recently used first.
    * @param measure Bytes a handle holds. Null counts every handle as 0 bytes.
+   * @param keep Whether an opened handle may be kept. One it refuses is returned to the callers
+   * that opened it and is neither measured nor kept, so it drops no other handle. Null keeps every
+   * handle.
    */
   explicit object_cache(std::size_t max_retained_bytes = std::numeric_limits<std::size_t>::max(),
-                        measure_fn measure             = {})
-    : _max_retained_bytes(max_retained_bytes), _measure(std::move(measure))
+                        measure_fn measure             = {},
+                        keep_fn keep                   = {})
+    : _max_retained_bytes(max_retained_bytes), _measure(std::move(measure)), _keep(std::move(keep))
   {
   }
 
@@ -116,6 +122,20 @@ class object_cache {
       throw;
     }
     // Waiters block on `opening`, so nothing may throw between the open and setting it.
+    bool kept = true;
+    try {
+      kept = !_keep || _keep(*object);
+    } catch (...) {
+      kept = false;
+    }
+    if (!kept) {
+      opening.set_value(object);
+      std::lock_guard lock(_mutex);
+      auto const it = _objects.find(path);
+      _lru.erase(it->second.lru);
+      _objects.erase(it);
+      return object;
+    }
     std::size_t bytes = 0;
     try {
       if (_measure) { bytes = _measure(*object); }
@@ -132,6 +152,16 @@ class object_cache {
       drop_beyond_budget();
     }
     return object;
+  }
+
+  /// The handle kept for @p path, or null if none is kept or it is still being opened. Opens
+  /// nothing.
+  [[nodiscard]] std::shared_ptr<io_object> find(std::string const& path) const
+  {
+    std::lock_guard lock(_mutex);
+    auto const it = _objects.find(path);
+    if (it == _objects.end() || !it->second.kept) { return nullptr; }
+    return it->second.handle.get();
   }
 
   /**
@@ -191,6 +221,7 @@ class object_cache {
 
   std::size_t _max_retained_bytes;
   measure_fn _measure;
+  keep_fn _keep;
   mutable std::mutex _mutex;
   std::list<std::string> _lru;
   std::unordered_map<std::string, entry> _objects;

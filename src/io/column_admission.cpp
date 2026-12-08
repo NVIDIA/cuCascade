@@ -21,16 +21,18 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace cucascade::io {
 
 namespace {
 
-/// Eviction priority of a column's chunks: 1 + 2 x rank, capped. 0 stays reserved for chunks with
-/// no ranked column.
+/// Eviction priority of the most-read column's chunks. Other columns get 1 + 249 x their rank
+/// relative to it. 0 stays reserved for chunks with no ranked column.
 constexpr double max_eviction_priority = 250.0;
 
 /// Whether [@p offset, @p offset + @p size) can be held by a @c byte_range, whose offset and size
@@ -50,10 +52,10 @@ column_admission::column_admission(column_admission_config config) : _config(con
   }
 }
 
-column_admission::piece_key column_admission::key_of(std::uint32_t column,
+column_admission::piece_key column_admission::key_of(std::uint32_t segment,
                                                      std::uint32_t file) noexcept
 {
-  return (static_cast<piece_key>(column) << 32) | file;
+  return (static_cast<piece_key>(segment) << 32) | file;
 }
 
 std::uint32_t column_admission::refs(layout const& file, std::uint64_t chunk)
@@ -69,52 +71,73 @@ double column_admission::rank(std::uint32_t column) const
                            : static_cast<double>(c.requested) / static_cast<double>(c.registered);
 }
 
-std::vector<std::uint64_t> column_admission::piece_chunks(layout const& file,
-                                                          std::uint32_t column) const
+std::uint8_t column_admission::priority(std::uint32_t column) const
 {
-  // Segments are sorted, non-empty and do not overlap, so the chunks come out in ascending order
-  // and only the previous segment's last chunk can repeat.
-  auto const chunk = static_cast<std::uint64_t>(_config.chunk_bytes);
-  std::vector<std::uint64_t> chunks;
-  for (auto const& seg : file.segments) {
-    if (seg.column != column) { continue; }
-    auto first = seg.begin / chunk;
-    if (!chunks.empty() && chunks.back() == first) { ++first; }  // shared with the previous segment
-    for (auto c = first; c <= (seg.end - 1) / chunk; ++c) {
-      chunks.push_back(c);
-    }
+  if (_max_rank <= 0.0) { return 1; }
+  auto const relative = std::min(1.0, rank(column) / _max_rank);
+  return static_cast<std::uint8_t>(1.0 + (max_eviction_priority - 1.0) * relative);
+}
+
+void column_admission::request(std::uint32_t column,
+                               std::uint64_t begin,
+                               std::uint64_t end) noexcept
+{
+  _columns[column].requested += end - begin;
+  _max_rank = std::max(_max_rank, rank(column));
+}
+
+void column_admission::refresh_max_rank() noexcept
+{
+  _max_rank = 0.0;
+  for (std::uint32_t c = 0; c < _columns.size(); ++c) {
+    _max_rank = std::max(_max_rank, rank(c));
   }
-  return chunks;
+}
+
+std::pair<std::uint64_t, std::uint64_t> column_admission::piece_chunks(layout const& file,
+                                                                       std::uint32_t segment) const
+{
+  auto const chunk = static_cast<std::uint64_t>(_config.chunk_bytes);
+  auto const& seg  = file.segments[segment];
+  return {seg.begin / chunk, (seg.end - 1) / chunk};
 }
 
 std::uint64_t column_admission::uncovered_bytes(layout const& file,
-                                                std::vector<std::uint64_t> const& chunks) const
+                                                std::uint64_t first,
+                                                std::uint64_t last) const
 {
-  auto const uncovered = std::ranges::count_if(chunks, [&](auto c) { return refs(file, c) == 0; });
-  return static_cast<std::uint64_t>(uncovered) * _config.chunk_bytes;
-}
-
-column_admission::release_plan column_admission::plan_release(std::uint32_t column) const
-{
-  release_plan plan;
-  plan.reserve(_columns[column].admitted_pieces.size());
-  for (auto const piece : _columns[column].admitted_pieces) {
-    plan.emplace_back(piece, piece_chunks(*_layout_of_file[piece & 0xffffffffU], column));
+  std::uint64_t uncovered = 0;
+  for (auto c = first; c <= last; ++c) {
+    if (refs(file, c) == 0) { ++uncovered; }
   }
-  return plan;
+  return uncovered * _config.chunk_bytes;
 }
 
-void column_admission::release(std::uint32_t column, release_plan const& plan) noexcept
+std::uint64_t column_admission::drop_piece(piece_key piece,
+                                           std::vector<file_chunk>* released) noexcept
 {
-  for (auto const& [piece, chunks] : plan) {
-    auto& file = *_layout_of_file[piece & 0xffffffffU];
-    for (auto const c : chunks) {
-      // Admitting the piece created the entry, and entries are never erased.
-      if (--file.chunk_refs.find(c)->second == 0) { _admitted_total -= _config.chunk_bytes; }
+  auto const f        = static_cast<std::uint32_t>(piece & 0xffffffffU);
+  auto& file          = *_layout_of_file[f];
+  auto const [lo, hi] = piece_chunks(file, static_cast<std::uint32_t>(piece >> 32));
+  for (auto c = lo; c <= hi; ++c) {
+    // Admitting the piece created the entry, and entries are never erased.
+    if (--file.chunk_refs.find(c)->second == 0) {
+      _admitted_total -= _config.chunk_bytes;
+      if (released != nullptr) { released->emplace_back(f, c); }
     }
-    _admitted.erase(piece);
   }
-  auto& state              = _columns[column];
+  auto const it    = _admitted.find(piece);
+  auto const bytes = it->second;
+  _admitted.erase(it);
+  return bytes;
+}
+
+void column_admission::release(std::uint32_t column) noexcept
+{
+  auto& state = _columns[column];
+  for (auto const piece : state.admitted_pieces) {
+    std::ignore = drop_piece(piece, nullptr);
+  }
   state.admitted_footprint = 0;
   state.admitted_pieces.clear();
 }
@@ -156,11 +179,15 @@ void column_admission::register_layout(std::string const& path,
   }
   std::vector<column_state> new_columns(new_ids.size());
   for (auto const& [key, id] : new_ids) {
-    new_columns[id - base].name = key.first + "/" + key.second;
+    new_columns[id - base].table  = key.first;
+    new_columns[id - base].column = key.second;
   }
 
-  layout entry{
-    .file = static_cast<std::uint32_t>(_layouts.size()), .segments = {}, .chunk_refs = {}};
+  // File indices are never reused, so a forgotten file's index cannot name another file.
+  layout entry{.file       = static_cast<std::uint32_t>(_layout_of_file.size()),
+               .path       = nullptr,
+               .segments   = {},
+               .chunk_refs = {}};
   entry.segments.reserve(offsets.size());
   for (std::size_t k = 0; k < offsets.size(); ++k) {
     if (sizes[k] == 0) { continue; }  // holds no bytes, so nothing to rank or advise
@@ -181,7 +208,8 @@ void column_admission::register_layout(std::string const& path,
   _columns.reserve(_columns.size() + new_columns.size());
 
   // Nothing below allocates.
-  auto const placed = _layouts.insert(std::move(node)).position;
+  auto const placed   = _layouts.insert(std::move(node)).position;
+  placed->second.path = &placed->first;
   _layout_of_file.push_back(&placed->second);
   for (auto& column : new_columns) {
     _columns.push_back(std::move(column));
@@ -190,6 +218,7 @@ void column_admission::register_layout(std::string const& path,
   for (auto const& seg : placed->second.segments) {
     _columns[seg.column].registered += seg.end - seg.begin;
   }
+  refresh_max_rank();
 }
 
 bool column_admission::has_layout(std::string const& path) const
@@ -198,11 +227,61 @@ bool column_admission::has_layout(std::string const& path) const
   return _layouts.contains(path);
 }
 
-std::vector<std::pair<std::uint32_t, column_admission::release_plan>>
-column_admission::replacement_victims(std::uint32_t column,
-                                      layout const& file,
-                                      std::vector<std::uint64_t> const& chunks,
-                                      std::span<std::uint32_t const> in_read) const
+std::vector<byte_range> column_admission::forget_layout(std::string const& path)
+{
+  std::lock_guard lock(_mutex);
+  auto const it = _layouts.find(path);
+  if (it == _layouts.end()) { return {}; }
+  auto& file = it->second;
+
+  // Size everything first, so that nothing allocates once a count has changed.
+  std::size_t n_chunks = 0;
+  std::size_t n_ranges = 0;
+  for (std::uint32_t s = 0; s < file.segments.size(); ++s) {
+    if (!_admitted.contains(key_of(s, file.file))) { continue; }
+    auto const [lo, hi] = piece_chunks(file, s);
+    n_chunks += hi - lo + 1;
+    ++n_ranges;
+  }
+  std::vector<file_chunk> released;
+  released.reserve(n_chunks);
+  std::vector<byte_range> ranges;
+  ranges.reserve(n_ranges);
+
+  // Nothing below allocates.
+  for (std::uint32_t s = 0; s < file.segments.size(); ++s) {
+    auto const key = key_of(s, file.file);
+    if (!_admitted.contains(key)) { continue; }
+    auto& state = _columns[file.segments[s].column];
+    state.admitted_footprint -= drop_piece(key, &released);
+    std::erase(state.admitted_pieces, key);
+  }
+  for (auto const& seg : file.segments) {
+    _columns[seg.column].registered -= seg.end - seg.begin;
+  }
+  _layout_of_file[file.file] = nullptr;
+  _layouts.erase(it);
+  refresh_max_rank();
+
+  // Segments are sorted, so the released chunks come out in ascending order; merge touching ones.
+  auto const chunk = static_cast<std::int64_t>(_config.chunk_bytes);
+  for (auto const& [f, c] : released) {
+    auto const begin = static_cast<std::int64_t>(c) * chunk;
+    if (!ranges.empty() && ranges.back().offset() + ranges.back().size() == begin) {
+      ranges.back() = byte_range(ranges.back().offset(), ranges.back().size() + chunk);
+    } else if (ranges.size() < ranges.capacity()) {
+      ranges.emplace_back(begin, chunk);
+    }
+  }
+  return ranges;
+}
+
+column_admission::replacement column_admission::replacement_victims(
+  std::uint32_t column,
+  layout const& file,
+  std::uint64_t first,
+  std::uint64_t last,
+  std::span<std::uint32_t const> in_read) const
 {
   auto const column_rank = rank(column);
   std::vector<std::uint32_t> candidates;
@@ -218,67 +297,110 @@ column_admission::replacement_victims(std::uint32_t column,
   // Release the candidates one by one on paper, counting the chunks that no admitted piece would
   // cover any more, until the new piece fits. A chunk of the new piece is needed while it is
   // covered, so `needed` only grows, when a release uncovers one of them.
-  std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> dropped;  // (file, chunk)
+  std::map<file_chunk, std::uint32_t> dropped;
   std::uint64_t freed  = 0;
-  std::uint64_t needed = uncovered_bytes(file, chunks);
-  std::vector<std::pair<std::uint32_t, release_plan>> victims;
+  std::uint64_t needed = uncovered_bytes(file, first, last);
+  replacement result;
   for (auto const victim : candidates) {
-    auto plan = plan_release(victim);
-    for (auto const& [piece, victim_chunks] : plan) {
-      auto const f = static_cast<std::uint32_t>(piece & 0xffffffffU);
-      for (auto const c : victim_chunks) {
-        if (++dropped[{f, c}] != refs(*_layout_of_file[f], c)) { continue; }
+    for (auto const piece : _columns[victim].admitted_pieces) {
+      auto const f          = static_cast<std::uint32_t>(piece & 0xffffffffU);
+      auto const& victim_of = *_layout_of_file[f];
+      auto const [lo, hi]   = piece_chunks(victim_of, static_cast<std::uint32_t>(piece >> 32));
+      for (auto c = lo; c <= hi; ++c) {
+        if (++dropped[{f, c}] != refs(victim_of, c)) { continue; }
         freed += _config.chunk_bytes;
-        if (f == file.file && std::ranges::binary_search(chunks, c)) {
-          needed += _config.chunk_bytes;
+        if (f == file.file && c >= first && c <= last) {
+          needed += _config.chunk_bytes;  // the new piece covers it again
+        } else {
+          result.released.emplace_back(f, c);
         }
       }
     }
-    victims.emplace_back(victim, std::move(plan));
-    if (_admitted_total - freed + needed <= _config.budget_bytes) { return victims; }
+    result.victims.push_back(victim);
+    if (_admitted_total - freed + needed <= _config.budget_bytes) { return result; }
   }
   return {};
 }
 
-bool column_admission::admit(std::uint32_t column,
+bool column_admission::admit(std::uint32_t segment,
                              layout& file,
-                             std::span<std::uint32_t const> in_read)
+                             std::span<std::uint32_t const> in_read,
+                             std::vector<file_chunk>& released)
 {
-  auto const key = key_of(column, file.file);
+  auto const key = key_of(segment, file.file);
   if (_admitted.contains(key)) { return true; }
-  // A piece is all of one column in one file, however little of it this read touches.
-  auto const chunks = piece_chunks(file, column);
-  if (chunks.size() * _config.chunk_bytes > _config.budget_bytes) { return false; }
-  std::vector<std::pair<std::uint32_t, release_plan>> victims;
-  if (_admitted_total + uncovered_bytes(file, chunks) > _config.budget_bytes) {
-    victims = replacement_victims(column, file, chunks, in_read);
-    if (victims.empty()) { return false; }
+  auto const column   = file.segments[segment].column;
+  auto const [lo, hi] = piece_chunks(file, segment);
+  // Counted before anything is sized by it, so a corrupt column chunk size costs nothing.
+  if (hi - lo + 1 > _config.budget_bytes / _config.chunk_bytes) { return false; }
+  replacement plan;
+  if (_admitted_total + uncovered_bytes(file, lo, hi) > _config.budget_bytes) {
+    plan = replacement_victims(column, file, lo, hi, in_read);
+    if (plan.victims.empty()) { return false; }
   }
 
   // Allocate all the bookkeeping before changing any count, so that an allocation failure leaves
   // the policy as it was. A reference count entry of 0 means the same as no entry.
-  for (auto const c : chunks) {
+  for (auto c = lo; c <= hi; ++c) {
     file.chunk_refs.try_emplace(c, 0);
   }
-  decltype(_admitted) staged{key};
+  decltype(_admitted) staged;
+  staged.try_emplace(key, 0);
   auto node = staged.extract(key);
   _admitted.reserve(_admitted.size() + 1);
   auto& state = _columns[column];
   state.admitted_pieces.reserve(state.admitted_pieces.size() + 1);
+  released.reserve(released.size() + plan.released.size());
 
   // Nothing below allocates.
-  for (auto const& [victim, plan] : victims) {
-    release(victim, plan);
+  for (auto const victim : plan.victims) {
+    release(victim);
   }
-  auto const bytes = uncovered_bytes(file, chunks);
-  for (auto const c : chunks) {
+  auto const bytes = uncovered_bytes(file, lo, hi);
+  for (auto c = lo; c <= hi; ++c) {
     ++file.chunk_refs.find(c)->second;
   }
+  node.mapped() = bytes;
   _admitted.insert(std::move(node));
   state.admitted_pieces.push_back(key);
   state.admitted_footprint += bytes;
   _admitted_total += bytes;
+  released.insert(released.end(), plan.released.begin(), plan.released.end());
   return true;
+}
+
+std::pair<std::vector<column_admission::segment>::const_iterator,
+          std::vector<column_admission::segment>::const_iterator>
+column_admission::overlapping(layout const& file, std::uint64_t offset, std::uint64_t end)
+{
+  auto const& segments = file.segments;
+  // Segments do not overlap, so they are sorted by end as well as by start.
+  auto const first =
+    std::ranges::upper_bound(segments, offset, std::less{}, [](segment const& s) { return s.end; });
+  auto const last = std::ranges::lower_bound(
+    first, segments.end(), end, std::less{}, [](segment const& s) { return s.begin; });
+  return {first, last};
+}
+
+void column_admission::record(std::string const& path,
+                              std::uint64_t offset,
+                              std::uint64_t size,
+                              std::uint64_t object_bytes)
+{
+  if (!fits_offset(offset, size) || !fits_offset(object_bytes, 0)) {
+    throw std::invalid_argument("column_admission: read range overflows");
+  }
+  auto const end = std::min(offset + size, object_bytes);
+  if (offset >= end) { return; }
+  std::lock_guard lock(_mutex);
+  auto const it = _layouts.find(path);
+  if (it == _layouts.end()) { return; }
+  auto const [first, last] = overlapping(it->second, offset, end);
+  for (auto seg = first; seg != last; ++seg) {
+    auto const begin = std::max(offset, seg->begin);
+    auto const stop  = std::min(end, seg->end);
+    if (stop > begin) { request(seg->column, begin, stop); }
+  }
 }
 
 admission_advice column_admission::advise(std::string const& path,
@@ -309,39 +431,56 @@ admission_advice column_admission::advise(std::string const& path,
                             static_cast<std::int64_t>(end - offset));
       }
     } else {
-      auto& file           = it->second;
-      auto const& segments = file.segments;
-      // Segments do not overlap, so they are sorted by end as well as by start.
-      auto seg = std::ranges::upper_bound(
-        segments, offset, std::less{}, [](segment const& s) { return s.end; });
+      auto& file               = it->second;
+      auto const [first, last] = overlapping(file, offset, end);
       // Columns this read admitted, which a later column of the same read must not replace. The
       // vectors are sized first, so that nothing allocates once a column has been admitted.
-      auto const last = std::ranges::lower_bound(
-        seg, segments.end(), end, std::less{}, [](segment const& s) { return s.begin; });
-      auto const n_segments = static_cast<std::size_t>(last - seg);
+      auto const n_segments = static_cast<std::size_t>(last - first);
       std::vector<std::uint32_t> in_read;
       in_read.reserve(n_segments);
       wanted.reserve(n_segments);
       advice.ranges.reserve(n_segments);
-      for (; seg != last; ++seg) {
+      std::vector<file_chunk> released;
+      for (auto seg = first; seg != last; ++seg) {
         auto const begin = std::max(offset, seg->begin);
         auto const stop  = std::min(end, seg->end);
         if (stop <= begin) { continue; }
         auto& col = _columns[seg->column];
-        col.requested += stop - begin;
-        if (admit(seg->column, file, in_read)) {
+        request(seg->column, begin, stop);
+        auto const index = static_cast<std::uint32_t>(seg - file.segments.begin());
+        if (admit(index, file, in_read, released)) {
           if (std::ranges::find(in_read, seg->column) == in_read.end()) {
             in_read.push_back(seg->column);
           }
           wanted.emplace_back(static_cast<std::int64_t>(begin),
                               static_cast<std::int64_t>(stop - begin));
           col.admitted += stop - begin;
-          auto const priority = std::min(max_eviction_priority, 1.0 + 2.0 * rank(seg->column));
-          advice.eviction_priority =
-            std::max(advice.eviction_priority, static_cast<std::uint8_t>(priority));
+          advice.eviction_priority = std::max(advice.eviction_priority, priority(seg->column));
         } else {
           col.refused += stop - begin;
         }
+      }
+      // Group the released chunks by file, as chunk-aligned ranges, merging touching ones. The
+      // admissions above are already made, and the list is only a hint for the cache, so failing
+      // to build it drops the hint instead of failing the read.
+      try {
+        std::ranges::sort(released);
+        for (auto const& [f, c] : released) {
+          auto const begin = static_cast<std::int64_t>(c * chunk);
+          auto const& name = *_layout_of_file[f]->path;
+          if (advice.released.empty() || advice.released.back().path != name) {
+            advice.released.push_back({name, {}});
+          }
+          auto& ranges = advice.released.back().ranges;
+          if (!ranges.empty() && ranges.back().offset() + ranges.back().size() == begin) {
+            ranges.back() = byte_range(ranges.back().offset(),
+                                       ranges.back().size() + static_cast<std::int64_t>(chunk));
+          } else {
+            ranges.emplace_back(begin, static_cast<std::int64_t>(chunk));
+          }
+        }
+      } catch (std::bad_alloc const&) {
+        advice.released.clear();
       }
     }
   }
@@ -375,7 +514,8 @@ std::vector<column_stats> column_admission::stats() const
   out.reserve(_columns.size());
   for (std::uint32_t c = 0; c < _columns.size(); ++c) {
     auto const& col = _columns[c];
-    out.push_back({.name               = col.name,
+    out.push_back({.table              = col.table,
+                   .column             = col.column,
                    .registered         = col.registered,
                    .requested          = col.requested,
                    .admitted           = col.admitted,

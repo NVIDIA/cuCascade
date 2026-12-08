@@ -1136,6 +1136,49 @@ TEST_CASE("a host read of several uncached chunks it does not fill is one backen
   CHECK(holds_pattern(destination, span_offset));
 }
 
+TEST_CASE("a device read of several uncached chunks it does not fill is one backend slice",
+          "[cache][read-arbitration][fill-merge][gpu_execution]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  rmm::cuda_stream stream;
+  rmm::device_buffer destination(span_size, stream);
+  stream_cleanup drain{stream};
+  held_request miss;
+  read_cleanup cleanup{*fixture.context, {&miss, nullptr}};
+  auto read    = launched(fixture.datasource->device_read_async(
+    span_offset, span_size, static_cast<std::uint8_t*>(destination.data()), stream));
+  miss.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(miss.request != nullptr);
+  REQUIRE(miss.request->remaining_slices() == 1);
+  auto slice = miss.request->take_front();
+  CHECK(slice.needs_staging());
+  CHECK(slice.offset() == span_offset);
+  CHECK(slice.size() == span_size);
+  REQUIRE(slice.d_buffer.data == static_cast<std::uint8_t*>(destination.data()));
+  // A miss fills no chunk: the backend writes the bytes to the device and completes.
+  std::vector<std::uint8_t> bytes(slice.size());
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = pattern(slice.offset() + i);
+  }
+  REQUIRE(cudaMemcpyAsync(slice.d_buffer.data,
+                          bytes.data(),
+                          bytes.size(),
+                          cudaMemcpyHostToDevice,
+                          slice.d_buffer.stream.get()) == cudaSuccess);
+  REQUIRE(cudaStreamSynchronize(slice.d_buffer.stream.get()) == cudaSuccess);
+  miss.request->coordinator->on_complete();
+  miss.request.reset();
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == span_size);
+  std::vector<std::uint8_t> host(span_size);
+  REQUIRE(cudaMemcpyAsync(
+            host.data(), destination.data(), host.size(), cudaMemcpyDeviceToHost, stream.value()) ==
+          cudaSuccess);
+  stream.synchronize();
+  CHECK(holds_pattern(host, span_offset));
+}
+
 TEST_CASE("the fill slices of one read share one completion",
           "[cache][read-arbitration][fill-merge]")
 {

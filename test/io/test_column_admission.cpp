@@ -57,11 +57,15 @@ void register_file(column_admission& policy, std::string const& path)
   policy.register_layout(path, "t", columns, column_of_chunk, offsets, sizes);
 }
 
+/// The statistics of the column "<table>/<column>" named by @p name, split at its first '/'.
 column_stats stat(column_admission const& policy, std::string const& name)
 {
-  auto const all = policy.stats();
-  auto const it  = std::ranges::find(
-    all, name, [](column_stats const& s) -> std::string const& { return s.name; });
+  auto const slash  = name.find('/');
+  auto const table  = name.substr(0, slash);
+  auto const column = name.substr(slash + 1);
+  auto const all    = policy.stats();
+  auto const it     = std::ranges::find_if(
+    all, [&](column_stats const& s) { return s.table == table && s.column == column; });
   REQUIRE(it != all.end());
   return *it;
 }
@@ -114,18 +118,24 @@ TEST_CASE("an unregistered file is advised whole, at priority 0", "[cache][admis
   CHECK(advice.eviction_priority == 0);
 }
 
-TEST_CASE("eviction priority grows with the rank of the column and is capped", "[cache][admission]")
+TEST_CASE("eviction priority follows the rank relative to the most-read column",
+          "[cache][admission]")
 {
   column_admission policy(config(1 << 20));
   register_file(policy, "f1");
-  // One full read: rank 1, priority 1 + 2 x 1.
-  CHECK(policy.advise("f1", 0, 4000, object_size).eviction_priority == 3);
-  // Rank 2 after the second read.
-  CHECK(policy.advise("f1", 0, 4000, object_size).eviction_priority == 5);
-  for (int i = 0; i < 200; ++i) {
-    (void)policy.advise("f1", 0, 4000, object_size);
+  // The only column read so far is the most-read one.
+  CHECK(policy.advise("f1", 0, 4000, object_size).eviction_priority == 250);
+  CHECK(policy.advise("f1", 0, 4000, object_size).eviction_priority == 250);
+  // b is read once, a twice: 1 + 249 x 1/2.
+  CHECK(policy.advise("f1", 4000, 4000, object_size).eviction_priority == 125);
+  // However often both are read, a column read half as often keeps half the priority.
+  for (int i = 0; i < 300; ++i) {
+    std::ignore = policy.advise("f1", 0, 4000, object_size);
+    std::ignore = policy.advise("f1", 0, 4000, object_size);
+    std::ignore = policy.advise("f1", 4000, 4000, object_size);
   }
   CHECK(policy.advise("f1", 0, 4000, object_size).eviction_priority == 250);
+  CHECK(policy.advise("f1", 4000, 4000, object_size).eviction_priority == 125);
 }
 
 TEST_CASE("a column that does not fit the budget is refused", "[cache][admission]")
@@ -275,7 +285,7 @@ TEST_CASE("a column in several row groups is counted and advised once per chunk"
 {
   column_admission policy(config(1 << 20));
   // Two row groups, a0 b0 a1 b1, registered out of offset order. Chunk 1 holds the end of a0, all
-  // of b0 and the start of a1, so column a covers chunks 0, 1 and 2, and holds chunk 1 twice.
+  // of b0 and the start of a1.
   std::vector<std::string> const columns{"a", "b"};
   std::array<std::uint32_t, 4> const column_of_chunk{0, 1, 0, 1};
   std::array<std::uint64_t, 4> const offsets{1600, 2500, 0, 1500};
@@ -283,20 +293,21 @@ TEST_CASE("a column in several row groups is counted and advised once per chunk"
   policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
   CHECK(stat(policy, "t/a").registered == 2400);
 
-  auto const advice = policy.advise("f1", 0, 1500, object_size);  // a0 only
+  // A read of a0 alone is charged for a0's chunks 0 and 1, not for a1.
+  auto const advice = policy.advise("f1", 0, 1500, object_size);
   REQUIRE(advice.ranges.size() == 1);
   CHECK(advice.ranges[0].offset() == 0);
   CHECK(advice.ranges[0].size() == 2000);
-  CHECK(stat(policy, "t/a").admitted_footprint == 3000);
+  CHECK(stat(policy, "t/a").admitted_footprint == 2000);
 
-  // A read across both row groups (a0, b0 and a1) is advised as one range. b covers chunks 1 to 3,
-  // and a already holds 1 and 2, so b adds only chunk 3.
+  // A read across both row groups (a0, b0 and a1) is advised as one range. b0 lies in chunk 1,
+  // which a0 already holds, and a1 adds only chunk 2.
   auto const both = policy.advise("f1", 0, 2500, object_size);
   REQUIRE(both.ranges.size() == 1);
   CHECK(both.ranges[0].offset() == 0);
   CHECK(both.ranges[0].size() == 3000);
   CHECK(stat(policy, "t/a").admitted_footprint == 3000);
-  CHECK(stat(policy, "t/b").admitted_footprint == 1000);
+  CHECK(stat(policy, "t/b").admitted_footprint == 0);
 }
 
 TEST_CASE("columns are ranked across the files of a table", "[cache][admission]")
@@ -403,10 +414,17 @@ TEST_CASE("table and column names that join to the same path stay distinct", "[c
   std::ignore    = policy.advise("f1", 0, 4000, object_size);
   auto const all = policy.stats();
   REQUIRE(all.size() == 2);
-  CHECK(all[0].registered == 4000);
-  CHECK(all[0].requested == 4000);
-  CHECK(all[1].registered == 4000);
-  CHECK(all[1].requested == 0);
+  auto const read =
+    std::ranges::find_if(all, [](column_stats const& s) { return s.table == "a/b"; });
+  REQUIRE(read != all.end());
+  CHECK(read->column == "c");
+  CHECK(read->requested == 4000);
+  auto const other =
+    std::ranges::find_if(all, [](column_stats const& s) { return s.table == "a"; });
+  REQUIRE(other != all.end());
+  CHECK(other->column == "b/c");
+  CHECK(other->registered == 4000);
+  CHECK(other->requested == 0);
 }
 
 TEST_CASE("overlapping column chunks are rejected", "[cache][admission]")
@@ -559,4 +577,88 @@ TEST_CASE("a failed admission or replacement admits and releases nothing", "[cac
       CHECK(policy.advise("f1", 2500, 2500, object_size).ranges.empty());
     }
   }
+}
+
+TEST_CASE("a read of one row group is charged only for that row group", "[cache][admission]")
+{
+  column_admission policy(config(1 << 20));
+  // Column a in two row groups, each two chunks: [0, 2000) and [4000, 6000).
+  std::vector<std::string> const columns{"a", "b"};
+  std::array<std::uint32_t, 4> const column_of_chunk{0, 1, 0, 1};
+  std::array<std::uint64_t, 4> const offsets{0, 2000, 4000, 6000};
+  std::array<std::uint64_t, 4> const sizes{2000, 2000, 2000, 2000};
+  policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
+  REQUIRE_FALSE(policy.advise("f1", 4000, 2000, object_size).ranges.empty());
+  CHECK(stat(policy, "t/a").admitted_footprint == 2000);
+  REQUIRE_FALSE(policy.advise("f1", 0, 2000, object_size).ranges.empty());
+  CHECK(stat(policy, "t/a").admitted_footprint == 4000);
+}
+
+TEST_CASE("a corrupt column chunk size is refused without sizing anything by it",
+          "[cache][admission]")
+{
+  constexpr std::uint64_t huge = std::uint64_t{1} << 50;
+  column_admission policy(config(1 << 20));
+  std::vector<std::string> const columns{"a"};
+  std::array<std::uint32_t, 1> const column_of_chunk{0};
+  std::array<std::uint64_t, 1> const offsets{0};
+  std::array<std::uint64_t, 1> const sizes{huge};
+  policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
+  cucascade::test::scoped_allocation_counter counter;
+  CHECK(policy.advise("f1", 0, 4000, huge).ranges.empty());
+  CHECK(stat(policy, "t/a").refused == 4000);
+}
+
+TEST_CASE("a recorded read counts towards the rank but is not admitted", "[cache][admission]")
+{
+  column_admission policy(config(1 << 20));
+  register_file(policy, "f1");
+  policy.record("f1", 0, 2000, object_size);
+  policy.record("f1", 3000, 2000, object_size);  // 1000 bytes of a, 1000 of b
+  policy.record("other", 0, 2000, object_size);  // unregistered: nothing to count
+  CHECK(stat(policy, "t/a").requested == 3000);
+  CHECK(stat(policy, "t/b").requested == 1000);
+  CHECK(stat(policy, "t/a").admitted == 0);
+  CHECK(stat(policy, "t/a").admitted_footprint == 0);
+}
+
+TEST_CASE("replacing a column lists the chunks it released", "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  register_file(policy, "f1");
+  register_file(policy, "f2");
+  REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size).ranges.empty());  // a in f1, rank 0.5
+  CHECK(policy.advise("f2", 4000, 4000, object_size).ranges.empty());       // b rank 0.5: not 1.5 x
+  auto const advice = policy.advise("f2", 4000, 4000, object_size);         // b rank 1 > 1.5 x 0.5
+  REQUIRE_FALSE(advice.ranges.empty());
+  REQUIRE(advice.released.size() == 1);
+  CHECK(advice.released[0].path == "f1");
+  REQUIRE(advice.released[0].ranges.size() == 1);
+  CHECK(advice.released[0].ranges[0].offset() == 0);
+  CHECK(advice.released[0].ranges[0].size() == 4000);
+}
+
+TEST_CASE("a forgotten layout releases its pieces and can be registered again",
+          "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  register_file(policy, "f1");
+  REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size).ranges.empty());
+  auto const released = policy.forget_layout("f1");
+  REQUIRE(released.size() == 1);
+  CHECK(released[0].offset() == 0);
+  CHECK(released[0].size() == 4000);
+  CHECK_FALSE(policy.has_layout("f1"));
+  CHECK(stat(policy, "t/a").registered == 0);
+  CHECK(stat(policy, "t/a").admitted_footprint == 0);
+  CHECK(policy.forget_layout("f1").empty());
+
+  // The new version's layout takes effect, and its columns fit the whole budget again.
+  std::vector<std::string> const columns{"b"};
+  std::array<std::uint32_t, 1> const column_of_chunk{0};
+  std::array<std::uint64_t, 1> const offsets{0};
+  std::array<std::uint64_t, 1> const sizes{4000};
+  policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
+  REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size).ranges.empty());
+  CHECK(stat(policy, "t/b").admitted_footprint == 4000);
 }

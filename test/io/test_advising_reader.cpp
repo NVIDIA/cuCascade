@@ -33,7 +33,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <regex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -236,13 +235,16 @@ TEST_CASE("concurrent first opens of a path make one open request", "[io][advisi
 
   scan_cache cache(config);
   auto const before = server.head_count() + server.get_count();
+  // Catch2 assertions are not thread-safe: each thread stores its result, checked after the join.
+  std::vector<std::size_t> sizes(8);
   std::vector<std::thread> threads;
-  for (int t = 0; t < 8; ++t) {
-    threads.emplace_back([&cache] { CHECK(cache.open(object_path)->size() == object_bytes); });
+  for (std::size_t t = 0; t < sizes.size(); ++t) {
+    threads.emplace_back([&cache, &sizes, t] { sizes[t] = cache.open(object_path)->size(); });
   }
   for (auto& thread : threads) {
     thread.join();
   }
+  CHECK(std::ranges::all_of(sizes, [](std::size_t n) { return n == object_bytes; }));
   CHECK(server.head_count() + server.get_count() - before == one_open);
 }
 
@@ -263,35 +265,51 @@ TEST_CASE("a read of an overwritten object fails and the next open reads the new
   };
   loopback_range_server server(payload(object_bytes), {}, {}, std::move(scripts));
   scan_cache cache(config_for(server));
-  auto const read_through = [](auto& reader, bool async) {
-    std::vector<std::uint8_t> bytes(small_bytes);
-    auto const n = async ? reader->host_read_async(0, small_bytes, bytes.data()).get()
-                         : reader->host_read(0, small_bytes, bytes.data());
-    CHECK(n == small_bytes);
-    return bytes;
-  };
 
-  for (bool const async : {false, true}) {
-    DYNAMIC_SECTION("async=" << async)
-    {
-      auto stale = cache.open(object_path);
-      CHECK_THROWS_AS(read_through(stale, async), object_changed_error);
-      CHECK(server.get_requests().back().if_match == std::vector<std::string>{"\"v1\""});
+  // Small reads go straight to the store. Reads of a registered column go through the cache, whose
+  // fill is refused, and must neither return nor keep the old version's bytes.
+  for (bool const cached : {false, true}) {
+    for (bool const async : {false, true}) {
+      DYNAMIC_SECTION("cached=" << cached << " async=" << async)
+      {
+        auto const n            = cached ? read_bytes : small_bytes;
+        auto const read_through = [&](auto& reader) {
+          std::vector<std::uint8_t> bytes(n);
+          auto const got = async ? reader->host_read_async(0, n, bytes.data()).get()
+                                 : reader->host_read(0, n, bytes.data());
+          CHECK(got == n);
+          return bytes;
+        };
+        if (cached) { register_first_half(cache); }
+        auto stale = cache.open(object_path);
+        CHECK_THROWS_AS(read_through(stale), object_changed_error);
+        CHECK(server.get_requests().back().if_match == std::vector<std::string>{"\"v1\""});
+        if (cached) {
+          // The old version's layout is forgotten, so the new footer can be registered.
+          auto const stats = cache.stats();
+          REQUIRE(stats.size() == 1);
+          CHECK(stats[0].registered == 0);
+          register_first_half(cache);
+        }
 
-      auto const before = server.get_count();
-      auto fresh        = cache.open(object_path);
-      CHECK(server.get_count() > before);
-      auto const bytes    = read_through(fresh, async);
-      auto const original = payload(small_bytes);
-      for (std::size_t i = 0; i < small_bytes; ++i) {
-        REQUIRE(bytes[i] == (original[i] ^ overwrite));
+        auto const before = server.get_count();
+        auto fresh        = cache.open(object_path);
+        CHECK(server.get_count() > before);
+        auto const original = payload(n);
+        for (int pass = 0; pass < (cached ? 2 : 1); ++pass) {
+          auto const bytes = read_through(fresh);
+          for (std::size_t i = 0; i < n; ++i) {
+            REQUIRE(bytes[i] == (original[i] ^ overwrite));
+          }
+        }
+        CHECK(server.get_requests().back().if_match == std::vector<std::string>{"\"v2\""});
+
+        // The new version's handle is kept, and a cached read of it needs no request.
+        auto const reopened = server.get_count();
+        auto again          = cache.open(object_path);
+        if (cached) { std::ignore = read_through(again); }
+        CHECK(server.get_count() == reopened);
       }
-      CHECK(server.get_requests().back().if_match == std::vector<std::string>{"\"v2\""});
-
-      // The new version's handle is kept.
-      auto const reopened = server.get_count();
-      std::ignore         = cache.open(object_path);
-      CHECK(server.get_count() == reopened);
     }
   }
 }
@@ -336,19 +354,14 @@ TEST_CASE("a hot column outlives a cold one when the cache evicts", "[io][advisi
   auto reader = cache.open(object_path);
 
   std::vector<std::uint8_t> bytes(cold_bytes);
-  for (int i = 0; i < 3; ++i) {  // rank 3: priority 7
+  for (int i = 0; i < 3; ++i) {  // rank 3, the highest: priority 250
     CHECK(reader->host_read(0, hot_bytes, bytes.data()) == hot_bytes);
   }
-  // Rank 1, priority 3. Together they fill the cache, which starts the evictor.
+  // Rank 1, priority 84. Together they fill the cache, which starts the evictor.
   CHECK(reader->host_read(hot_bytes, cold_bytes, bytes.data()) == cold_bytes);
   CHECK(reader->host_read(hot_bytes + cold_bytes, cold_bytes, bytes.data()) == cold_bytes);
 
-  auto const evicted = [&] {
-    std::smatch match;
-    static std::regex const expression{R"(evictions=(\d+))"};
-    auto const summary = cache.summary();
-    return std::regex_search(summary, match, expression) && std::stoull(match[1].str()) > 0;
-  };
+  auto const evicted  = [&] { return cache.counters().evictions > 0; };
   auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
   while (!evicted() && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds{20});
@@ -410,4 +423,52 @@ TEST_CASE("a read inside the footer the open saved makes no request", "[io][advi
   CHECK(reader->host_read(object_bytes - footer_read, bytes.size(), bytes.data()) == footer_read);
   CHECK(matches_object(bytes, object_bytes - footer_read));
   CHECK(server.get_count() == opened);
+}
+
+TEST_CASE("a device read inside the footer the open saved is cached", "[io][advising_reader]")
+{
+  // The footer bytes serve host reads only, so a device read of them goes through the cache.
+  loopback_range_server server(payload(object_bytes));
+  scan_cache cache(config_for(server));
+  auto reader                       = cache.open(object_path);
+  constexpr std::size_t footer_read = 300UL << 10;
+  cudaStream_t stream{};
+  REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+  void* device = nullptr;
+  REQUIRE(cudaMalloc(&device, footer_read) == cudaSuccess);
+  std::size_t after_first = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    CHECK(reader
+            ->device_read_async(object_bytes - footer_read,
+                                footer_read,
+                                static_cast<std::uint8_t*>(device),
+                                ::cuda::stream_ref{stream})
+            .get() == footer_read);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    std::vector<std::uint8_t> bytes(footer_read);
+    REQUIRE(cudaMemcpy(bytes.data(), device, footer_read, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(matches_object(bytes, object_bytes - footer_read));
+    if (pass == 0) {
+      after_first = server.get_count();
+    } else {
+      CHECK(server.get_count() == after_first);
+    }
+  }
+  CHECK(cudaFree(device) == cudaSuccess);
+  CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
+TEST_CASE("a read smaller than min_advise_bytes counts towards its column's rank",
+          "[io][advising_reader]")
+{
+  loopback_range_server server(payload(object_bytes));
+  scan_cache cache(config_for(server));
+  register_first_half(cache);
+  auto reader = cache.open(object_path);
+  std::vector<std::uint8_t> bytes(small_bytes);
+  CHECK(reader->host_read(0, small_bytes, bytes.data()) == small_bytes);
+  auto const stats = cache.stats();
+  REQUIRE(stats.size() == 1);
+  CHECK(stats[0].requested == small_bytes);
+  CHECK(stats[0].admitted == 0);
 }

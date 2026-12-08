@@ -246,11 +246,6 @@ struct generation_deleter {
   }
 };
 
-/// Largest slice that contiguous chunk fills are merged into: the REST reactor's largest GET. A
-/// slice's chunks are published together when its last byte lands, so a larger run would hold
-/// finished chunks back.
-constexpr std::size_t max_merged_fill_bytes = 16UL << 20;
-
 /**
  * @brief Merge the fill @p rng of @p chunk into the last slice of @p prepared when that slice
  *        holds cache chunks and ends exactly where @p rng starts.
@@ -265,6 +260,7 @@ constexpr std::size_t max_merged_fill_bytes = 16UL << 20;
  *        another request).
  * @param chunk_size The cache's chunk size: @p chunk must directly follow the last slice's last
  *        chunk, and @p rng must start at @p chunk's start.
+ * @param max_bytes Largest merged slice (@ref config::max_merged_fill_bytes).
  * @return Whether @p rng was merged; if not, the caller appends its own slice.
  */
 bool merge_fill(std::vector<prepared_io_slice>& prepared,
@@ -272,12 +268,13 @@ bool merge_fill(std::vector<prepared_io_slice>& prepared,
                 range rng,
                 cached_chunk* chunk,
                 std::uint8_t const* device_dst,
-                std::size_t chunk_size)
+                std::size_t chunk_size,
+                std::size_t max_bytes)
 {
   if (prepared.size() <= first) { return false; }
   auto& last = prepared.back();
   if (!last.is_fragmented() || last.rng.end() != rng.offset || rng.offset != chunk->offset ||
-      last.rng.size + rng.size > max_merged_fill_bytes) {
+      last.rng.size + rng.size > max_bytes) {
     return false;
   }
   auto& chunks = std::get<std::vector<cached_chunk*>>(last.h_buffer.buffer);
@@ -313,6 +310,27 @@ bool merge_miss(std::vector<prepared_io_slice>& prepared,
   }
   auto* const last_dst = std::get<std::uint8_t*>(last.h_buffer.buffer);
   if (last_dst + last.rng.size != dst) { return false; }
+  last.rng.size += rng.size;
+  return true;
+}
+
+/**
+ * @brief Extend the last slice of @p prepared by the device miss @p rng when that slice is a
+ *        device miss on the same stream and device that ends exactly where @p rng starts, in the
+ *        file and in device memory. As @ref merge_miss, for reads into device memory.
+ */
+bool merge_device_miss(std::vector<prepared_io_slice>& prepared,
+                       std::size_t first,
+                       range rng,
+                       device_buffer const& dst)
+{
+  if (prepared.size() <= first) { return false; }
+  auto& last = prepared.back();
+  if (!last.needs_staging() || last.on_complete || !last.has_device_request() ||
+      last.rng.end() != rng.offset || last.d_buffer.data + last.rng.size != dst.data ||
+      last.d_buffer.stream != dst.stream || last.d_buffer.device_id != dst.device_id) {
+    return false;
+  }
   last.rng.size += rng.size;
   return true;
 }
@@ -1026,6 +1044,31 @@ bool fs_cache::refresh_if_cached(const io_object& obj,
   return true;
 }
 
+void fs_cache::lower_eviction_priority(const io_object& obj, std::span<const byte_range> ranges)
+{
+  if (!_armed) { return; }
+  auto const generation = generation_for(obj, nullptr);
+  if (!generation) { return; }
+  for (auto const& r : ranges) {
+    if (r.offset() < 0 || r.size() <= 0) { continue; }
+    auto const lo = static_cast<size_t>(r.offset());
+    if (lo >= obj.size()) { continue; }
+    range const wanted{lo, std::min(static_cast<size_t>(r.size()), obj.size() - lo)};
+    for (auto* chunk :
+         generation->fetch_chunks(wanted.offset, wanted.size, coverage_policy::partial)) {
+      // The pin keeps the chunk from being reclaimed and refilled while its priority is cleared.
+      auto const held = intersect(wanted, range{chunk->offset, _chunk_size});
+      if (!chunk->state.try_pin_covering(chunk->offset, _chunk_size, held.offset, held.end())) {
+        continue;
+      }
+      chunk->clear_eviction_priority();
+      chunk->state.release_read();
+    }
+  }
+}
+
+fs_cache::counters_snapshot fs_cache::counters() const noexcept { return sample_counters(); }
+
 prepare_result fs_cache::prepare_request(prefetch_request& req, bool wait_for_eviction)
 {
   // Never allocate for a request the consumer has already moved past.  A request
@@ -1369,7 +1412,13 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
                 }
               });
           }
-          if (!merge_fill(prepared, request_first, needed, chunk, nullptr, _chunk_size)) {
+          if (!merge_fill(prepared,
+                          request_first,
+                          needed,
+                          chunk,
+                          nullptr,
+                          _chunk_size,
+                          _cfg.max_merged_fill_bytes)) {
             prepared.emplace_back(needed, host_buffer{std::vector<cached_chunk*>{chunk}});
             prepared.back().on_complete = fill_completion;
           }
@@ -1551,7 +1600,10 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
               needed_fill(off, _chunk_size, needed.offset, needed.end()), fill)) {
           claimed.push_back(chunk);
           ++loads;
-          if (merge_fill(prepared, 0, needed, chunk, device_dst, _chunk_size)) { continue; }
+          if (merge_fill(
+                prepared, 0, needed, chunk, device_dst, _chunk_size, _cfg.max_merged_fill_bytes)) {
+            continue;
+          }
           prepared_io_slice io_slice{needed,
                                      host_buffer{std::vector<cached_chunk*>{chunk}},
                                      device_buffer{device_dst, stream, device_id.value()}};
@@ -1560,7 +1612,11 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
           continue;
         }
 
-        prepared.emplace_back(needed, device_buffer{device_dst, stream, device_id.value()});
+        // As on the host path, a run of uncached chunks is read with one GET, not one per chunk.
+        device_buffer const miss_dst{device_dst, stream, device_id.value()};
+        if (!merge_device_miss(prepared, 0, needed, miss_dst)) {
+          prepared.emplace_back(needed, miss_dst);
+        }
         ++misses;
       }
     }
@@ -2000,7 +2056,7 @@ bool fs_cache::prefetch(cache_handle& handle,
         covered = covered && covers(fill, c->offset, _chunk_size, needed_lo, needed_hi);
         claimed_chunks.push_back(c);
         range const seg{seg_lo, seg_hi - seg_lo};
-        if (!merge_fill(prepared, 0, seg, c, nullptr, _chunk_size)) {
+        if (!merge_fill(prepared, 0, seg, c, nullptr, _chunk_size, _cfg.max_merged_fill_bytes)) {
           prepared.emplace_back(seg, host_buffer{std::vector<cached_chunk*>{c}});
         }
       } else if (covered) {

@@ -121,6 +121,11 @@ struct config {
   /// to stay under the threshold). Must be in (0, 1]; @c fs_cache rejects anything else.
   double eviction_batch_fraction{0.25};
 
+  /// Largest slice that contiguous chunk fills of one read are merged into, so the backend can
+  /// read the run with large requests. Set it to the backend's largest request, such as
+  /// @c rest::config::max_segment_bytes; a larger slice is split by the backend anyway.
+  std::size_t max_merged_fill_bytes{16UL << 20};
+
   /// Derived from @ref eviction by @ref apply_mode; not settable on its own.
   bool dispose_on_idle{false};
 

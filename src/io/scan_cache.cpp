@@ -131,12 +131,12 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
   io_config config;
   config.backend                           = io_backend::native;
   config.rest_n_reactors                   = cfg.reactors;
-  config.rest.max_connections              = cfg.connections;
-  config.rest.stall_time_s                 = cfg.stall_seconds;
+  config.rest                              = cfg.rest;
   config.cache.mode                        = cache::cache_mode::cucs;
   config.cache.eviction                    = cache::eviction_policy::lru;
   config.cache.eviction_threshold_fraction = cfg.eviction_threshold;
   config.cache.eviction_batch_fraction     = cfg.eviction_batch;
+  config.cache.max_merged_fill_bytes       = cfg.rest.max_segment_bytes;
   config.object_store                      = cfg.object_store;
   config.apply_cache_mode();
 
@@ -155,12 +155,15 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
     throw std::runtime_error("scan_cache: could not create the prefetching cache (see the log)");
   }
 
-  // The footer bytes a probe saved are the memory an opened handle holds.
-  _state->objects =
-    std::make_unique<object_cache>(cfg.footer_cache_bytes, [](io_object const& object) {
+  // The footer bytes a probe saved are the memory an opened handle holds. Without a strong tag
+  // the reads are not conditional, so such a handle must not be reused.
+  _state->objects = std::make_unique<object_cache>(
+    cfg.footer_cache_bytes,
+    [](io_object const& object) {
       auto const* rest = dynamic_cast<rest::rest_io_object const*>(&object);
       return rest != nullptr && rest->stash() ? rest->stash()->size() : std::size_t{0};
-    });
+    },
+    [](io_object const& object) { return object.validation_tag_is_strong(); });
 
   _state->admission = std::make_shared<column_admission>(column_admission_config{
     .budget_bytes =
@@ -174,13 +177,11 @@ std::unique_ptr<advising_reader> scan_cache::open(std::string const& path)
 {
   // An open resolves the file's size, version tag and footer with one request. The handle is kept,
   // so reopening needs none. The REST reactor sends the tag as If-Match on every data read, so a
-  // read of an object overwritten since fails instead of mixing versions; the handle is then
-  // dropped and the next open asks for the current version. Chunks are cached by version, so those
-  // of the old version are not read again.
+  // read of an object overwritten since fails instead of mixing versions; the handle and the
+  // file's layout are then dropped, and the next open asks for the current version. Chunks are
+  // cached by version, so those of the old version are not read again.
   auto object = _state->objects->find_or_open(
     path, [&] { return _state->context->open_io_object(path, open_hint::parquet_footer_probe); });
-  // Without a strong tag the reads are not conditional, so the handle must not be reused.
-  if (!object->validation_tag_is_strong()) { _state->objects->forget(path, *object); }
   // The reader's context shares ownership of the whole cache, so the reader may outlive this
   // object. The aliasing pointer keeps `state` alive, not the context alone: it is safe only while
   // everything the context borrows (the reservation manager, the registry) is owned by `state`.
@@ -189,7 +190,18 @@ std::unique_ptr<advising_reader> scan_cache::open(std::string const& path)
     std::move(object),
     _state->admission,
     _min_advise_bytes,
-    [state = _state, path](io_object const& changed) { state->objects->forget(path, changed); });
+    reader_hooks{
+      .on_object_changed =
+        [state = _state, path](io_object const& changed) {
+          state->objects->forget(path, changed);
+          // The old version's chunks are no longer charged to the budget, so let them age out.
+          auto const released = state->admission->forget_layout(path);
+          if (!released.empty()) {
+            state->context->cache()->lower_eviction_priority(changed, released);
+          }
+        },
+      .find_object = [state =
+                        _state](std::string const& other) { return state->objects->find(other); }});
 }
 
 void scan_cache::register_layout(std::string const& path,
@@ -205,5 +217,10 @@ void scan_cache::register_layout(std::string const& path,
 std::vector<column_stats> scan_cache::stats() const { return _state->admission->stats(); }
 
 std::string scan_cache::summary() const { return _state->context->cache()->summary(); }
+
+cache::fs_cache::counters_snapshot scan_cache::counters() const
+{
+  return _state->context->cache()->counters();
+}
 
 }  // namespace cucascade::io

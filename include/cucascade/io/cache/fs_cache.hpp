@@ -519,6 +519,23 @@ class fs_cache {
   /// Observe totals and activity since the last refresh without advancing the baseline.
   [[nodiscard]] std::string summary() const;
 
+  /// Cumulative counts since the cache was created.
+  struct counters_snapshot {
+    uint64_t n_reads{0};    ///< device read requests served by the cache
+    uint64_t hits{0};       ///< chunks served from the cache
+    uint64_t h2d{0};        ///< chunks (re)loaded via host-to-device IO
+    uint64_t misses{0};     ///< chunks read without the cache
+    uint64_t evictions{0};  ///< chunks evicted back to the pool
+  };
+
+  /// The cumulative counters that @ref summary reports, for a caller that wants numbers.
+  [[nodiscard]] counters_snapshot counters() const noexcept;
+
+  /// Clear the eviction priority of the cached chunks of @p ranges of @p obj, so that they are
+  /// evicted oldest-first again, for example after the admission policy released them. Chunks that
+  /// are not cached, or are being filled or reclaimed, are skipped.
+  void lower_eviction_priority(const io_object& obj, std::span<const byte_range> ranges);
+
   /// Advance the query epoch and close one cache-wide reporting interval. Returns
   /// the report for that exact sample; concurrent queries may contribute to it.
   std::string prepare_for_query();
@@ -738,26 +755,18 @@ class fs_cache {
   // ---- Telemetry counters --------------------------------------------------
   // Global cumulative counts.  @c _last_reported snapshots them on every cache
   // refresh (prepare_for_query). Intervals are cache-wide, not attributed to a query.
-  struct counters {
+  struct atomic_counters {
     std::atomic<uint64_t> n_reads{0};    // device read requests served by the cache
     std::atomic<uint64_t> hits{0};       // chunks served from cache (read pin acquired, in_use)
     std::atomic<uint64_t> h2d{0};        // chunks (re)loaded via host->device IO (mark_loading)
     std::atomic<uint64_t> misses{0};     // chunks read fresh (missing / not yet usable)
     std::atomic<uint64_t> evictions{0};  // chunks evicted back to the pool
   };
-  struct counters_snapshot {
-    uint64_t n_reads{0};
-    uint64_t hits{0};
-    uint64_t h2d{0};
-    uint64_t misses{0};
-    uint64_t evictions{0};
-  };
-
   [[nodiscard]] counters_snapshot sample_counters() const noexcept;
   [[nodiscard]] static std::string format_summary(counters_snapshot const& sample,
                                                   counters_snapshot const& baseline);
 
-  counters _counters;
+  atomic_counters _counters;
   /// Serializes sampling the counters against the @c _last_reported baseline:
   /// summary() samples and reads it, prepare_for_query() samples, reads and
   /// advances it as one step, and an embedder may call both from concurrent
