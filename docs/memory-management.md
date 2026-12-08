@@ -416,7 +416,7 @@ pinned_host_pool_memory_resource narrow{0, 1ull << 30, {.accessing_devices = {2,
 - Construction gives each device in `accessing_devices` read-write access to the pool and revokes access from every other visible GPU that has it.
 - `accessing_devices()` returns the resolved list: sorted, without duplicates, and every visible device when the option was empty.
 - `is_accessible_from(device)` reads the access flag CUDA reports for `device`. An id outside `[0, cudaGetDeviceCount())` throws `cucascade::logic_error`.
-- The private stream used for pre-growth, `allocate_sync` and `deallocate_sync` is created on the lowest id in `accessing_devices()`. Pre-growth and the synchronous calls on a pool with listed devices use that stream's context temporarily. Those operations do not require a context on device 0 when it is not listed (see [Allocation Rules](#allocation-rules)).
+- The private stream used for pre-growth, `allocate_sync` and `deallocate_sync` is created on the lowest id in `accessing_devices()`. Pre-growth and the synchronous calls use that stream's context temporarily, so they do not require a context on device 0 when it is not in `accessing_devices()` (see [Allocation Rules](#allocation-rules)).
 - Streams on unlisted devices are not checked per call. A kernel touching the memory from an unlisted GPU is a caller bug; expect a CUDA error that ends CUDA for the whole process (typically `cudaErrorIllegalAddress` at the next synchronization). Copies with `cudaMemcpyAsync` are unaffected by the list. This describes observed behavior and is not promised.
 
 ### Byte Limit
@@ -450,7 +450,7 @@ pool.trim_to(0);  // return the idle memory the driver can release
 ### Allocation Rules
 
 - `allocate(stream, bytes, alignment)` and `deallocate(stream, ptr, bytes, alignment)` run on the caller's stream.
-- `allocate_sync(bytes, alignment)` and `deallocate_sync(ptr, bytes, alignment)` run on a private non-blocking stream and synchronize it before returning. A pool constructed with a non-empty `accessing_devices` pushes the private stream's context for the call and pops it afterwards, so the calling thread's current device and context, or its lack of one, are left as they were. A pool constructed without listed devices makes no such switch and uses the CUDA runtime on the calling thread, like `allocate`: on a thread with no current CUDA context, a successful call leaves the primary context of the thread's current device (device 0 unless the thread called `cudaSetDevice`) current.
+- `allocate_sync(bytes, alignment)` and `deallocate_sync(ptr, bytes, alignment)` run on a private non-blocking stream and synchronize it before returning. They push the private stream's context for the call and pop it afterwards, so the calling thread's current device and context, or its lack of one, are left as they were.
 - `alignment` must be a power of two from 1 to `pool_alignment` (256). Allocation throws `cucascade::logic_error` for invalid alignment. Returned pointers are at least 256-byte aligned.
 - With valid alignment, allocating 0 bytes returns `nullptr` and deallocating `nullptr` or 0 bytes is a no-op. Both shortcuts skip the pool operation.
 - `deallocate` and `deallocate_sync` are `noexcept`. An invalid alignment there is a debug assertion and is otherwise ignored.
@@ -473,7 +473,7 @@ pool.trim_to(0);  // return the idle memory the driver can release
 |---|---|---|
 | Construction | Negative `numa_node`, zero `max_pool_bytes`, `initial_pool_bytes` above `max_pool_bytes` or `release_threshold`, or a negative device id in `accessing_devices` (checked before any CUDA call) | `cucascade::logic_error` |
 | Construction | A device id in `accessing_devices` at least `cudaGetDeviceCount()` (checked before the pool is created) | `cucascade::logic_error` |
-| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, or failure configuring retention or device access, looking up driver functions, retaining the primary context, creating the private stream, or pre-growing the pool | `cucascade::cuda_error` identifying the failed step |
+| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, or failure configuring retention or device access, looking up driver functions, retaining the primary context, creating the private stream, pre-growing the pool, or restoring the thread's previous context | `cucascade::cuda_error` identifying the failed step |
 | `allocate`, `allocate_sync` | Invalid alignment | `cucascade::logic_error` |
 | `allocate`, `allocate_sync` | Request that would raise `allocated_bytes()` above `max_pool_bytes` (checked before the driver call) | `rmm::out_of_memory` |
 | `allocate`, `allocate_sync` | CUDA status `cudaErrorMemoryAllocation` (the byte limit or host memory is exhausted) | `rmm::out_of_memory` |

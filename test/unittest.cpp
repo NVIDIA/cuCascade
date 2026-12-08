@@ -64,7 +64,7 @@ class test_gpu_pool {
     if (total_bytes == 0) { return; }
 
     auto const default_bytes =
-      std::min(default_max_bytes, static_cast<std::size_t>(total_bytes * 0.9));
+      std::min(default_max_bytes, static_cast<std::size_t>(static_cast<double>(total_bytes) * 0.9));
     auto const max_bytes =
       configured_bytes.has_value() ? std::min(*configured_bytes, default_bytes) : default_bytes;
     if (max_bytes == 0) { return; }
