@@ -66,7 +66,9 @@ constexpr std::size_t pool_alignment = pinned_host_pool_memory_resource::pool_al
 class test_stream {
  public:
   test_stream()
-  { REQUIRE(cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking) == cudaSuccess); }
+  {
+    REQUIRE(cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking) == cudaSuccess);
+  }
   ~test_stream() { (void)cudaStreamDestroy(_stream); }
   test_stream(test_stream const&)            = delete;
   test_stream& operator=(test_stream const&) = delete;
@@ -83,7 +85,9 @@ class test_stream {
 class test_event {
  public:
   test_event()
-  { REQUIRE(cudaEventCreateWithFlags(&_event, cudaEventDisableTiming) == cudaSuccess); }
+  {
+    REQUIRE(cudaEventCreateWithFlags(&_event, cudaEventDisableTiming) == cudaSuccess);
+  }
   ~test_event() { (void)cudaEventDestroy(_event); }
   test_event(test_event const&)            = delete;
   test_event& operator=(test_event const&) = delete;
@@ -1049,14 +1053,18 @@ TEST_CASE("Exceeding the limit throws rmm::out_of_memory", "[pinned_host_pool]")
   test_stream stream;
 
   SECTION("many requests that together exceed the limit")
-  { round_trip_and_free(pool, fill_until_out_of_memory(pool, stream.ref()), stream); }
+  {
+    round_trip_and_free(pool, fill_until_out_of_memory(pool, stream.ref()), stream);
+  }
   SECTION("one stream-ordered request above the limit")
   {
     CHECK_THROWS_AS(pool.allocate(stream.ref(), pool_limit + 1, pool_alignment),
                     rmm::out_of_memory);
   }
   SECTION("one synchronous request above the limit")
-  { CHECK_THROWS_AS(pool.allocate_sync(pool_limit + 1), rmm::out_of_memory); }
+  {
+    CHECK_THROWS_AS(pool.allocate_sync(pool_limit + 1), rmm::out_of_memory);
+  }
   stream.sync();
   CHECK(pool.used_bytes() == 0);
 }
