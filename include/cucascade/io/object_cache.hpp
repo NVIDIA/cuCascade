@@ -97,8 +97,9 @@ class object_cache {
         // Both allocations happen before anything is published.
         _lru.push_front(path);
         try {
-          _objects.try_emplace(path,
-                               entry{.handle = opening.get_future().share(), .lru = _lru.begin()});
+          _objects.try_emplace(
+            path,
+            entry{.handle = opening.get_future().share(), .object = nullptr, .lru = _lru.begin()});
         } catch (...) {
           _lru.pop_front();
           throw;
@@ -129,11 +130,13 @@ class object_cache {
       kept = false;
     }
     if (!kept) {
+      {
+        std::lock_guard lock(_mutex);
+        auto const it = _objects.find(path);
+        _lru.erase(it->second.lru);
+        _objects.erase(it);
+      }
       opening.set_value(object);
-      std::lock_guard lock(_mutex);
-      auto const it = _objects.find(path);
-      _lru.erase(it->second.lru);
-      _objects.erase(it);
       return object;
     }
     std::size_t bytes = 0;
@@ -142,15 +145,18 @@ class object_cache {
     } catch (...) {
       bytes = 0;
     }
-    opening.set_value(object);
+    // Mark the handle kept before the waiters get it, so that a waiter whose read finds the object
+    // changed can forget it.
     {
       std::lock_guard lock(_mutex);
-      auto& kept = _objects.find(path)->second;
-      kept.bytes = bytes;
-      kept.kept  = true;
+      auto& entry  = _objects.find(path)->second;
+      entry.object = object;
+      entry.bytes  = bytes;
+      entry.kept   = true;
       _retained_bytes += bytes;
       drop_beyond_budget();
     }
+    opening.set_value(object);
     return object;
   }
 
@@ -161,7 +167,7 @@ class object_cache {
     std::lock_guard lock(_mutex);
     auto const it = _objects.find(path);
     if (it == _objects.end() || !it->second.kept) { return nullptr; }
-    return it->second.handle.get();
+    return it->second.object;
   }
 
   /**
@@ -175,9 +181,7 @@ class object_cache {
   {
     std::lock_guard lock(_mutex);
     auto const it = _objects.find(path);
-    if (it == _objects.end() || !it->second.kept || it->second.handle.get().get() != &object) {
-      return;
-    }
+    if (it == _objects.end() || !it->second.kept || it->second.object.get() != &object) { return; }
     _retained_bytes -= it->second.bytes;
     _lru.erase(it->second.lru);
     _objects.erase(it);
@@ -200,6 +204,7 @@ class object_cache {
  private:
   struct entry {
     std::shared_future<std::shared_ptr<io_object>> handle;
+    std::shared_ptr<io_object> object;     // the opened handle, set together with `kept`
     std::list<std::string>::iterator lru;  // position in _lru, most recently used first
     std::size_t bytes{0};
     bool kept{false};  // false while the open runs: it cannot be dropped then

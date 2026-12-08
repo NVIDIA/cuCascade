@@ -106,8 +106,8 @@ TEST_CASE("an advising reader rejects null handles", "[io][advising_reader]")
   using cucascade::io::column_admission;
   auto const admission = std::make_shared<column_admission>(
     cucascade::io::column_admission_config{.budget_bytes = 1UL << 20});
-  CHECK_THROWS_AS(advising_reader(nullptr, nullptr, admission, 1), std::invalid_argument);
-  CHECK_THROWS_AS(advising_reader(nullptr, nullptr, nullptr, 1), std::invalid_argument);
+  CHECK_THROWS_AS(advising_reader(nullptr, nullptr, admission), std::invalid_argument);
+  CHECK_THROWS_AS(advising_reader(nullptr, nullptr, nullptr), std::invalid_argument);
 }
 
 TEST_CASE("a read the policy admits is served from the cache the next time",
@@ -188,7 +188,7 @@ TEST_CASE("an asynchronous host read is served from the cache the next time",
 }
 
 /// A server whose responses carry @p etag, the version tag that lets a handle be kept.
-range_fault_policy tagged(std::string const& etag)
+static range_fault_policy tagged(std::string const& etag)
 {
   return range_fault_policy{.successful_get_etag = etag, .successful_head_etag = etag};
 }
@@ -236,10 +236,17 @@ TEST_CASE("concurrent first opens of a path make one open request", "[io][advisi
   scan_cache cache(config);
   auto const before = server.head_count() + server.get_count();
   // Catch2 assertions are not thread-safe: each thread stores its result, checked after the join.
+  // An exception is caught too: escaping a std::thread would end the whole test binary.
   std::vector<std::size_t> sizes(8);
   std::vector<std::thread> threads;
   for (std::size_t t = 0; t < sizes.size(); ++t) {
-    threads.emplace_back([&cache, &sizes, t] { sizes[t] = cache.open(object_path)->size(); });
+    threads.emplace_back([&cache, &sizes, t] {
+      try {
+        sizes[t] = cache.open(object_path)->size();
+      } catch (...) {
+        sizes[t] = 0;
+      }
+    });
   }
   for (auto& thread : threads) {
     thread.join();

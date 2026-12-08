@@ -47,7 +47,9 @@ struct scan_cache_config {
   std::size_t block_bytes{default_cache_chunk_bytes};
 
   /// Share of the pool in use at which the evictor starts. Leave headroom below 1.0 for the pinned
-  /// staging blocks of reads that are not cached, which come from the same pool.
+  /// staging blocks of reads that are not cached, which come from the same pool: an uncached device
+  /// read stages up to @c rest.max_segment_bytes per GET, and the constructor warns when the
+  /// headroom cannot hold one such segment per reactor.
   double eviction_threshold{0.97};
 
   /// Share of the pool that one eviction pass frees, in (0, 1].
@@ -83,8 +85,9 @@ struct scan_cache_config {
   /// Threads that pin the cache when it is created.
   std::size_t pinning_threads{8};
 
-  /// NUMA node to place the cache on. Unset places it on the node of the current CUDA device, found
-  /// from the system topology, and falls back to -1 if that is not known. -1 leaves the placement
+  /// NUMA node to place the cache on. Unset places it on the node of the current CUDA device, read
+  /// from its PCI device's sysfs entry (see @c memory::gpu_numa_node), and falls back to -1 if that
+  /// is not known. -1 leaves the placement
   /// to the CUDA driver, which pins one pool at a time: about 0.3 s per GiB, against about 0.2 s
   /// per GiB on a node, and the driver path cannot use more than one thread.
   std::optional<int> numa_node;
@@ -169,7 +172,6 @@ class scan_cache {
   struct state;
 
   std::shared_ptr<state> _state;
-  std::size_t _min_advise_bytes;
 };
 
 }  // namespace cucascade::io

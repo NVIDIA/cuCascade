@@ -1046,14 +1046,26 @@ bool fs_cache::refresh_if_cached(const io_object& obj,
 
 void fs_cache::lower_eviction_priority(const io_object& obj, std::span<const byte_range> ranges)
 {
+  lower_eviction_priority(obj.identity_cache_key(), ranges);
+}
+
+void fs_cache::lower_eviction_priority(std::string const& identity_key,
+                                       std::span<const byte_range> ranges)
+{
   if (!_armed) { return; }
-  auto const generation = generation_for(obj, nullptr);
-  if (!generation) { return; }
+  std::shared_ptr<cache_generation> generation;
+  {
+    std::shared_lock lk(_map_mtx);
+    auto const it = _file_cache.find(identity_key);
+    if (it == _file_cache.end()) { return; }
+    generation = it->second;
+  }
+  auto const file_size = generation->file_size;
   for (auto const& r : ranges) {
     if (r.offset() < 0 || r.size() <= 0) { continue; }
     auto const lo = static_cast<size_t>(r.offset());
-    if (lo >= obj.size()) { continue; }
-    range const wanted{lo, std::min(static_cast<size_t>(r.size()), obj.size() - lo)};
+    if (lo >= file_size) { continue; }
+    range const wanted{lo, std::min(static_cast<size_t>(r.size()), file_size - lo)};
     for (auto* chunk :
          generation->fetch_chunks(wanted.offset, wanted.size, coverage_policy::partial)) {
       // The pin keeps the chunk from being reclaimed and refilled while its priority is cleared.

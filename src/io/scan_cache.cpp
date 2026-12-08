@@ -30,9 +30,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -74,6 +76,19 @@ struct scan_cache::state {
   std::shared_ptr<ioctx> context;
   std::shared_ptr<column_admission> admission;
   std::unique_ptr<object_cache> objects;
+  /// The version each path was last opened at (its @c identity_cache_key), for objects with a
+  /// strong tag: which version a registered layout describes. Never held while taking the
+  /// admission policy's lock, which the policy holds while it calls back into here.
+  std::mutex versions_mtx;
+  std::unordered_map<std::string, std::string> version_of;
+
+  /// Drop the layout registered for @p path, which describes @p version of it, and let that
+  /// version's chunks age out: they are no longer charged to the budget.
+  void forget_version(std::string const& path, std::string const& version)
+  {
+    auto const released = admission->forget_layout(path);
+    if (!released.empty()) { context->cache()->lower_eviction_priority(version, released); }
+  }
 
   state()                        = default;
   state(state const&)            = delete;
@@ -84,8 +99,7 @@ struct scan_cache::state {
   }
 };
 
-scan_cache::scan_cache(scan_cache_config const& cfg)
-  : _state(std::make_shared<state>()), _min_advise_bytes(cfg.min_advise_bytes)
+scan_cache::scan_cache(scan_cache_config const& cfg) : _state(std::make_shared<state>())
 {
   if (cfg.cache_bytes == 0) {
     throw std::invalid_argument("scan_cache: cache_bytes must be positive");
@@ -165,6 +179,18 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
     },
     [](io_object const& object) { return object.validation_tag_is_strong(); });
 
+  // Uncached device reads stage in the same pinned pool, up to one segment per GET, and only the
+  // share above the eviction threshold is kept free for them.
+  auto const headroom = static_cast<double>(cfg.cache_bytes) * (1.0 - cfg.eviction_threshold);
+  auto const staging  = static_cast<double>(cfg.reactors * cfg.rest.max_segment_bytes);
+  if (headroom < staging) {
+    CUCASCADE_LOG_WARN(
+      "scan_cache: {} bytes above the eviction threshold cannot stage one {}-byte segment per "
+      "reactor; uncached device reads may fail when the cache is full",
+      static_cast<std::size_t>(headroom),
+      cfg.rest.max_segment_bytes);
+  }
+
   _state->admission = std::make_shared<column_admission>(column_admission_config{
     .budget_bytes =
       static_cast<std::size_t>(static_cast<double>(cfg.cache_bytes) * cfg.admission_budget),
@@ -183,6 +209,17 @@ std::unique_ptr<advising_reader> scan_cache::open(std::string const& path)
   // cached by version, so those of the old version are not read again.
   auto object = _state->objects->find_or_open(
     path, [&] { return _state->context->open_io_object(path, open_hint::parquet_footer_probe); });
+  if (object->validation_tag_is_strong()) {
+    // A new version of a path that was opened before: the registered layout describes the old one.
+    auto version = object->identity_cache_key();
+    std::string previous;
+    {
+      std::lock_guard lock(_state->versions_mtx);
+      auto& recorded = _state->version_of[path];
+      if (recorded != version) { previous = std::exchange(recorded, std::move(version)); }
+    }
+    if (!previous.empty()) { _state->forget_version(path, previous); }
+  }
   // The reader's context shares ownership of the whole cache, so the reader may outlive this
   // object. The aliasing pointer keeps `state` alive, not the context alone: it is safe only while
   // everything the context borrows (the reservation manager, the registry) is owned by `state`.
@@ -190,19 +227,32 @@ std::unique_ptr<advising_reader> scan_cache::open(std::string const& path)
     std::shared_ptr<ioctx>(_state, _state->context.get()),
     std::move(object),
     _state->admission,
-    _min_advise_bytes,
     reader_hooks{
       .on_object_changed =
         [state = _state, path](io_object const& changed) {
           state->objects->forget(path, changed);
-          // The old version's chunks are no longer charged to the budget, so let them age out.
-          auto const released = state->admission->forget_layout(path);
-          if (!released.empty()) {
-            state->context->cache()->lower_eviction_priority(changed, released);
+          // Only if the layout still describes this version: a reader of an older version can
+          // fail after a newer one was opened and registered.
+          auto const version = changed.identity_cache_key();
+          {
+            std::lock_guard lock(state->versions_mtx);
+            auto const it = state->version_of.find(path);
+            if (it == state->version_of.end() || it->second != version) { return; }
+            state->version_of.erase(it);
           }
+          state->forget_version(path, version);
         },
-      .find_object = [state =
-                        _state](std::string const& other) { return state->objects->find(other); }});
+      .on_released =
+        [state = _state](std::string const& released_path, std::span<byte_range const> ranges) {
+          std::string version;
+          {
+            std::lock_guard lock(state->versions_mtx);
+            auto const it = state->version_of.find(released_path);
+            if (it == state->version_of.end()) { return; }
+            version = it->second;
+          }
+          state->context->cache()->lower_eviction_priority(version, ranges);
+        }});
 }
 
 void scan_cache::register_layout(std::string const& path,

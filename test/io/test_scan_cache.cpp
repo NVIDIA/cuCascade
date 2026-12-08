@@ -171,5 +171,6 @@ TEST_CASE("column chunks smaller than min_advise_bytes are not registered", "[ca
   scan_cache cache(small_cache());  // the default min_advise_bytes is 256 KiB
   register_two_columns(cache, "s3://bucket/t/f1.parquet");
   auto const stats = cache.stats();
+  REQUIRE(stats.size() == 2);
   CHECK(std::ranges::all_of(stats, [](auto const& s) { return s.registered == 0; }));
 }

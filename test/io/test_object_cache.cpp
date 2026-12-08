@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include "utils/detached_task.hpp"
+
 #include <cucascade/io/object_cache.hpp>
 
 #include <catch2/catch_all.hpp>
@@ -177,23 +179,14 @@ TEST_CASE("concurrent first opens of a path share one open", "[io][object_cache]
 
 namespace {
 
-constexpr auto test_deadline = std::chrono::seconds{5};
+using cucascade::test::becomes_ready;
+using cucascade::test::expect_ready_timeout;
+using cucascade::test::run_detached;
 
-/// Run @p f on a detached thread. A test that times out waiting on the result fails instead of
-/// hanging; the thread is left behind, so it must own what it uses.
-template <typename F>
-auto run_detached(F f) -> std::future<decltype(f())>
-{
-  std::packaged_task<decltype(f())()> task(std::move(f));
-  auto result = task.get_future();
-  std::thread(std::move(task)).detach();
-  return result;
-}
-
-/// Spin until @p flag is set or the test deadline passes; returns whether it was set.
+/// Spin until @p flag is set or the ready timeout passes; returns whether it was set.
 bool wait_for_flag(std::atomic<bool> const& flag)
 {
-  auto const deadline = std::chrono::steady_clock::now() + test_deadline;
+  auto const deadline = std::chrono::steady_clock::now() + expect_ready_timeout;
   while (!flag.load()) {
     if (std::chrono::steady_clock::now() > deadline) { return false; }
     std::this_thread::yield();
@@ -229,7 +222,7 @@ TEST_CASE("callers waiting on a failed open get its error, and later opens do no
       try {
         std::ignore = state->cache.find_or_open("s3://b/a", [&]() -> std::shared_ptr<io_object> {
           state->opening      = true;
-          auto const deadline = std::chrono::steady_clock::now() + test_deadline;
+          auto const deadline = std::chrono::steady_clock::now() + expect_ready_timeout;
           while (state->waiting.load() < n_waiters && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::yield();
           }
@@ -252,10 +245,10 @@ TEST_CASE("callers waiting on a failed open get its error, and later opens do no
         return open_again();
       }));
     }
-    REQUIRE(opener.wait_for(test_deadline) == std::future_status::ready);
+    REQUIRE(becomes_ready(opener));
     CHECK(opener.get() == "unreachable endpoint");
     for (auto& waiter : waiters) {
-      REQUIRE(waiter.wait_for(test_deadline) == std::future_status::ready);
+      REQUIRE(becomes_ready(waiter));
       CHECK(waiter.get() != 2);
     }
     CHECK(state->cache.find_or_open("s3://b/a", [&] { return state->object; }) == state->object);

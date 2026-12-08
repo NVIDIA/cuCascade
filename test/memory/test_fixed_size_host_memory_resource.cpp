@@ -159,9 +159,12 @@ TEST_CASE("Only a shared host pool can be borrowed through the registry", "[fixe
   auto priv = make_counting_host_memory(state, pool_size * block_size, 1, false);
   REQUIRE(find_host_pool(0) == host_pool_of(*shared));
 
-  // Destroying the shared space leaves nothing to borrow, even with the private pool alive.
+  // Destroying the shared space leaves nothing to borrow, even with the private pool alive: neither
+  // the private pool nor the destroyed shared one.
+  auto* const shared_pool = host_pool_of(*shared);
   shared.reset();
   REQUIRE(find_host_pool(0) != host_pool_of(*priv));
+  REQUIRE(find_host_pool(0) != shared_pool);
 }
 
 TEST_CASE("Initial pools are all pinned and usable", "[fixed_size_host]")

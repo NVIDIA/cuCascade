@@ -536,6 +536,11 @@ class fs_cache {
   /// are not cached, or are being filled or reclaimed, are skipped.
   void lower_eviction_priority(const io_object& obj, std::span<const byte_range> ranges);
 
+  /// As above, for the version of an object whose @c io_object::identity_cache_key() is
+  /// @p identity_key, so no open handle of it is needed. Does nothing if that version is not
+  /// cached.
+  void lower_eviction_priority(std::string const& identity_key, std::span<const byte_range> ranges);
+
   /// Advance the query epoch and close one cache-wide reporting interval. Returns
   /// the report for that exact sample; concurrent queries may contribute to it.
   std::string prepare_for_query();

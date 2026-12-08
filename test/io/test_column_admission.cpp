@@ -183,7 +183,7 @@ TEST_CASE("the budget counts whole cache chunks", "[cache][admission]")
 }
 
 /// Columns "a" at [0, 2500) and "b" at [2500, 5000): chunk 2 holds the end of a and the start of b.
-void register_sharing_file(column_admission& policy, std::string const& path)
+static void register_sharing_file(column_admission& policy, std::string const& path)
 {
   std::vector<std::string> const columns{"a", "b"};
   std::array<std::uint32_t, 2> const column_of_chunk{0, 1};
@@ -484,6 +484,7 @@ TEST_CASE("a column chunk at a huge offset needs no memory sized by the offset",
   cucascade::test::scoped_allocation_counter counter;
   policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
   auto const advice = policy.advise("f1", far, 1, far + 1);
+  CHECK(counter.count() < 64);  // a few bookkeeping entries, nothing per chunk of the offset
   REQUIRE(advice.ranges.size() == 1);
   CHECK(stat(policy, "t/a").admitted_footprint == 1000);
 }
@@ -528,7 +529,7 @@ TEST_CASE("a failed registration leaves nothing behind", "[cache][admission]")
   }
 }
 
-std::vector<std::uint64_t> footprints(column_admission const& policy)
+static std::vector<std::uint64_t> footprints(column_admission const& policy)
 {
   std::vector<std::uint64_t> out;
   for (auto const& s : policy.stats()) {
@@ -606,6 +607,7 @@ TEST_CASE("a corrupt column chunk size is refused without sizing anything by it"
   policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
   cucascade::test::scoped_allocation_counter counter;
   CHECK(policy.advise("f1", 0, 4000, huge).ranges.empty());
+  CHECK(counter.count() < 16);  // nothing per chunk of the corrupt size
   CHECK(stat(policy, "t/a").refused == 4000);
 }
 
@@ -678,4 +680,25 @@ TEST_CASE("a column chunk smaller than min_chunk_bytes is not registered", "[cac
   CHECK(stat(policy, "t/s").registered == 0);
   CHECK(stat(policy, "t/s").requested == 0);
   CHECK(stat(policy, "t/a").registered == 4000);
+}
+
+TEST_CASE("advise passes the released chunks to its callback", "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  register_file(policy, "f1");
+  register_file(policy, "f2");
+  REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size).ranges.empty());
+  std::vector<std::pair<std::string, std::vector<cucascade::io::byte_range>>> seen;
+  auto const record = [&](std::string const& path,
+                          std::span<cucascade::io::byte_range const> ranges) {
+    seen.emplace_back(path, std::vector<cucascade::io::byte_range>(ranges.begin(), ranges.end()));
+  };
+  CHECK(policy.advise("f2", 4000, 4000, object_size, record).ranges.empty());
+  CHECK(seen.empty());
+  REQUIRE_FALSE(policy.advise("f2", 4000, 4000, object_size, record).ranges.empty());
+  REQUIRE(seen.size() == 1);
+  CHECK(seen[0].first == "f1");
+  REQUIRE(seen[0].second.size() == 1);
+  CHECK(seen[0].second[0].offset() == 0);
+  CHECK(seen[0].second[0].size() == 4000);
 }

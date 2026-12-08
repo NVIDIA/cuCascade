@@ -32,12 +32,10 @@ namespace cucascade::io {
 advising_reader::advising_reader(std::shared_ptr<ioctx> context,
                                  std::shared_ptr<io_object> object,
                                  std::shared_ptr<column_admission> admission,
-                                 std::size_t min_advise_bytes,
                                  reader_hooks hooks)
   : _context(std::move(context)),
     _object(std::move(object)),
     _admission(std::move(admission)),
-    _min_advise_bytes(min_advise_bytes),
     _hooks(std::move(hooks))
 {
   if (!_context || !_object || !_admission) {
@@ -55,7 +53,9 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset,
                                                             std::size_t size,
                                                             bool host)
 {
-  if (_min_advise_bytes == 0) { return nullptr; }
+  // The policy does not register column chunks below this, so the two cannot disagree.
+  auto const min_advise_bytes = _admission->min_chunk_bytes();
+  if (min_advise_bytes == 0) { return nullptr; }
   auto* cache = _context->cache();
   if (cache == nullptr || !_context->can_use_fs_cache()) { return nullptr; }
   // A host read inside the footer bytes the open saved is served from them without a request.
@@ -65,20 +65,14 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset,
     return nullptr;
   }
   auto const& path = _object->object_path();
-  if (size < _min_advise_bytes) {
+  if (size < min_advise_bytes) {
     // Not worth caching, but a column read in small pieces is still read.
     _admission->record(path, offset, size, _object->size());
     return nullptr;
   }
-  auto const advice = _admission->advise(path, offset, size, _object->size());
   // Chunks of replaced columns keep the priority of their last read until it is lowered, and would
-  // outlive the chunks admitted in their place.
-  for (auto const& released : advice.released) {
-    auto const object = released.path == path ? _object
-                        : _hooks.find_object  ? _hooks.find_object(released.path)
-                                              : nullptr;
-    if (object) { cache->lower_eviction_priority(*object, released.ranges); }
-  }
+  // outlive the chunks admitted in their place. The policy lowers them under its lock.
+  auto const advice = _admission->advise(path, offset, size, _object->size(), _hooks.on_released);
   if (advice.ranges.empty()) { return nullptr; }
   // A read of chunks that are all cached needs no request: one per read would leave a record per
   // read for the evictor to track while the chunks stay cached.

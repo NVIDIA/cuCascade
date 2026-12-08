@@ -407,7 +407,8 @@ void column_admission::record(std::string const& path,
 admission_advice column_admission::advise(std::string const& path,
                                           std::uint64_t offset,
                                           std::uint64_t size,
-                                          std::uint64_t object_bytes)
+                                          std::uint64_t object_bytes,
+                                          released_fn const& on_released)
 {
   if (!fits_offset(offset, size) || !fits_offset(object_bytes, 0)) {
     throw std::invalid_argument("column_admission: read range overflows");
@@ -482,6 +483,16 @@ admission_advice column_admission::advise(std::string const& path,
         }
       } catch (std::bad_alloc const&) {
         advice.released.clear();
+      }
+      // Under the lock: another read could otherwise admit a released chunk again, and raise its
+      // priority, before this one lowers it.
+      if (on_released) {
+        for (auto const& file_ranges : advice.released) {
+          try {
+            on_released(file_ranges.path, file_ranges.ranges);
+          } catch (...) {  // a hint: the admissions above stand
+          }
+        }
       }
     }
   }

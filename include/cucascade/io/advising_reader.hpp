@@ -18,11 +18,10 @@
 
 #pragma once
 
+#include <cucascade/cuda/stream.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/column_admission.hpp>
 #include <cucascade/io/io_context.hpp>
-
-#include <cuda/stream_ref>
 
 #include <cstddef>
 #include <cstdint>
@@ -38,9 +37,9 @@ struct reader_hooks {
   /// Called with the reader's object when a read fails with @ref object_changed_error, before the
   /// error reaches the caller. May be null.
   std::function<void(io_object const&)> on_object_changed;
-  /// The opened object of another path, or null. Used to lower the eviction priority of the chunks
-  /// that the admission policy released in other files. May be null.
-  std::function<std::shared_ptr<io_object>(std::string const&)> find_object;
+  /// Lowers the eviction priority of chunks that the admission policy released, in this or another
+  /// file (see @ref column_admission::released_fn). May be null.
+  column_admission::released_fn on_released;
 };
 
 /**
@@ -68,15 +67,14 @@ class advising_reader {
    * @param context The io context that serves the reads and owns the cache.
    * @param object The opened object.
    * @param admission Policy that decides what to advise, keyed by the object's path. Shared
-   * between all the files of a scan.
-   * @param min_advise_bytes Reads smaller than this are not advised. 0 advises nothing.
+   * between all the files of a scan. Reads smaller than its
+   * @ref column_admission::min_chunk_bytes are not advised, and 0 advises nothing.
    * @param hooks What the reader asks of whoever opened it.
    * @throws std::invalid_argument If @p context, @p object or @p admission is null.
    */
   advising_reader(std::shared_ptr<ioctx> context,
                   std::shared_ptr<io_object> object,
                   std::shared_ptr<column_admission> admission,
-                  std::size_t min_advise_bytes,
                   reader_hooks hooks = {});
   ~advising_reader();
 
@@ -124,7 +122,6 @@ class advising_reader {
   std::shared_ptr<ioctx> _context;
   std::shared_ptr<io_object> _object;
   std::shared_ptr<column_admission> _admission;
-  std::size_t _min_advise_bytes;
   reader_hooks _hooks;
 };
 

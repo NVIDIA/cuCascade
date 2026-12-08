@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -44,7 +45,8 @@ struct column_admission_config {
   /// chunk that two admitted columns share is counted once.
   std::size_t budget_bytes{0};
 
-  /// Size of one cache chunk (see @c cache::config), used to count footprints and to widen advised
+  /// Size of one cache chunk (see @c cache::fs_cache::chunk_size), used to count footprints and to
+  /// widen advised
   /// ranges to whole chunks: a cached chunk cannot be widened later, so a partly filled one makes
   /// the neighbouring range miss on every repeat.
   std::size_t chunk_bytes{default_cache_chunk_bytes};
@@ -53,10 +55,10 @@ struct column_admission_config {
   /// rank by this factor, so near-equal columns do not displace each other.
   double rank_margin{1.5};
 
-  /// Column chunks smaller than this are not registered, as empty ones are not: a caller that does
-  /// not advise reads this small (see @c advising_reader) could never cache them, and counting
-  /// their bytes as registered but never requested would rank their columns below how often they
-  /// are read.
+  /// Column chunks smaller than this are not registered, as empty ones are not. An @c
+  /// advising_reader takes it as the smallest read it advises, so such chunks could never be
+  /// cached, and counting their bytes as registered but never requested would rank their columns
+  /// below how often they are read. 0 registers every non-empty chunk.
   std::size_t min_chunk_bytes{0};
 };
 
@@ -79,9 +81,9 @@ struct admission_advice {
   std::uint8_t eviction_priority{0};
 
   /// Chunks that columns replaced by this read had admitted and that nothing admitted covers now.
-  /// They keep the priority of their last read until it is lowered, so the caller should lower it
-  /// (see @c cache::fs_cache::lower_eviction_priority); otherwise the evictor reclaims the newly
-  /// admitted chunks first.
+  /// They keep the priority of their last read until it is lowered (see @c
+  /// cache::fs_cache::lower_eviction_priority); otherwise the evictor reclaims the newly admitted
+  /// chunks first. @ref column_admission::advise passes them to its @c on_released callback.
   std::vector<released_ranges> released;
 };
 
@@ -129,7 +131,14 @@ struct column_stats {
  */
 class column_admission {
  public:
+  /// Called with chunks a replacement released, while the policy's lock is held, so no other read
+  /// can admit them again before they are handled. Must not call back into the policy.
+  using released_fn = std::function<void(std::string const& path, std::span<byte_range const>)>;
+
   explicit column_admission(column_admission_config config);
+
+  /// @ref column_admission_config::min_chunk_bytes.
+  [[nodiscard]] std::size_t min_chunk_bytes() const noexcept { return _config.min_chunk_bytes; }
 
   /**
    * @brief Register the column chunks of one file. Registering a path again has no effect.
@@ -177,13 +186,16 @@ class column_admission {
    * the budget that admitted columns leave free, and nothing otherwise.
    *
    * @param object_bytes Size of the object, to clip the read and the chunk-aligned ranges.
+   * @param on_released Called, under the policy's lock, for each file whose chunks this read's
+   * replacements released (see @ref admission_advice::released). May be null.
    * @throws std::invalid_argument If the read's end or @p object_bytes does not fit in a signed
    * 64-bit offset.
    */
   [[nodiscard]] admission_advice advise(std::string const& path,
                                         std::uint64_t offset,
                                         std::uint64_t size,
-                                        std::uint64_t object_bytes);
+                                        std::uint64_t object_bytes,
+                                        released_fn const& on_released = {});
 
   /**
    * @brief Count the read [@p offset, @p offset + @p size) of @p path towards its columns' ranks

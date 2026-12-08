@@ -1222,7 +1222,7 @@ TEST_CASE("a failed merged fill fails the read and leaves every chunk to load ag
   check_one_slice(fill, span_offset, span_size);
   fill.cancel();
   REQUIRE(failed.wait_for(2s) == std::future_status::ready);
-  CHECK_THROWS(failed.get());
+  CHECK_THROWS_WITH(failed.get(), "test cleanup");
 
   auto retried = launched(
     fixture.datasource->host_read_async(span_offset, destination.size(), destination.data()));
@@ -1239,9 +1239,10 @@ namespace {
 /// Columns "a", "b" and "c", one cache chunk each, in a three-chunk object.
 std::shared_ptr<cucascade::io::column_admission> three_column_policy(std::string const& path)
 {
-  auto policy =
-    std::make_shared<cucascade::io::column_admission>(cucascade::io::column_admission_config{
-      .budget_bytes = 2 * controlled_chunk_bytes, .chunk_bytes = controlled_chunk_bytes});
+  auto policy = std::make_shared<cucascade::io::column_admission>(
+    cucascade::io::column_admission_config{.budget_bytes    = 2 * controlled_chunk_bytes,
+                                           .chunk_bytes     = controlled_chunk_bytes,
+                                           .min_chunk_bytes = 1});
   std::vector<std::string> const columns{"a", "b", "c"};
   std::array<std::uint32_t, 3> const column_of_chunk{0, 1, 2};
   std::array<std::uint64_t, 3> const offsets{0, controlled_chunk_bytes, 2 * controlled_chunk_bytes};
@@ -1275,7 +1276,7 @@ TEST_CASE("an advised read fills only the admitted ranges and not the gap betwee
 
   // Read all three columns: a and c are advised, b is refused. With the gap bridged, b would be
   // filled into a cache chunk too; without, it is read straight into the caller's buffer.
-  cucascade::io::advising_reader reader(fixture.context, object, policy, 1);
+  cucascade::io::advising_reader reader(fixture.context, object, policy);
   std::vector<std::uint8_t> destination(3 * controlled_chunk_bytes);
   held_request fill;
   read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
@@ -1322,25 +1323,147 @@ TEST_CASE("a read of cached chunks through an advising reader adds no request",
   auto object = cucascade::test::held_object(path, "\"one\"", 3 * controlled_chunk_bytes);
   auto policy = three_column_policy(path);
   std::vector<std::uint8_t> bytes(controlled_chunk_bytes);
+  // Kept for the whole test: the backend shuts down with it, and a read sent to a shut-down
+  // backend fails at once instead of waiting, so the checks below could not see it.
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
   {
-    cucascade::io::advising_reader reader(fixture.context, object, policy, 1);
-    held_request fill;
-    read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+    cucascade::io::advising_reader reader(fixture.context, object, policy);
     auto read    = launched(reader.host_read_async(0, bytes.size(), bytes.data()));
     fill.request = fixture.context->backend().wait_take(2s);
     complete_with_pattern(fill);
     REQUIRE(read.wait_for(2s) == std::future_status::ready);
+    CHECK(read.get() == bytes.size());
   }
   auto& cache = *fixture.context->cache();
   REQUIRE(eventually([&] { return cache.eviction_batch_size_for_testing() == 1; }));
   for (int i = 0; i < 4; ++i) {
-    cucascade::io::advising_reader reader(fixture.context, object, policy, 1);
+    cucascade::io::advising_reader reader(fixture.context, object, policy);
     auto read = launched(reader.host_read_async(0, bytes.size(), bytes.data()));
     REQUIRE(read.wait_for(2s) == std::future_status::ready);
+    CHECK(read.get() == bytes.size());
     CHECK(fixture.context->backend().pending_count() == 0);
   }
   CHECK(holds_pattern(bytes, 0));
   // Nudge the evictor so it takes in anything queued, then check nothing was.
   cache.evict(0);
   CHECK_FALSE(eventually([&] { return cache.eviction_batch_size_for_testing() > 1; }));
+}
+
+namespace {
+
+/// Complete every slice of @p held with the pattern: a miss into the caller's buffer, or a fill of
+/// cache chunks.
+void complete_slices(held_request& held)
+{
+  REQUIRE(held.request != nullptr);
+  for (auto& slice : held.request->slices) {
+    if (slice.is_contiguous()) {
+      auto* const dst = std::get<std::uint8_t*>(slice.h_buffer.buffer);
+      for (std::size_t i = 0; i < slice.size(); ++i) {
+        dst[i] = pattern(slice.offset() + i);
+      }
+    } else if (slice.is_fragmented()) {
+      for (auto* chunk : slice.h_buffer.fragments()) {
+        for (std::size_t i = 0; i < controlled_chunk_bytes; ++i) {
+          chunk->data[i] = pattern(chunk->offset + i);
+        }
+      }
+      (*slice.on_complete)(slice.h_buffer.fragments(), true);
+    }
+    held.request->coordinator->on_complete();
+  }
+  held.request.reset();
+}
+
+/// Read one cache chunk of column @p column through @p reader, completing whatever it sends.
+void read_column(cucascade::test::cache_test_fixture& fixture,
+                 cucascade::io::advising_reader& reader,
+                 held_request& held,
+                 std::uint64_t column)
+{
+  std::vector<std::uint8_t> bytes(controlled_chunk_bytes);
+  auto read =
+    launched(reader.host_read_async(column * controlled_chunk_bytes, bytes.size(), bytes.data()));
+  held.request = fixture.context->backend().wait_take(2s);
+  if (held.request) { complete_slices(held); }
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == bytes.size());
+  CHECK(holds_pattern(bytes, column * controlled_chunk_bytes));
+}
+
+std::uint8_t priority_of(cucascade::io::cache::fs_cache& cache,
+                         cucascade::io::io_object const& object,
+                         std::uint64_t column)
+{
+  auto const chunks = cucascade::io::cache::fs_cache_test_access::materialised_chunks(
+    cache, object, column * controlled_chunk_bytes, controlled_chunk_bytes);
+  REQUIRE(chunks.size() == 1);
+  return chunks[0]->eviction_priority.load();
+}
+
+}  // namespace
+
+TEST_CASE(
+  "refresh_if_cached raises a priority only when every chunk is cached, and lowering clears it",
+  "[cache][read-arbitration][advising_reader]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  using cucascade::io::cache::fs_cache_test_access;
+  arbitration_fixture fixture;
+  std::string const path = "controlled://columns";
+  auto object = cucascade::test::held_object(path, "\"one\"", 3 * controlled_chunk_bytes);
+  auto policy = three_column_policy(path);
+  held_request held;
+  read_cleanup cleanup{*fixture.context, {&held, nullptr}};
+  cucascade::io::advising_reader reader(fixture.context, object, policy);
+  read_column(fixture, reader, held, 0);  // a is admitted and cached at its priority
+  auto& cache = *fixture.context->cache();
+  REQUIRE(priority_of(cache, *object, 0) > 0);
+
+  std::array<cucascade::io::byte_range, 1> const a{
+    cucascade::io::byte_range(0, controlled_chunk_bytes)};
+  cache.lower_eviction_priority(object->identity_cache_key(), a);
+  CHECK(priority_of(cache, *object, 0) == 0);
+  CHECK(fs_cache_test_access::refresh_if_cached(cache, *object, a, 7));
+  CHECK(priority_of(cache, *object, 0) == 7);
+  // b has never been read, so a range over a and b is not all cached and raises nothing.
+  std::array<cucascade::io::byte_range, 1> const a_and_b{
+    cucascade::io::byte_range(0, 2 * controlled_chunk_bytes)};
+  CHECK_FALSE(fs_cache_test_access::refresh_if_cached(cache, *object, a_and_b, 9));
+  CHECK(priority_of(cache, *object, 0) == 7);
+}
+
+TEST_CASE("a column's replacement lowers the priority of the chunks it released",
+          "[cache][read-arbitration][advising_reader]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  std::string const path = "controlled://columns";
+  auto object = cucascade::test::held_object(path, "\"one\"", 3 * controlled_chunk_bytes);
+  auto policy = three_column_policy(path);  // a budget of two of the three columns
+  auto& cache = *fixture.context->cache();
+  std::vector<std::string> released_paths;
+  cucascade::io::advising_reader reader(
+    fixture.context,
+    object,
+    policy,
+    cucascade::io::reader_hooks{
+      .on_object_changed = {},
+      .on_released       = [&](std::string const& released,
+                         std::span<cucascade::io::byte_range const> ranges) {
+        released_paths.push_back(released);
+        cache.lower_eviction_priority(object->identity_cache_key(), ranges);
+      }});
+  held_request held;
+  read_cleanup cleanup{*fixture.context, {&held, nullptr}};
+  read_column(fixture, reader, held, 0);  // a admitted
+  read_column(fixture, reader, held, 2);  // c admitted: the budget is full
+  REQUIRE(priority_of(cache, *object, 0) > 0);
+  read_column(fixture, reader, held, 1);  // b, rank 1: refused
+  CHECK(released_paths.empty());
+  read_column(fixture, reader, held, 1);  // b, rank 2: replaces a, ranked lowest with c
+  REQUIRE(released_paths == std::vector<std::string>{path});
+  CHECK(priority_of(cache, *object, 0) == 0);
+  CHECK(priority_of(cache, *object, 1) > 0);
 }
