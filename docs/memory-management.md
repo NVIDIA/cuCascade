@@ -27,6 +27,7 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Stream-Ordering and Host-Access Contract](#stream-ordering-and-host-access-contract)
   - [Errors](#errors)
   - [Lifetime](#lifetime)
+  - [Concurrency and Placement Checks](#concurrency-and-placement-checks)
   - [Guarantees](#guarantees)
   - [Use as cudf's Pinned Provider](#use-as-cudfs-pinned-provider)
   - [Benchmark](#benchmark)
@@ -450,6 +451,16 @@ The exception type is chosen from the CUDA status code, never from the message. 
 - An allocation still outstanding when the last handle is destroyed can no longer be freed through the resource, so the pool's memory stays held by the process until it exits.
 - Creating the private stream initializes the primary context of its device, and that context stays alive after the last handle is destroyed.
 - Do not keep handles in static storage, and do not destroy a handle after the CUDA runtime has shut down.
+
+### Concurrency and Placement Checks
+
+The `[pinned_host_pool]` tests in `test/memory/test_pinned_host_pool_memory_resource.cpp` check thread safety and NUMA placement through the public API only:
+
+- **Concurrency:** several threads, each with its own copy of the handle, run a fixed number of mixed-size allocations on their own stream, on one stream shared by all threads, and through `allocate_sync`. Allocations stay live across iterations. The test checks for overlapping address ranges before accessing each allocation, checks data integrity with a host -> device -> host trip, and verifies that caller-accounted `allocated_bytes()` stays between each worker's own live bytes and `max_pool_bytes()` while reading the driver's stream-ordered `used_bytes()` and OS-retained `reserved_bytes()`. Once every stream is drained, `allocated_bytes()` and `used_bytes()` are 0. A companion `[stress]` test contends directly at `max_pool_bytes()` with mixed sync and stream-ordered allocations.
+- **Cold growth:** workers rendezvous after setting up their streams and scratch buffers before making their first allocation on the empty pool, and a second rendezvous keeps those allocations live together.
+- **NUMA placement** (`[.numa-placement]`, hidden and run by hand): on a machine with two or more process-usable host NUMA nodes — hardware host-backing NUMA nodes (`has_memory` intersected with `has_cpu`, excluding CPU-less GPU HBM and CXL device-memory nodes) intersected with `Mems_allowed_list` — a pool is created on each node, every page of an allocation is written, and the kernel is asked through `move_pages` which node holds each spanned page; all must be on the configured node. Because placement on `numa_node` is requested rather than guaranteed by CUDA, a failure on a multi-socket host may surface a driver finding. It skips when fewer than two such nodes exist, or when the kernel refuses `move_pages` (`EPERM` under a seccomp profile, `ENOSYS` without NUMA support). The helper in `test/utils/numa_test_utils.hpp` makes the raw system call, so the tests need no libnuma.
+
+The test helpers bound their own waits, including the start gate and cold-growth rendezvous. Run the concurrency cases through `cucascade_pinned_host_pool_concurrency`. Its 120-second CTest timeout is the backstop for stalls in CUDA calls, worker joins, or the Catch2 listener's device synchronization after a test case.
 
 ### Guarantees
 
