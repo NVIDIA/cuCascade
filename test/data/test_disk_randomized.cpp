@@ -21,6 +21,7 @@
 // the per-type tests, every byte is distinct enough that a buffer read from the wrong offset or
 // from a hole between buffers shows up. Adapted from the W3 review's experiments.
 
+#include "utils/column_buffer.hpp"
 #include "utils/cudf_test_utils.hpp"
 #include "utils/disk_test_utils.hpp"
 #include "utils/mock_test_utils.hpp"
@@ -88,9 +89,9 @@ representation_converter_registry& registry()
   return *r;
 }
 
-rmm::device_buffer to_device(void const* data, std::size_t bytes)
+cudf_compat::data_buffer to_device(void const* data, std::size_t bytes)
 {
-  rmm::device_buffer buffer(data, bytes, shared_stream());
+  auto buffer = test::copy_column_data(data, bytes, shared_stream());
   shared_stream().sync();
   return buffer;
 }
@@ -163,7 +164,11 @@ std::unique_ptr<cudf::column> strings_from_host(std::vector<std::int32_t> const&
                                    no_mask(),
                                    0);
   return cudf::make_strings_column(
-    rows, std::move(offsets_column), to_device(chars.data(), chars.size()), nulls, std::move(mask));
+    rows,
+    std::move(offsets_column),
+    cudf_compat::into_chars_buffer(to_device(chars.data(), chars.size())),
+    nulls,
+    std::move(mask));
 }
 
 std::unique_ptr<cudf::column> random_strings(cudf::size_type rows,
@@ -200,12 +205,13 @@ std::unique_ptr<cudf::column> random_list(cudf::size_type rows, std::mt19937_64&
                                                     0));
   children.push_back(random_fixed<std::int32_t>(
     cudf::data_type{cudf::type_id::INT32}, offsets.back(), rng, /*nullable=*/true));
-  return std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::LIST},
-                                        rows,
-                                        rmm::device_buffer{},
-                                        no_mask(),
-                                        0,
-                                        std::move(children));
+  return std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::LIST},
+    rows,
+    cudf_compat::make_data_buffer(0, shared_stream(), rmm::mr::get_current_device_resource_ref()),
+    no_mask(),
+    0,
+    std::move(children));
 }
 
 std::unique_ptr<cudf::column> random_dictionary(cudf::size_type rows, std::mt19937_64& rng)
