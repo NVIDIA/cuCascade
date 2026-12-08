@@ -20,6 +20,7 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -110,7 +111,10 @@ TEST_CASE("a scan cache rejects fractions outside [0, 1]", "[cache][scan_cache]"
 
 TEST_CASE("a registered layout shows up in the column statistics", "[cache][scan_cache]")
 {
-  scan_cache cache(small_cache());
+  // Column chunks smaller than min_advise_bytes are not registered.
+  auto config             = small_cache();
+  config.min_advise_bytes = 1000;
+  scan_cache cache(config);
   CHECK(cache.stats().empty());
   register_two_columns(cache, "s3://bucket/t/f1.parquet");
 
@@ -160,4 +164,12 @@ TEST_CASE("a scan cache can be created again after one is destroyed", "[cache][s
   }
   scan_cache second(small_cache());
   CHECK(second.stats().empty());
+}
+
+TEST_CASE("column chunks smaller than min_advise_bytes are not registered", "[cache][scan_cache]")
+{
+  scan_cache cache(small_cache());  // the default min_advise_bytes is 256 KiB
+  register_two_columns(cache, "s3://bucket/t/f1.parquet");
+  auto const stats = cache.stats();
+  CHECK(std::ranges::all_of(stats, [](auto const& s) { return s.registered == 0; }));
 }

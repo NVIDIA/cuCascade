@@ -53,7 +53,6 @@ bool advising_reader::supports_device_read() const { return _context->supports_d
 
 std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset,
                                                             std::size_t size,
-                                                            bool wait_for_eviction,
                                                             bool host)
 {
   if (_min_advise_bytes == 0) { return nullptr; }
@@ -93,7 +92,7 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset,
   auto handle = cache->initiate_prefetching_request(
     *_object, advice.ranges, std::nullopt, advice.eviction_priority, /*bridge_gaps=*/false);
   if (!handle) { return nullptr; }
-  if (auto const prepared = cache->prepare(handle, wait_for_eviction);
+  if (auto const prepared = cache->prepare(handle, true);
       prepared != cache::prepare_result::prepared) {
     CUCASCADE_LOG_DEBUG("advising_reader: {} [{}, +{}) advised but not staged ({})",
                         path,
@@ -123,7 +122,7 @@ std::future<std::size_t> advising_reader::report_changes(std::future<std::size_t
 
 std::size_t advising_reader::host_read(std::size_t offset, std::size_t size, std::uint8_t* dst)
 {
-  auto const handle = route(offset, size, /*wait_for_eviction=*/true, /*host=*/true);
+  auto const handle = route(offset, size, /*host=*/true);
   try {
     return std::move(_context->host_read_async(*_object, offset, size, dst, handle.get())).get();
   } catch (object_changed_error const&) {
@@ -136,7 +135,7 @@ std::future<std::size_t> advising_reader::host_read_async(std::size_t offset,
                                                           std::size_t size,
                                                           std::uint8_t* dst)
 {
-  auto const handle = route(offset, size, /*wait_for_eviction=*/false, /*host=*/true);
+  auto const handle = route(offset, size, /*host=*/true);
   return report_changes(bridge_semi_to_std(
     [&] { return _context->host_read_async(*_object, offset, size, dst, handle.get()); }));
 }
@@ -146,7 +145,7 @@ std::future<std::size_t> advising_reader::device_read_async(std::size_t offset,
                                                             std::uint8_t* dst,
                                                             ::cuda::stream_ref stream)
 {
-  auto const handle = route(offset, size, /*wait_for_eviction=*/false, /*host=*/false);
+  auto const handle = route(offset, size, /*host=*/false);
   return report_changes(bridge_semi_to_std([&] {
     return _context->device_read_async(*_object, offset, size, dst, stream, handle.get());
   }));

@@ -93,8 +93,8 @@ class advising_reader {
   [[nodiscard]] std::size_t host_read(std::size_t offset, std::size_t size, std::uint8_t* dst);
 
   /// Start reading [offset, offset + size) into host memory. If the cache must evict to stage the
-  /// read, the read does not wait for it and goes ahead uncached; the synchronous @ref host_read
-  /// waits.
+  /// read, staging waits for the eviction pass, so the read is cached instead of fetched again
+  /// later.
   ///
   /// Both asynchronous read methods return a deferred future: `wait_for` and `wait_until` report
   /// `std::future_status::deferred`. Getting, waiting on or destroying the future joins the read,
@@ -115,12 +115,8 @@ class advising_reader {
  private:
   /// The request handle a read of [offset, offset + size) must start through: a new one that has
   /// advised the admitted ranges, or null if the read is small, refused, or there is no cache.
-  /// @p wait_for_eviction Whether staging the advised chunks may wait for an eviction pass.
   /// @p host Whether the read is into host memory, which the footer bytes can serve.
-  std::unique_ptr<cache::cache_handle> route(std::size_t offset,
-                                             std::size_t size,
-                                             bool wait_for_eviction,
-                                             bool host);
+  std::unique_ptr<cache::cache_handle> route(std::size_t offset, std::size_t size, bool host);
 
   /// @p read, calling the object-changed callback if it fails with @ref object_changed_error.
   std::future<std::size_t> report_changes(std::future<std::size_t> read) const;

@@ -52,6 +52,12 @@ struct column_admission_config {
   /// A column replaces the lowest-ranked admitted column only if its rank exceeds that column's
   /// rank by this factor, so near-equal columns do not displace each other.
   double rank_margin{1.5};
+
+  /// Column chunks smaller than this are not registered, as empty ones are not: a caller that does
+  /// not advise reads this small (see @c advising_reader) could never cache them, and counting
+  /// their bytes as registered but never requested would rank their columns below how often they
+  /// are read.
+  std::size_t min_chunk_bytes{0};
 };
 
 /// Chunk-aligned ranges of one file whose cache chunks no admitted piece covers any more.
@@ -133,7 +139,8 @@ class column_admission {
    * @param columns Column names.
    * @param column_of_chunk For each column chunk, its index into @p columns.
    * @param offsets For each column chunk, its byte offset in the file.
-   * @param sizes For each column chunk, its size in bytes. Empty column chunks are ignored.
+   * @param sizes For each column chunk, its size in bytes. Empty column chunks, and those smaller
+   * than @ref column_admission_config::min_chunk_bytes, are ignored.
    * @throws std::invalid_argument If the arrays differ in length, a column index is out of range,
    * a column chunk's end does not fit in a signed 64-bit offset, or two non-empty column chunks
    * overlap. Nothing is registered then.

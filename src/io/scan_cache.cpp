@@ -168,7 +168,8 @@ scan_cache::scan_cache(scan_cache_config const& cfg)
   _state->admission = std::make_shared<column_admission>(column_admission_config{
     .budget_bytes =
       static_cast<std::size_t>(static_cast<double>(cfg.cache_bytes) * cfg.admission_budget),
-    .chunk_bytes = context->cache()->chunk_size()});
+    .chunk_bytes     = context->cache()->chunk_size(),
+    .min_chunk_bytes = cfg.min_advise_bytes});
 }
 
 scan_cache::~scan_cache() = default;

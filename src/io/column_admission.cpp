@@ -190,7 +190,8 @@ void column_admission::register_layout(std::string const& path,
                .chunk_refs = {}};
   entry.segments.reserve(offsets.size());
   for (std::size_t k = 0; k < offsets.size(); ++k) {
-    if (sizes[k] == 0) { continue; }  // holds no bytes, so nothing to rank or advise
+    // Holds no bytes, or too few to be advised: nothing to rank or cache.
+    if (sizes[k] == 0 || sizes[k] < _config.min_chunk_bytes) { continue; }
     entry.segments.push_back({offsets[k], offsets[k] + sizes[k], ids[column_of_chunk[k]]});
   }
   std::ranges::sort(entry.segments,

@@ -662,3 +662,20 @@ TEST_CASE("a forgotten layout releases its pieces and can be registered again",
   REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size).ranges.empty());
   CHECK(stat(policy, "t/b").admitted_footprint == 4000);
 }
+
+TEST_CASE("a column chunk smaller than min_chunk_bytes is not registered", "[cache][admission]")
+{
+  auto cfg            = config(1 << 20);
+  cfg.min_chunk_bytes = 1000;
+  column_admission policy(cfg);
+  // "s" is too small to be advised, so it is neither ranked nor cached.
+  std::vector<std::string> const columns{"a", "s"};
+  std::array<std::uint32_t, 2> const column_of_chunk{0, 1};
+  std::array<std::uint64_t, 2> const offsets{0, 4000};
+  std::array<std::uint64_t, 2> const sizes{4000, 999};
+  policy.register_layout("f1", "t", columns, column_of_chunk, offsets, sizes);
+  policy.record("f1", 4000, 999, object_size);
+  CHECK(stat(policy, "t/s").registered == 0);
+  CHECK(stat(policy, "t/s").requested == 0);
+  CHECK(stat(policy, "t/a").registered == 4000);
+}
