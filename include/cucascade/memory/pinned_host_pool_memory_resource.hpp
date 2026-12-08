@@ -53,8 +53,8 @@ struct pinned_host_pool_options {
    * reservations up to whole growth steps and releases whole idle steps when `reserved_bytes()`
    * exceeds `release_threshold`, `initial_pool_bytes <= release_threshold` alone is not enough to
    * retain a rounded pre-grow: keeping the pre-grown memory across later synchronizations requires
-   * `release_threshold` to be at least the rounded reservation (`reserved_bytes()` after
-   * construction, or `SIZE_MAX`).
+   * leaving `release_threshold` at `SIZE_MAX` or choosing a threshold that covers the driver's
+   * growth step.
    */
   std::size_t initial_pool_bytes = 0;
 };
