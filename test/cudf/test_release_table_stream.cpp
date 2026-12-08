@@ -561,7 +561,8 @@ TEST_CASE("column allocation sizes are available only while the representation o
     CHECK(owned_rep.get_column_alloc_size(i) == sizes[static_cast<std::size_t>(i)]);
   }
   CHECK_THROWS_AS(owned_rep.get_column_alloc_size(3), std::out_of_range);
-  CHECK(owned_rep.get_size_in_bytes() == std::accumulate(sizes.begin(), sizes.end(), std::size_t{0}));
+  CHECK(owned_rep.get_size_in_bytes() ==
+        std::accumulate(sizes.begin(), sizes.end(), std::size_t{0}));
   REQUIRE(owned_rep.release_table(stream) != nullptr);
   CHECK_FALSE(owned_rep.get_column_alloc_size(0).has_value());
 }

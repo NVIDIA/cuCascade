@@ -164,7 +164,8 @@ class gpu_table_representation : public idata_representation {
    * @return cuDF's allocation size in bytes, or std::nullopt without an owned table.
    * @throws std::out_of_range if the index is outside the owned table.
    */
-  [[nodiscard]] std::optional<std::size_t> get_column_alloc_size(cudf::size_type column_index) const;
+  [[nodiscard]] std::optional<std::size_t> get_column_alloc_size(
+    cudf::size_type column_index) const;
 
   /**
    * @copydoc idata_representation::get_logical_data_size_in_bytes
