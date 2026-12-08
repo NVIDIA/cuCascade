@@ -23,6 +23,7 @@
 #include "cucascade/data/representation_converter.hpp"
 #include "cucascade/memory/config.hpp"
 #include "cucascade/memory/memory_reservation_manager.hpp"
+#include "utils/column_buffer.hpp"
 
 #include <cucascade/error.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -326,8 +327,8 @@ cudf::table create_string_benchmark_table(int64_t total_bytes, int num_columns)
     for (int64_t i = 0; i <= num_strings; ++i) {
       host_offsets[static_cast<size_t>(i)] = static_cast<int32_t>(i * chars_per_string);
     }
-    rmm::device_buffer offsets_buf(
-      host_offsets.data(), host_offsets.size() * sizeof(int32_t), stream);
+    auto offsets_buf =
+      test::copy_column_data(host_offsets.data(), host_offsets.size() * sizeof(int32_t), stream);
     auto offsets_col =
       std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                      static_cast<cudf::size_type>(host_offsets.size()),
@@ -342,14 +343,14 @@ cudf::table create_string_benchmark_table(int64_t total_bytes, int num_columns)
       host_chars[static_cast<size_t>(i)] =
         static_cast<int8_t>(pattern[static_cast<size_t>(i % chars_per_string)]);
     }
-    rmm::device_buffer chars_buf(host_chars.data(), host_chars.size(), stream);
+    auto chars_buf = test::copy_column_data(host_chars.data(), host_chars.size(), stream);
 
     stream.synchronize();
 
     auto str_col =
       cudf::make_strings_column(static_cast<cudf::size_type>(num_strings),
                                 std::move(offsets_col),
-                                std::move(chars_buf),
+                                cudf_compat::into_chars_buffer(std::move(chars_buf)),
                                 0,
                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
     columns.push_back(std::move(str_col));
@@ -386,8 +387,8 @@ cudf::table create_list_benchmark_table(int64_t total_bytes, int num_columns)
     for (int64_t i = 0; i <= num_lists; ++i) {
       host_offsets[static_cast<size_t>(i)] = static_cast<int32_t>(i * elements_per_list);
     }
-    rmm::device_buffer offsets_buf(
-      host_offsets.data(), host_offsets.size() * sizeof(int32_t), stream);
+    auto offsets_buf =
+      test::copy_column_data(host_offsets.data(), host_offsets.size() * sizeof(int32_t), stream);
     auto offsets_col =
       std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                      static_cast<cudf::size_type>(host_offsets.size()),

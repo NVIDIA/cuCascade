@@ -109,6 +109,10 @@ otherwise report an error (`SkipWithError`) without running:
 - **BM_RawPeerCopy**: peer-copies the same number of bytes on one stream, as a lower bound for the
   converter
 
+### Pinned Host Pool Benchmarks
+
+Located in `benchmark_pinned_host_pool.cpp` and measuring `pinned_host_pool_memory_resource`; cases report an error (`SkipWithError`) without aborting the suite if device 0 or a HostNuma pool is unavailable. Its cases and the baselines to compare them with are described in the "Benchmark" part of the "Pinned Host Pool" section of `docs/memory-management.md`.
+
 ## Standalone Parquet Benchmarks
 
 These are command-line programs, not Google Benchmark executables. Each prints its usage when run

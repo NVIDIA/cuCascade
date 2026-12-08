@@ -28,7 +28,10 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Stream-Ordering and Host-Access Contract](#stream-ordering-and-host-access-contract)
   - [Errors](#errors)
   - [Lifetime](#lifetime)
+  - [Concurrency and Placement Checks](#concurrency-and-placement-checks)
   - [Guarantees](#guarantees)
+  - [Use as cudf's Pinned Provider](#use-as-cudfs-pinned-provider)
+  - [Benchmark](#benchmark)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -474,6 +477,16 @@ The exception type is chosen from the CUDA status code, never from the message. 
 - Creating the private stream initializes the primary context of its device, and that context stays alive after the last handle is destroyed.
 - Do not keep handles in static storage, and do not destroy a handle after the CUDA runtime has shut down.
 
+### Concurrency and Placement Checks
+
+The `[pinned_host_pool]` tests in `test/memory/test_pinned_host_pool_memory_resource.cpp` check thread safety and NUMA placement through the public API only:
+
+- **Concurrency:** several threads, each with its own copy of the handle, run a fixed number of mixed-size allocations on their own stream, on one stream shared by all threads, and through `allocate_sync`. Allocations stay live across iterations. The test checks for overlapping address ranges before accessing each allocation, checks data integrity with a host -> device -> host trip, and verifies that caller-accounted `allocated_bytes()` stays between each worker's own live bytes and `max_pool_bytes()` while reading the driver's stream-ordered `used_bytes()` and OS-retained `reserved_bytes()`. Once every stream is drained, `allocated_bytes()` and `used_bytes()` are 0. A companion `[stress]` test contends directly at `max_pool_bytes()` with mixed sync and stream-ordered allocations.
+- **Cold growth:** workers rendezvous after setting up their streams and scratch buffers before making their first allocation on the empty pool, and a second rendezvous keeps those allocations live together.
+- **NUMA placement** (`[.numa-placement]`, hidden and run by hand): on a machine with two or more process-usable host NUMA nodes — hardware host-backing NUMA nodes (`has_memory` intersected with `has_cpu`, excluding CPU-less GPU HBM and CXL device-memory nodes) intersected with `Mems_allowed_list` — a pool is created on each node, every page of an allocation is written, and the kernel is asked through `move_pages` which node holds each spanned page; all must be on the configured node. Because placement on `numa_node` is requested rather than guaranteed by CUDA, a failure on a multi-socket host may surface a driver finding. It skips when fewer than two such nodes exist, or when the kernel refuses `move_pages` (`EPERM` under a seccomp profile, `ENOSYS` without NUMA support). The helper in `test/utils/numa_test_utils.hpp` makes the raw system call, so the tests need no libnuma.
+
+The test helpers bound their own waits, including the start gate and cold-growth rendezvous. Run the concurrency cases through `cucascade_pinned_host_pool_concurrency`. Its 120-second CTest timeout is the backstop for stalls in CUDA calls, worker joins, or the Catch2 listener's device synchronization after a test case.
+
 ### Guarantees
 
 - **Promised:** page-locked; host-accessible; accessible from each configured device at the same address; allocated by CUDA from a stream-ordered pool.
@@ -481,6 +494,29 @@ The exception type is chosen from the CUDA status code, never from the message. 
 - **Never promised:** registered with `cudaHostRegister`; managed; access from unconfigured devices; any particular `cudaPointerGetAttributes` type; zero-filled memory; IPC export.
 
 Every GPU visible at construction is a configured device.
+
+### Use as cudf's Pinned Provider
+
+The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it.
+
+```cpp
+struct scoped_cudf_pinned_provider {
+  rmm::host_device_async_resource_ref previous;
+  explicit scoped_cudf_pinned_provider(rmm::host_device_async_resource_ref mr)
+    : previous(cudf::set_pinned_memory_resource(mr)) {}
+  ~scoped_cudf_pinned_provider() { cudf::set_pinned_memory_resource(previous); }
+  scoped_cudf_pinned_provider(scoped_cudf_pinned_provider const&)            = delete;
+  scoped_cudf_pinned_provider& operator=(scoped_cudf_pinned_provider const&) = delete;
+};
+
+pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/4ull << 30};
+{
+  scoped_cudf_pinned_provider const installed{pool};  // restored before `pool` is destroyed, even on throw
+  // ... cudf work ...
+}
+```
+
+Unlike `small_pinned_host_memory_resource`, which sends requests above 8 KiB to `cudaHostAlloc`, the pool serves cudf's pinned requests up to `max_pool_bytes`; every live allocation counts against that limit and exceeding it throws `rmm::out_of_memory`. Because raising `cudf::set_allocate_host_as_pinned_threshold` routes larger cudf host vectors into the same pool, the threshold and `max_pool_bytes` must be sized together.
 
 ### Design Notes
 
@@ -491,6 +527,31 @@ Every GPU visible at construction is a configured device.
 - Kept from CCCL and RMM: an unlimited default release threshold and access for every visible device.
 - The pre-grow runs on the private stream rather than through `allocate_sync`, so it never touches `allocated_bytes()` and a failure is a construction error (`cucascade::cuda_error`), not an allocation error.
 - Destruction does not synchronize the device. CUDA defers reclaiming a pool that still has outstanding allocations or queued frees.
+
+### Benchmark
+
+`benchmark/benchmark_pinned_host_pool.cpp` in `cucascade_benchmarks` measures the resource on NUMA node 0 and device 0. A cycle is cudf's pattern for a pinned buffer: `allocate(stream)`, synchronize the stream, write one byte from the host, `deallocate(stream)`.
+
+| Benchmark | Measures |
+|---|---|
+| `BM_PoolWarmCycle` | One cycle on one thread, 64 B to 256 MiB, on a pool that already holds the size. |
+| `BM_PoolWarmCycleThreads` | 4 KiB cycles at 1, 2, 8 and 32 threads, one stream per thread, in batches of at least 256 cycles per thread. 4 KiB is the size the baseline was taken at; a warm cycle's time does not depend on its size (see `BM_PoolWarmCycle`), so one size shows how the threads contend. The `Time` column is the wall time of one batch, `us_per_cycle` is the mean wall time one thread spends per cycle, and `cycles_per_s` is the aggregate throughput across all threads (both counters come from the same total time and cycle count). |
+| `BM_PoolFirstAllocation` | One allocation from a new, empty pool, 16 MiB and 256 MiB. As in the baseline, the time covers `allocate(stream)` (where the driver grows, faults and zeroes the backing pages), the synchronize and the one-byte host write; creating the pool and the free are not timed. |
+| `BM_PoolColdGrowth` | Eight ready threads at once each make one allocation from a new, empty pool; the argument is the total over all threads (16 MiB and 256 MiB). The time runs until every thread has synchronized and written its allocation; pool creation and frees are not timed. No baseline exists for this case. |
+| `BM_PoolCopy/h2d`, `BM_PoolCopy/d2h` | `cudaMemcpyAsync` plus stream synchronize for 256 MiB between already-allocated pool memory and device memory after an untimed warm-up copy, reported in the `GB_per_s` counter (10^9 bytes per second). Allocation and free are outside the timed loop, so this reports platform transfer bandwidth over pool memory rather than pool work. |
+
+```bash
+./build/release/benchmark/cucascade_benchmarks --benchmark_filter=BM_Pool
+```
+
+Performance is reported, not enforced. The baselines below were taken from a raw HostNuma `cudaMemPool_t` on two sm_120 GPUs:
+
+| Case | Baseline |
+|---|---|
+| Warm cycle, any size, 1 thread | ~0.9 us |
+| Warm cycle, 8 threads / 32 threads | ~20 us / ~140 us per thread |
+| First allocation, 16 MiB / 256 MiB | ~3 ms / ~23 ms |
+| H2D and D2H copy, 256 MiB | ~57 GB/s |
 
 ---
 
