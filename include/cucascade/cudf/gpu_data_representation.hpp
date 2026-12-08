@@ -42,18 +42,18 @@ namespace cucascade {
  * directly passed to cuDF APIs for processing without any additional copying while the underlying
  * memory is still owned/tracked by our memory allocator.
  *
- * The constructors, make_written_on(), and record_writer_event() record a writer event (see
- * get_writer_event()) on the stream that last wrote the table. A constructor given a null writer
- * stream handle records none because the writer is unknown, and until record_writer_event() is
- * called, wait_for_writer() synchronizes the whole device returned by get_device_id(). Every reader
- * in this class and in the converters registered by register_builtin_converters() calls
- * wait_for_writer() before reading, so they all synchronize the device with an unknown writer. That
- * synchronization waits for all work on the device, including unrelated work and work that itself
- * waits on the calling thread, so a caller holding up such work deadlocks. Callers should therefore
- * pass the actual writer stream, which avoids both the stall and the hang, and pass the legacy
- * default stream (`cudaStreamLegacy`) only when the writes really were enqueued on it: an event
- * recorded there does not cover work on *non-blocking* streams, and it makes every later reader
- * wait for all work on the *blocking* streams of that device.
+ * The constructors, make_written_on(), copy_written_on(), and record_writer_event() record a
+ * writer event (see get_writer_event()) on the stream that last wrote the table. A constructor
+ * given a null writer stream handle records none because the writer is unknown, and until
+ * record_writer_event() is called, wait_for_writer() synchronizes the whole device returned by
+ * get_device_id(). Every reader in this class and in the converters registered by
+ * register_builtin_converters() calls wait_for_writer() before reading, so they all synchronize the
+ * device with an unknown writer. That synchronization waits for all work on the device, including
+ * unrelated work and work that itself waits on the calling thread, so a caller holding up such work
+ * deadlocks. Callers should therefore pass the actual writer stream, which avoids both the stall
+ * and the hang, and pass the legacy default stream (`cudaStreamLegacy`) only when the writes really
+ * were enqueued on it: an event recorded there does not cover work on *non-blocking* streams, and
+ * it makes every later reader wait for all work on the *blocking* streams of that device.
  *
  * Except for the reader stream of wait_for_writer(), every stream that a member function records
  * an event on, waits on, copies on, or binds buffers to must belong to the device returned by
@@ -129,6 +129,22 @@ class gpu_table_representation : public idata_representation {
     std::unique_ptr<cudf::table>&& table,
     cucascade::memory::memory_space& memory_space,
     ::cuda::stream_ref writer_stream);
+
+  /**
+   * @brief Deep-copy @p view with @p memory_space's default allocator and record its writer.
+   *
+   * The view must reside on the target device and be ready to read on @p stream.
+   */
+  [[nodiscard]] static std::unique_ptr<gpu_table_representation> copy_written_on(
+    cudf::table_view const& view,
+    cucascade::memory::memory_space& memory_space,
+    ::cuda::stream_ref stream);
+
+  /// True when this representation still owns the table made by copy_written_on().
+  [[nodiscard]] bool owns_default_allocator_copy() const noexcept
+  {
+    return _default_allocator_copy;
+  }
 
   /**
    * @brief Destructor — destroys the writer-event if one was recorded.
@@ -360,6 +376,7 @@ class gpu_table_representation : public idata_representation {
   /// Event recorded on the most recent writer stream and created on the device returned by
   /// get_device_id(); null while the writer is unknown.
   cudaEvent_t _writer_event{nullptr};
+  bool _default_allocator_copy{false};
 };
 
 template <typename Owner>

@@ -567,6 +567,21 @@ TEST_CASE("column allocation sizes are available only while the representation o
   CHECK_FALSE(owned_rep.get_column_alloc_size(0).has_value());
 }
 
+TEST_CASE("default-allocator copy provenance belongs to the copied table",
+          "[release_table][column_alloc_size]")
+{
+  auto const stream = shared_stream();
+  auto table        = make_patterned_table(stream);
+  auto copy = gpu_table_representation::copy_written_on(table->view(), *shared_gpu_space(), stream);
+  REQUIRE(copy->owns_default_allocator_copy());
+  CHECK(copy->get_table_view().column(0).head() != table->view().column(0).head());
+  CHECK(copy->get_size_in_bytes() == table->alloc_size());
+  auto clone = copy->clone(stream);
+  CHECK_FALSE(clone->cast<gpu_table_representation>().owns_default_allocator_copy());
+  REQUIRE(copy->release_table(stream));
+  CHECK_FALSE(copy->owns_default_allocator_copy());
+}
+
 TEST_CASE("release_table rebinds owned-table buffers to the release stream",
           "[release_table][stream]")
 {
