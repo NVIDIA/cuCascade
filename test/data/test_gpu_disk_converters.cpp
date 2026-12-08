@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "utils/column_buffer.hpp"
 #include "utils/cuda_test_utils.hpp"
 #include "utils/cudf_test_utils.hpp"
 #include "utils/disk_test_utils.hpp"
@@ -403,7 +404,7 @@ TEST_CASE("gpu disk round-trip string column", "[disk][gpu-converter][string]")
   }
 
   // Create device buffers
-  rmm::device_buffer dev_chars(host_chars.data(), host_chars.size(), shared_stream());
+  auto dev_chars   = test::copy_column_data(host_chars.data(), host_chars.size(), shared_stream());
   auto offsets_col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                                num_strings + 1,
                                                cudf::mask_state::UNALLOCATED,
@@ -418,7 +419,7 @@ TEST_CASE("gpu disk round-trip string column", "[disk][gpu-converter][string]")
   auto str_col =
     cudf::make_strings_column(num_strings,
                               std::move(offsets_col),
-                              std::move(dev_chars),
+                              cudf_compat::into_chars_buffer(std::move(dev_chars)),
                               0,
                               cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -462,7 +463,7 @@ TEST_CASE("gpu disk round-trip string column with nulls", "[disk][gpu-converter]
     host_chars.insert(host_chars.end(), s.begin(), s.end());
   }
 
-  rmm::device_buffer dev_chars(host_chars.data(), host_chars.size(), shared_stream());
+  auto dev_chars   = test::copy_column_data(host_chars.data(), host_chars.size(), shared_stream());
   auto offsets_col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                                num_strings + 1,
                                                cudf::mask_state::UNALLOCATED,
@@ -482,8 +483,11 @@ TEST_CASE("gpu disk round-trip string column with nulls", "[disk][gpu-converter]
   auto dev_mask = test::make_null_mask_from_host(num_strings, host_mask, shared_stream());
   shared_stream().sync();
 
-  auto str_col = cudf::make_strings_column(
-    num_strings, std::move(offsets_col), std::move(dev_chars), 2, std::move(dev_mask));
+  auto str_col = cudf::make_strings_column(num_strings,
+                                           std::move(offsets_col),
+                                           cudf_compat::into_chars_buffer(std::move(dev_chars)),
+                                           2,
+                                           std::move(dev_mask));
 
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(std::move(str_col));

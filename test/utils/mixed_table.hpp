@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "column_buffer.hpp"
+
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/default_stream.hpp>
 
@@ -57,7 +59,7 @@ inline std::unique_ptr<cudf::column> widen_string_offsets(std::unique_ptr<cudf::
 
   return cudf::make_strings_column(rows,
                                    std::move(offsets),
-                                   std::move(*contents.data),
+                                   cudf_compat::into_chars_buffer(std::move(*contents.data)),
                                    null_count,
                                    std::move(*contents.null_mask));
 }

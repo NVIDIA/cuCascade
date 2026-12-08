@@ -760,7 +760,7 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
     auto offsets_col =
       reconstruct_column_p2p_async(src.child(0), src_device, dst_device, stream, mr);
 
-    rmm::device_buffer chars_buf{};
+    auto chars_buf = cudf_compat::make_data_buffer(0, stream, mr);
     if (src.size() > 0 && src.data<char>() != nullptr) {
       // Read total chars size from offsets[size-1]. Reading from the *source* column
       // here is unsafe: cudf::strings_column_view::chars_size() ultimately calls
@@ -794,16 +794,20 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
       }
       if (chars_bytes > 0) {
         const auto data_size_in_bytes = static_cast<std::size_t>(chars_bytes);
-        chars_buf = peer_copy_into_async(rmm::device_buffer(data_size_in_bytes, stream, mr),
-                                         src.data<char>(),
-                                         src_device,
-                                         data_size_in_bytes,
-                                         dst_device,
-                                         stream);
+        chars_buf =
+          peer_copy_into_async(cudf_compat::make_data_buffer(data_size_in_bytes, stream, mr),
+                               src.data<char>(),
+                               src_device,
+                               data_size_in_bytes,
+                               dst_device,
+                               stream);
       }
     }
-    return cudf::make_strings_column(
-      src.size(), std::move(offsets_col), std::move(chars_buf), null_count, std::move(null_mask));
+    return cudf::make_strings_column(src.size(),
+                                     std::move(offsets_col),
+                                     cudf_compat::into_chars_buffer(std::move(chars_buf)),
+                                     null_count,
+                                     std::move(null_mask));
   }
 
   if (src.type().id() == cudf::type_id::LIST) {
@@ -831,7 +835,7 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
     // our peer-copied null masks are already consistent (mirrors reconstruct_column()).
     return std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::STRUCT},
                                           src.size(),
-                                          rmm::device_buffer{},
+                                          cudf_compat::make_data_buffer(0, stream, mr),
                                           std::move(null_mask),
                                           null_count,
                                           std::move(fields));
@@ -853,10 +857,10 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
   }
 
   // Fixed-width / fixed-point — single flat data buffer.
-  rmm::device_buffer data_buf{};
+  auto data_buf = cudf_compat::make_data_buffer(0, stream, mr);
   if (src.size() > 0 && src.head() != nullptr) {
     auto const data_size = static_cast<std::size_t>(src.size()) * cudf::size_of(src.type());
-    data_buf             = peer_copy_into_async(rmm::device_buffer(data_size, stream, mr),
+    data_buf = peer_copy_into_async(cudf_compat::make_data_buffer(data_size, stream, mr),
                                     src.head(),
                                     src_device,
                                     data_size,
@@ -965,7 +969,7 @@ std::unique_ptr<idata_representation> convert_gpu_to_gpu(
  * batch.flush(). The buffer must remain alive until flush() completes (it will, since it is
  * owned by the column tree being assembled in the caller).
  */
-static rmm::device_buffer alloc_and_schedule_h2d(
+static cudf_compat::data_buffer alloc_and_schedule_h2d(
   memory::fixed_size_host_memory_resource::multiple_blocks_allocation& alloc,
   std::size_t alloc_offset,
   std::size_t size,
@@ -973,10 +977,10 @@ static rmm::device_buffer alloc_and_schedule_h2d(
   rmm::device_async_resource_ref mr,
   BatchCopyAccumulator& batch)
 {
-  rmm::device_buffer buf;
+  auto buf = cudf_compat::make_data_buffer(0, stream, mr);
   {
     nvtx_scope alloc_range{"convert:host_to_gpu:device_alloc"};
-    buf = rmm::device_buffer(size, stream, mr);
+    buf = cudf_compat::make_data_buffer(size, stream, mr);
   }
   if (size == 0) { return buf; }
   if (alloc.size() == 0) {
@@ -995,7 +999,9 @@ static rmm::device_buffer alloc_and_schedule_h2d(
     std::size_t bytes_to_copy  = std::min(remaining, space_in_block);
 
     auto block = alloc.at(block_idx);
-    batch.add(static_cast<uint8_t*>(buf.data()) + dst_off, block.data() + block_off, bytes_to_copy);
+    batch.add(static_cast<uint8_t*>(static_cast<void*>(buf.data())) + dst_off,
+              block.data() + block_off,
+              bytes_to_copy);
     dst_off += bytes_to_copy;
     block_off += bytes_to_copy;
     if (block_off == block_size) {
@@ -1105,9 +1111,10 @@ static std::unique_ptr<cudf::column> reconstruct_column(
     return cudf::make_strings_column(
       meta.num_rows,
       std::move(offsets_col),
-      meta.has_data && meta.data_size > 0
-        ? alloc_and_schedule_h2d(alloc, meta.data_offset, meta.data_size, stream, mr, batch)
-        : rmm::device_buffer{},
+      cudf_compat::into_chars_buffer(
+        meta.has_data && meta.data_size > 0
+          ? alloc_and_schedule_h2d(alloc, meta.data_offset, meta.data_size, stream, mr, batch)
+          : cudf_compat::make_data_buffer(0, stream, mr)),
       null_count,
       std::move(null_mask));
   }
@@ -1129,7 +1136,7 @@ static std::unique_ptr<cudf::column> reconstruct_column(
     children.push_back(reconstruct_column(meta.children[1], alloc, stream, mr, batch));
     return std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::LIST},
                                           meta.num_rows,
-                                          rmm::device_buffer{},
+                                          cudf_compat::make_data_buffer(0, stream, mr),
                                           std::move(null_mask),
                                           null_count,
                                           std::move(children));
@@ -1145,7 +1152,7 @@ static std::unique_ptr<cudf::column> reconstruct_column(
     // kernel launch — our serialized data already has consistent null masks.
     return std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::STRUCT},
                                           meta.num_rows,
-                                          rmm::device_buffer{},
+                                          cudf_compat::make_data_buffer(0, stream, mr),
                                           std::move(null_mask),
                                           null_count,
                                           std::move(fields));
@@ -1173,7 +1180,7 @@ static std::unique_ptr<cudf::column> reconstruct_column(
     meta.num_rows,
     meta.has_data && meta.data_size > 0
       ? alloc_and_schedule_h2d(alloc, meta.data_offset, meta.data_size, stream, mr, batch)
-      : rmm::device_buffer{},
+      : cudf_compat::make_data_buffer(0, stream, mr),
     std::move(null_mask),
     null_count);
 }
@@ -1741,10 +1748,13 @@ static std::unique_ptr<idata_representation> convert_gpu_to_disk(
  * Only the buffers the column's type is rebuilt from are allocated (see allocate_disk_column).
  */
 struct disk_column_buffers {
-  explicit disk_column_buffers(cudf_compat::null_mask_buffer mask) : null_mask(std::move(mask)) {}
+  disk_column_buffers(cudf_compat::null_mask_buffer mask, cudf_compat::data_buffer buffer)
+    : null_mask(std::move(mask)), data(std::move(buffer))
+  {
+  }
 
   cudf_compat::null_mask_buffer null_mask;
-  rmm::device_buffer data{};
+  cudf_compat::data_buffer data;
   std::vector<disk_column_buffers> children{};
 };
 
@@ -1811,7 +1821,8 @@ static disk_column_buffers allocate_disk_column(const memory::column_metadata& m
   disk_column_buffers buffers{
     meta.has_null_mask
       ? cudf::create_null_mask(meta.num_rows, cudf::mask_state::UNINITIALIZED, stream, mr)
-      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr)};
+      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf_compat::make_data_buffer(0, stream, mr)};
   if (meta.has_null_mask) {
     auto const bytes =
       std::min(cudf_compat::get_null_mask_size_bytes(buffers.null_mask), meta.null_mask_size);
@@ -1822,9 +1833,10 @@ static disk_column_buffers allocate_disk_column(const memory::column_metadata& m
     }
   }
   if (reads_data_buffer(meta)) {
-    buffers.data = rmm::device_buffer(meta.data_size, stream, mr);
-    slices.emplace_back(
-      meta.data_offset, meta.data_size, static_cast<std::uint8_t*>(buffers.data.data()));
+    buffers.data = cudf_compat::make_data_buffer(meta.data_size, stream, mr);
+    slices.emplace_back(meta.data_offset,
+                        meta.data_size,
+                        static_cast<std::uint8_t*>(static_cast<void*>(buffers.data.data())));
   }
   auto const children = used_child_count(meta);
   buffers.children.reserve(children);
@@ -1856,7 +1868,7 @@ static std::unique_ptr<cudf::column> assemble_disk_column(const memory::column_m
     auto offsets_col = assemble_disk_column(meta.children[0], buffers.children[0], stream, mr);
     return cudf::make_strings_column(meta.num_rows,
                                      std::move(offsets_col),
-                                     std::move(buffers.data),
+                                     cudf_compat::into_chars_buffer(std::move(buffers.data)),
                                      null_count,
                                      std::move(buffers.null_mask));
   }
@@ -1872,7 +1884,7 @@ static std::unique_ptr<cudf::column> assemble_disk_column(const memory::column_m
     children.push_back(assemble_disk_column(meta.children[1], buffers.children[1], stream, mr));
     return std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::LIST},
                                           meta.num_rows,
-                                          rmm::device_buffer{},
+                                          cudf_compat::make_data_buffer(0, stream, mr),
                                           std::move(buffers.null_mask),
                                           null_count,
                                           std::move(children));
@@ -1886,7 +1898,7 @@ static std::unique_ptr<cudf::column> assemble_disk_column(const memory::column_m
     }
     return std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::STRUCT},
                                           meta.num_rows,
-                                          rmm::device_buffer{},
+                                          cudf_compat::make_data_buffer(0, stream, mr),
                                           std::move(buffers.null_mask),
                                           null_count,
                                           std::move(fields));
