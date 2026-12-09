@@ -47,14 +47,19 @@ namespace memory {
  *   is. Charges are bounded by the capacity (the pool's @c max_pool_bytes()), not by @p mem_limit.
  * - A reservation need not outlive the bytes charged under it. Releasing it credits only its unused
  *   part; the rest stays charged until it is credited with a null arena.
- * - After every credit (@c credit() and the release of a reservation), the ledger posts to its
- *   @c notification_channel, if it has one, after releasing its lock, so the receiver may call back
- *   into the ledger.
+ * - After every credit (@c credit(), the release of a reservation, and @c shrink_to_fit() when it
+ *   releases unused bytes), the ledger posts to its @c notification_channel, if it has one, after
+ *   releasing its lock, so the receiver may call back into the ledger. While any reservation is
+ *   live (including size-0 arenas) or any bytes are counted, the ledger keeps an active notifier on
+ *   the channel; once both reach 0, it releases that notifier so
+ *   @c notification_channel::scoped_waiter::wait() returns
+ *   @c notification_channel::wait_status::IDLE.
  *
  * Each arena holds a copy of the @c host_reservation_ledger handle, so the ledger outlives its
  * arenas, and the ledger holds a copy of the pool handle. A moved-from handle may only be assigned
- * to or destroyed. Every member is thread-safe; an arena, like any object, must not be resized by
- * one thread while another uses it.
+ * to or destroyed. Reserving, charging, crediting and reading the counters are thread-safe across
+ * handle copies or on a single handle that is not concurrently moved from, assigned to or
+ * destroyed; an arena, like any object, must not be resized by one thread while another uses it.
  */
 class host_reservation_ledger {
  public:
@@ -76,7 +81,9 @@ class host_reservation_ledger {
    *
    * @param bytes The bytes to reserve; 0 gives a size-0 arena.
    * @param on_release Posted once when the returned arena is destroyed, or null for none.
-   * @return An arena of @p bytes, or null if the counter has too little room under @p mem_limit.
+   * @return An arena reserving @p bytes in the ledger (@c reserved_arena::size() saturates at
+   *         @c INT64_MAX if @p bytes exceeds it), or null if the counter has too little room under
+   *         @p mem_limit.
    * @throws cucascade::logic_error if @p bytes alone is above @p mem_limit.
    * @throws std::bad_alloc if the arena cannot be allocated; nothing stays reserved.
    */
@@ -88,7 +95,9 @@ class host_reservation_ledger {
    *
    * @param bytes The most bytes to reserve.
    * @param on_release Posted once when the returned arena is destroyed, or null for none.
-   * @return An arena, never null; its size may be 0.
+   * @return An arena, never null; its size may be 0 (including when the counter is at or above
+   *         @p mem_limit), and @c reserved_arena::size() saturates at @c INT64_MAX if the granted
+   *         bytes exceed it.
    * @throws std::bad_alloc if the arena cannot be allocated; nothing stays reserved.
    */
   [[nodiscard]] std::unique_ptr<reserved_arena> reserve_upto(

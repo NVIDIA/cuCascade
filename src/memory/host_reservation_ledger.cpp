@@ -35,8 +35,10 @@ namespace memory {
 
 namespace {
 
-/// The largest byte count @c reserved_arena::size() [int64_t] can represent; larger reservations
-/// stay exact in the ledger and saturate @c size() here rather than wrapping negative.
+/**
+ * @brief The largest byte count @c reserved_arena::size() [int64_t] can represent; larger
+ * reservations stay exact in the ledger and saturate @c size() here rather than wrapping negative.
+ */
 [[nodiscard]] constexpr std::int64_t clamp_arena_size(std::size_t bytes) noexcept
 {
   constexpr auto max_i64 = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
@@ -159,7 +161,7 @@ class host_reservation_ledger::impl : public std::enable_shared_from_this<impl> 
    * returns the decrease.
    */
   template <typename Compute>
-  void lower(Compute&& compute) noexcept;
+  void apply_decrease(Compute&& compute) noexcept;
 
   pinned_host_pool_memory_resource _pool;
   std::size_t const _capacity;
@@ -167,12 +169,13 @@ class host_reservation_ledger::impl : public std::enable_shared_from_this<impl> 
   std::shared_ptr<notification_channel> const _channel;
 
   mutable std::mutex _mutex;
-  std::optional<event_notifier> _active_notifier;
+  std::optional<event_notifier> _active_notifier;  ///< Keeps @c _channel non-IDLE while non-empty.
   std::size_t _counted_bytes{
     0};  ///< The total number of bytes counted (reserved + charged[unreserved])
   std::size_t _reserved_bytes{0};       ///< The total number of bytes reserved.
   std::size_t _active_reservations{0};  ///< The number of active reservations (arenas).
 };
+
 //===----------------------------------------------------------------------===//
 // host_reservation_ledger::impl::arena <reserved_arena>
 //===----------------------------------------------------------------------===//
@@ -360,13 +363,14 @@ void host_reservation_ledger::impl::credit(std::size_t bytes, reserved_arena* re
   arena* const target = own_arena(reservation);
   assert((reservation == nullptr || target != nullptr) &&
          "host_reservation_ledger: the arena was not reserved from this ledger");
-  lower([bytes, target]() noexcept {
+  apply_decrease([bytes, target]() noexcept {
     return decrease{target != nullptr ? target->remove_charge(bytes) : bytes};
   });
 }
 
 bool host_reservation_ledger::impl::grow(arena& target, std::size_t additional_bytes)
 {
+  CUCASCADE_FUNC_RANGE();
   if (additional_bytes == 0) { return true; }
   std::scoped_lock lock(_mutex);
   if (additional_bytes > _mem_limit - target.reserved_bytes()) { return false; }
@@ -381,16 +385,18 @@ bool host_reservation_ledger::impl::grow(arena& target, std::size_t additional_b
 
 void host_reservation_ledger::impl::shrink(arena& target) noexcept
 {
-  lower([&target]() noexcept {
+  CUCASCADE_FUNC_RANGE();
+  apply_decrease([&target]() noexcept {
     auto const freed = target.shrink_to_charged();
-    return decrease{freed, freed, 0, false};
+    return decrease{freed, freed, 0, freed > 0};
   });
 }
 
 void host_reservation_ledger::impl::release(arena& target) noexcept
 {
+  CUCASCADE_FUNC_RANGE();
   // Bytes still charged under the arena stay counted until they are credited without it.
-  lower(
+  apply_decrease(
     [&target]() noexcept { return decrease{target.unused_bytes(), target.reserved_bytes(), 1}; });
 }
 
@@ -410,7 +416,7 @@ host_reservation_ledger::impl::arena* host_reservation_ledger::impl::own_arena(
 }
 
 template <typename Compute>
-void host_reservation_ledger::impl::lower(Compute&& compute) noexcept
+void host_reservation_ledger::impl::apply_decrease(Compute&& compute) noexcept
 {
   static_assert(std::is_nothrow_invocable_r_v<decrease, Compute>);
   std::optional<event_notifier> to_post;

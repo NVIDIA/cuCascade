@@ -486,7 +486,7 @@ Every GPU visible at construction is a configured device.
 | `mem_limit` | `std::size_t` | From 1 to the capacity; otherwise `cucascade::logic_error`. Bounds reservations. |
 | `channel` | `std::shared_ptr<notification_channel>` | Optional. Posted to after every credit (see [Notification](#notification)). |
 
-The ledger is a copyable handle: copies share one counter. Every arena holds a copy, so the ledger outlives its arenas, and the ledger holds a copy of the pool handle. Every member is thread-safe.
+The ledger is a copyable handle: copies share one counter. Every arena holds a copy, so the ledger outlives its arenas, and the ledger holds a copy of the pool handle. Reserving, charging, crediting and reading the counters are thread-safe across copies or on a single handle that is not concurrently moved from, assigned to or destroyed.
 
 ### What a Reservation Promises
 
@@ -508,9 +508,9 @@ There are no peak getters. `get_available_memory()` drops when a contiguous pool
 ### Reserving
 
 - `reserve(bytes, on_release = nullptr)` returns a `reserved_arena` of `bytes` if they fit under `mem_limit` now, null if they do not, and throws `cucascade::logic_error` if `bytes` alone is above `mem_limit`. Zero bytes gives a size-0 arena.
-- `reserve_upto(bytes, on_release = nullptr)` reserves the smaller of `bytes` and (`mem_limit` - counter). It never returns null and never throws for size; the arena may have size 0.
+- `reserve_upto(bytes, on_release = nullptr)` reserves the smaller of `bytes` and `max(mem_limit - counter, 0)` (0 when charges have raised the counter to or above `mem_limit`). It never returns null and never throws for size; the arena may have size 0.
 - Size-0 arenas count as active reservations. `on_release` is an `event_notifier` posted once when the arena is destroyed, after the ledger has released the reservation. A refused reservation does not post it.
-- Arenas implement `reserved_arena`. `grow_by` is admitted against `mem_limit` and returns `false` when it does not fit; `shrink_to_fit` shrinks the arena to the bytes charged under it.
+- Arenas implement `reserved_arena`. `grow_by` is admitted against `mem_limit` (requiring both the grown reservation and the resulting counter to stay within `mem_limit`) and returns `false` when it does not fit; `shrink_to_fit` shrinks the arena down to the bytes charged under it, or leaves its size unchanged when charged bytes already meet or exceed the reservation.
 
 ### Charging and Crediting
 
@@ -524,7 +524,7 @@ There are no peak getters. `get_available_memory()` drops when a contiguous pool
 
 ### Notification
 
-After every credit -- `credit` and the release of a reservation -- the ledger posts to its channel after releasing its lock, so a receiver woken by it may call back into the ledger.
+After every credit -- `credit`, the release of a reservation, and `shrink_to_fit` when it releases unused bytes -- the ledger posts to its channel after releasing its lock, so a receiver woken by it may call back into the ledger. While at least one reservation is live (including size-0 arenas) or the counter is non-zero, the ledger keeps an active notifier on the channel; once both reach 0, it releases that notifier so `notification_channel::scoped_waiter::wait()` returns `IDLE`.
 
 ---
 

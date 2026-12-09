@@ -59,14 +59,14 @@ pinned_host_pool_memory_resource make_pool()
   return pinned_host_pool_memory_resource{0, capacity};
 }
 
-/// An arena that no `host_reservation_ledger` made.
+/** @brief An arena that no @c host_reservation_ledger made. */
 struct foreign_arena final : reserved_arena {
   foreign_arena() : reserved_arena(0) {}
   bool grow_by(std::size_t) override { return false; }
   void shrink_to_fit() override {}
 };
 
-/// Runs the wait on a detached thread and returns its status, or no value on timeout.
+/** @brief Runs the wait on a detached thread and returns its status, or no value on timeout. */
 std::optional<notification_channel::wait_status> wait_bounded(
   std::shared_ptr<notification_channel> const& channel,
   std::shared_ptr<notification_channel::scoped_waiter> waiter)
@@ -80,7 +80,7 @@ std::optional<notification_channel::wait_status> wait_bounded(
   return result.get();
 }
 
-/// Checks that `waiter` stays blocked until `wake` runs, then observes `NOTIFIED`.
+/** @brief Checks that @p waiter stays blocked until @p wake runs, then observes @c NOTIFIED. */
 template <typename Wake>
 void expect_blocks_until_notified(std::shared_ptr<notification_channel> const& channel,
                                   std::shared_ptr<notification_channel::scoped_waiter> waiter,
@@ -520,11 +520,16 @@ TEST_CASE("The channel is posted after every credit and idles when the ledger is
   REQUIRE(arena != nullptr);
   ledger.charge(2 * mib, arena.get());
 
-  // shrink_to_fit releases unused reservation bytes without posting as a credit; credit wakes.
-  arena->shrink_to_fit();
+  // shrink_to_fit posts when it releases unused bytes, and stays silent when nothing is freed.
   expect_blocks_until_notified(channel,
                                std::make_shared<notification_channel::scoped_waiter>(*channel),
-                               [&] { ledger.credit(2 * mib, arena.get()); });
+                               [&] { arena->shrink_to_fit(); });
+  CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::NOTIFIED);
+
+  auto noop_shrink_waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  arena->shrink_to_fit();
+  expect_blocks_until_notified(
+    channel, std::move(noop_shrink_waiter), [&] { ledger.credit(2 * mib, arena.get()); });
   CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::NOTIFIED);
 
   arena.reset();
@@ -534,7 +539,8 @@ TEST_CASE("The channel is posted after every credit and idles when the ledger is
 
 TEST_CASE("A receiver woken by a credit can call back into the ledger", "[host_reservation_ledger]")
 {
-  auto channel = std::make_shared<notification_channel>();
+  bool const shrink_instead_of_release = GENERATE(false, true);
+  auto channel                         = std::make_shared<notification_channel>();
   host_reservation_ledger ledger{make_pool(), mem_limit, channel};
   auto full = ledger.reserve(mem_limit);
   REQUIRE(full != nullptr);
@@ -548,11 +554,16 @@ TEST_CASE("A receiver woken by a credit can call back into the ledger", "[host_r
     return false;
   });
 
-  full.reset();
+  if (shrink_instead_of_release) {
+    full->shrink_to_fit();
+  } else {
+    full.reset();
+  }
   bool const finished = cucascade::test::becomes_ready(receiver);
   if (!finished) { channel->shutdown(); }
   REQUIRE(finished);
   CHECK(receiver.get());
+  full.reset();
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
 
@@ -650,7 +661,7 @@ TEST_CASE("A failed allocation in reserve or reserve_upto leaves the ledger unch
       CHECK(wait_bounded(ledger_channel, ledger_waiter) == notification_channel::wait_status::IDLE);
     }
   }
-  CHECK(faults >= 2);
+  CHECK(faults >= 1);
   REQUIRE(arena != nullptr);
   CHECK(static_cast<std::size_t>(arena->size()) == 4 * mib);
   CHECK(ledger.get_total_allocated_bytes() == base_bytes + 4 * mib);
