@@ -56,6 +56,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -2053,8 +2054,8 @@ void fs_cache::evict_loop(const std::stop_token& st)
 
     // When disposing on idle we reclaim everything; otherwise we only evict
     // under memory pressure and stop once enough chunks are free again.  Memory
-    // pressure is scored as outstanding (handed-out) chunks against the pool's
-    // aggregate reserved capacity.
+    // pressure is HOST usage over the eviction threshold while the cache holds
+    // more than its prefetching floor (buffer_pool::should_start_evicting).
     bool const should_evict =
       _cfg.dispose_on_idle || eviction_requested || _pool->should_start_evicting();
     if (!should_evict) {
@@ -2068,14 +2069,23 @@ void fs_cache::evict_loop(const std::stop_token& st)
     // its own threshold does not talk the evictor down to the smaller of the
     // two -- both reasons to free memory are still true.
     size_t need = 0;
+    // Reclaims past this many are pressure's, and pressure may take from each
+    // NUMA arena only what that arena holds above its floor (floor_allowance).
+    // Under dispose_on_idle everything goes, so nothing is floor-bounded.
+    size_t floor_unbounded = std::numeric_limits<size_t>::max();
     if (_cfg.dispose_on_idle) {
       need = std::numeric_limits<size_t>::max();
     } else {
       if (_pool->should_start_evicting()) {
-        need = std::max<size_t>(
-          1,
-          static_cast<size_t>(static_cast<double>(_pool->total_allocated_chunks()) *
-                              _cfg.eviction_batch_fraction));
+        // Pressure alone never takes the cache below its prefetching floor: the
+        // batch is a share of what the pool holds, capped at what it holds
+        // above the floor.  An explicit demand (below) is not capped -- it asks
+        // for room by name, typically so a new prefetch can recycle old chunks.
+        need = std::min(std::max<size_t>(
+                          1,
+                          static_cast<size_t>(static_cast<double>(_pool->total_allocated_chunks()) *
+                                              _cfg.eviction_batch_fraction)),
+                        _pool->chunks_above_floor());
       }
       // Rounded up: freeing whole chunks is the only granularity there is, so a
       // demand for part of one still costs the whole thing.  Without adding first,
@@ -2083,8 +2093,20 @@ void fs_cache::evict_loop(const std::stop_token& st)
       auto const chunk_bytes = std::max<size_t>(_pool->chunk_size(), 1);
       auto const demanded =
         requested_bytes / chunk_bytes + static_cast<size_t>(requested_bytes % chunk_bytes != 0);
-      need = std::max(need, demanded);
+      need            = std::max(need, demanded);
+      floor_unbounded = demanded;
     }
+    // Per-arena chunks pressure may still take, filled in on first use.
+    std::unordered_map<int, size_t> floor_allowance;
+    auto const take_floor_allowance = [&](int numa) {
+      auto [it, inserted] = floor_allowance.try_emplace(numa, 0);
+      if (inserted) {
+        it->second = _pool->releasable_bytes(numa) / std::max<size_t>(_pool->chunk_size(), 1);
+      }
+      if (it->second == 0) { return false; }
+      --it->second;
+      return true;
+    };
 
     for (auto& [_, buffers] : reclaim_by_numa) {
       buffers.clear();
@@ -2137,11 +2159,18 @@ void fs_cache::evict_loop(const std::stop_token& st)
             assert(restored && "only this claimant can move the chunk out of evicting");
             continue;
           }
+          // Read after the claim, so it is the node of the buffer just taken.
+          int const numa = c->numa_node.load(std::memory_order_relaxed);
+          // Past the explicit demand, pressure must leave each arena its floor:
+          // a surplus on one NUMA node does not license eviction on another.
+          if (reclaimed >= floor_unbounded && !take_floor_allowance(numa)) {
+            [[maybe_unused]] bool const restored = c->state.cancel_evicting(prior);
+            assert(restored && "only this claimant can move the chunk out of evicting");
+            continue;
+          }
           // Still `evicting`, so no refill can have attached a buffer yet.
           c->clear_eviction_priority();
-          // Read after the claim, so it is the node of the buffer just taken.
-          reclaim_by_numa[c->numa_node.load(std::memory_order_relaxed)].push_back(
-            reinterpret_cast<std::byte*>(c->data));
+          reclaim_by_numa[numa].push_back(reinterpret_cast<std::byte*>(c->data));
           c->data     = nullptr;
           std::ignore = c->state.mark_empty();  // also clears the populated extent
           ++reclaimed;

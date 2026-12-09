@@ -109,6 +109,8 @@ cuCascade/
 │   │   ├── reservation_aware_resource_adaptor.hpp
 │   │   ├── fixed_size_host_memory_resource.hpp
 │   │   ├── small_pinned_host_memory_resource.hpp
+│   │   ├── pinned_host_mempool_resource.hpp
+│   │   ├── thread_numa.hpp
 │   │   ├── disk_access_limiter.hpp
 │   │   ├── disk_table.hpp
 │   │   ├── topology_discovery.hpp

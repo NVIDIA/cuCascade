@@ -34,39 +34,36 @@
 namespace cucascade::io::cache {
 
 buffer_pool::buffer_pool(cucascade::memory::memory_reservation_manager& reservation_manager,
-                         double reservation_fraction_for_prefetching,
-                         double max_prefetching_budget_fraction)
+                         double floor_fraction,
+                         double eviction_threshold_fraction)
 {
   auto host_mrs = reservation_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
   if (host_mrs.empty()) {
     throw std::invalid_argument("buffer_pool: no host memory resources provided");
   }
 
-  reservation_fraction_for_prefetching = std::clamp(reservation_fraction_for_prefetching, 0.0, 1.0);
-  max_prefetching_budget_fraction      = std::clamp(max_prefetching_budget_fraction, 0.0, 1.0);
+  // Also maps NaN to 0: std::clamp would pass it through.
+  floor_fraction = floor_fraction > 0.0 ? std::min(floor_fraction, 1.0) : 0.0;
+  eviction_threshold_fraction =
+    eviction_threshold_fraction > 0.0 ? std::min(eviction_threshold_fraction, 1.0) : 0.0;
 
-  // Chunk size is the host MR's block size; resolve it before sizing the
-  // per-arena reservations below (which are expressed in chunks).
+  // Chunk size is the host MR's block size; the floors below are whole chunks.
   _chunk_bytes =
     host_mrs.front()->get_memory_resource_of<cucascade::memory::Tier::HOST>()->get_block_size();
 
-  std::for_each(host_mrs.begin(), host_mrs.end(), [&](auto* mr) {
-    auto* mmr            = const_cast<cucascade::memory::memory_space*>(mr);
-    auto max_reservation = rmm::align_up(std::size_t(static_cast<double>(mmr->get_max_memory()) *
-                                                     reservation_fraction_for_prefetching),
-                                         std::size_t(_chunk_bytes));
-    auto reservation     = mmr->make_reservation_upto(max_reservation);
-    max_reservation      = reservation->size();  // may be less than requested
-    _numa_to_arena_index[mr->get_device_id()] = _host_arenas.size();
+  // No memory is set aside here.  The floor is policy only: chunks are charged
+  // to their HOST space when allocated, so an empty cache costs nothing.
+  std::for_each(host_mrs.begin(), host_mrs.end(), [&](auto const* space) {
+    auto const capacity = static_cast<double>(space->get_max_memory());
+    auto const floor    = rmm::align_up(std::size_t(capacity * floor_fraction), _chunk_bytes);
+    _numa_to_arena_index[space->get_device_id()] = _host_arenas.size();
     _host_arenas.push_back(
-      host_arena{mr->get_device_id(),
-                 std::move(reservation),
-                 mmr->get_memory_resource_of<cucascade::memory::Tier::HOST>()});
-    _arena_reserved.push_back(max_reservation);
-    _reserved_size += max_reservation;
-    _max_allowed_budget_for_prefetching += rmm::align_down(
-      std::size_t(static_cast<double>(mmr->get_max_memory()) * max_prefetching_budget_fraction),
-      std::size_t(_chunk_bytes));
+      host_arena{space->get_device_id(),
+                 space->template get_memory_resource_of<cucascade::memory::Tier::HOST>()});
+    _arena_floor.push_back(floor);
+    _floor_bytes += floor;
+    _max_allowed_budget_for_prefetching +=
+      rmm::align_down(std::size_t(capacity * eviction_threshold_fraction), _chunk_bytes);
   });
   _arena_chunks = std::make_unique<std::atomic<std::size_t>[]>(_host_arenas.size());
 }
@@ -83,7 +80,7 @@ std::vector<std::byte*> buffer_pool::allocate_bulk_from(size_t n, int numa_node)
     // allocate_multiple_blocks throws rmm::out_of_memory on exhaustion rather
     // than returning empty, so an OOM here simply means this arena can't serve
     // the request.
-    auto blocks = arena.mr->allocate_multiple_blocks(n * _chunk_bytes, arena.reservation.get());
+    auto blocks = arena.mr->allocate_multiple_blocks(n * _chunk_bytes);
     if (!blocks) return {};
     auto out = blocks->release_blocks();
     _arena_chunks[it->second].fetch_add(out.size(), std::memory_order_relaxed);
@@ -110,7 +107,7 @@ std::vector<std::byte*> buffer_pool::allocate_bulk(size_t n, int& numa_node)
     auto const index = (start + i) % _host_arenas.size();
     auto& arena      = _host_arenas.at(index);
     try {
-      auto blocks = arena.mr->allocate_multiple_blocks(n * _chunk_bytes, arena.reservation.get());
+      auto blocks = arena.mr->allocate_multiple_blocks(n * _chunk_bytes);
       if (!blocks) continue;
       numa_node = arena.numa_id;
       auto out  = blocks->release_blocks();
@@ -139,9 +136,9 @@ void buffer_pool::deallocate_bulk(std::span<std::byte* const> blocks, int numa) 
   if (it == _numa_to_arena_index.end()) return;  // release builds drop the blocks (see header)
   auto const index = it->second;
   auto& arena      = _host_arenas[index];
-  // Back to the MR they came from, settled against this arena's reservation
-  // (origin-safe).  Nothing on this path allocates.
-  arena.mr->return_blocks(blocks, arena.reservation.get());
+  // Back to the MR they came from, crediting its HOST space.  Nothing on this
+  // path allocates.
+  arena.mr->return_blocks(blocks, nullptr);
   _arena_chunks[index].fetch_sub(blocks.size(), std::memory_order_relaxed);
   _n_allocated_chunks.fetch_sub(blocks.size(), std::memory_order_relaxed);
 }
@@ -152,7 +149,7 @@ std::size_t buffer_pool::releasable_bytes(int numa) const noexcept
   if (it == _numa_to_arena_index.end()) { return 0; }
   auto const index = it->second;
   auto const held  = _arena_chunks[index].load(std::memory_order_relaxed) * _chunk_bytes;
-  return held > _arena_reserved[index] ? held - _arena_reserved[index] : 0;
+  return held > _arena_floor[index] ? held - _arena_floor[index] : 0;
 }
 
 std::size_t buffer_pool::releasable_bytes() const noexcept
@@ -164,7 +161,7 @@ std::size_t buffer_pool::releasable_bytes() const noexcept
   return total;
 }
 
-size_t buffer_pool::reservation_size_for_prefetching() const noexcept { return _reserved_size; }
+size_t buffer_pool::prefetching_floor_bytes() const noexcept { return _floor_bytes; }
 
 size_t buffer_pool::max_allowed_budget_for_prefetching() const noexcept
 {
@@ -182,8 +179,15 @@ size_t buffer_pool::max_system_wide_usage() const noexcept
 
 bool buffer_pool::should_start_evicting() const noexcept
 {
-  if (_n_allocated_chunks * _chunk_bytes <= reservation_size_for_prefetching()) { return false; }
+  if (chunks_above_floor() == 0) { return false; }
   return max_system_wide_usage() > max_allowed_budget_for_prefetching();
+}
+
+std::size_t buffer_pool::chunks_above_floor() const noexcept
+{
+  // Per arena, like releasable_bytes: one NUMA node's surplus does not license
+  // eviction from another's floor.
+  return releasable_bytes() / _chunk_bytes;
 }
 
 }  // namespace cucascade::io::cache

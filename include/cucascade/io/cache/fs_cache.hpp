@@ -489,8 +489,8 @@ class fs_cache {
   /// rather than a value to compute an exact target from.
   [[nodiscard]] std::size_t claimed_bytes() const noexcept;
 
-  /// Bytes that returning chunks would give back to the HOST space(s) right now.
-  /// Chunks inside each space's prefetch reservation do not count. Optionally
+  /// Bytes the cache holds above each HOST space's prefetching floor: what memory
+  /// pressure may take back without dipping into the floor. Optionally
   /// restrict to one NUMA node. This is a relaxed snapshot, not a guarantee that
   /// the chunks are currently reclaimable (readers or IO may hold them).
   [[nodiscard]] std::size_t releasable_bytes(
@@ -530,7 +530,7 @@ class fs_cache {
   /// must not be called with a cache lock held.
   ///
   /// @param numa_node Only reclaim chunks from this NUMA node, if specified.
-  /// @return bytes returned to the pool (including bytes inside the reservation).
+  /// @return bytes returned to the HOST space(s); every reclaimed chunk is credited.
   std::size_t reclaim(reclaim_mode mode,
                       std::size_t target_bytes     = std::numeric_limits<std::size_t>::max(),
                       std::optional<int> numa_node = std::nullopt);

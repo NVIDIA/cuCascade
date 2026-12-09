@@ -82,26 +82,29 @@ enum class scan_stage { none, initialized, queued, preparing, reading, disposed 
 }
 
 // ---------------------------------------------------------------------------
-// buffer_pool — growable pool of pinned chunks
+// buffer_pool — the cache's pinned chunks, one arena per HOST NUMA space
 // ---------------------------------------------------------------------------
 //
-// Backed by a @c cucascade::memory::fixed_size_host_memory_resource.  Each
-// grow step requests CHUNKS_PER_SLAB blocks from the upstream resource and
-// appends the raw pointers to an internal free list.  Blocks are never
-// returned to the upstream resource until the pool is destroyed; allocate()
-// pops from the free list and deallocate() pushes back.
+// Chunks come from each HOST space's @c fixed_size_host_memory_resource and go
+// straight back to it.  The chunk size is the resource's block size; all cache
+// layout arithmetic reads it from @c chunk_size().
 //
-// The chunk size is taken from @c mr.get_block_size() — all cache layout
-// arithmetic that needs the chunk size reads it from @c chunk_bytes().
+// The prefetching budget is a soft floor, not a reservation.  A chunk is charged
+// to its HOST space only while the cache holds it, so a cache that holds less
+// than its floor leaves the rest of that space to every other consumer
+// (preparation, spills, downgrade) instead of reporting it as used.  The floor
+// is what pressure may not take: @c releasable_bytes counts only what a space
+// holds above it, and @c should_start_evicting never fires at or below it.
 
 class buffer_pool {
  public:
-  /// @p initial_slabs slabs are allocated up-front from @p mr (clamped to
-  /// @p max_slabs).  Default preserves the historical behaviour of warming
-  /// the pool with up to 10 slabs at construction.
+  /// @p floor_fraction: share of each HOST space's capacity the cache keeps
+  /// against memory pressure (clamped to [0, 1], rounded up to whole chunks).
+  /// @p eviction_threshold_fraction: share of the HOST capacity above which,
+  /// once the cache holds more than its floor, @c should_start_evicting fires.
   buffer_pool(cucascade::memory::memory_reservation_manager& reservation_manager,
-              double reservation_fraction_for_prefetching = 0.0,
-              double max_prefetching_budget_fraction      = 0.0);
+              double floor_fraction              = 0.0,
+              double eviction_threshold_fraction = 0.0);
 
   ~buffer_pool();
 
@@ -119,8 +122,8 @@ class buffer_pool {
   void deallocate_bulk(std::vector<std::byte*>&& out, int numa) noexcept;
 
   /// Hand back chunks allocated from @p numa's arena, from a list the caller
-  /// keeps.  They go straight back to that arena's resource, settled against its
-  /// prefetch reservation.  Allocation-free, so safe on paths that cannot fail.
+  /// keeps.  They go straight back to that arena's resource, which credits its
+  /// HOST space.  Allocation-free, so safe on paths that cannot fail.
   /// @p numa must name an arena: otherwise debug builds assert, and release
   /// builds drop the blocks (never returned, counters unchanged).
   void deallocate_bulk(std::span<std::byte* const> blocks, int numa) noexcept;
@@ -134,32 +137,40 @@ class buffer_pool {
 
   [[nodiscard]] size_t total_allocated_chunks() const noexcept { return _n_allocated_chunks; }
 
-  /// Relaxed snapshot of held bytes above each arena's prefetch reservation.
+  /// Relaxed snapshot of held bytes above each arena's prefetching floor.
   [[nodiscard]] std::size_t releasable_bytes(int numa) const noexcept;
   [[nodiscard]] std::size_t releasable_bytes() const noexcept;
 
-  [[nodiscard]] size_t reservation_size_for_prefetching() const noexcept;
+  /// Bytes, summed over every arena, the cache keeps against memory pressure.
+  [[nodiscard]] size_t prefetching_floor_bytes() const noexcept;
 
+  /// HOST usage, summed over every arena, above which a cache holding more than
+  /// its floor starts evicting.
   [[nodiscard]] size_t max_allowed_budget_for_prefetching() const noexcept;
 
+  /// Bytes charged to the HOST spaces the cache allocates from, by any user.
   [[nodiscard]] size_t max_system_wide_usage() const noexcept;
 
+  /// The cache holds more than its floor while HOST usage is over the threshold.
   [[nodiscard]] bool should_start_evicting() const noexcept;
+
+  /// Chunks the cache holds above its floor: what pressure-driven eviction may
+  /// take without dipping into the floor.
+  [[nodiscard]] size_t chunks_above_floor() const noexcept;
 
  private:
   struct host_arena {
     int numa_id;
-    std::unique_ptr<cucascade::memory::reservation> reservation;
     cucascade::memory::fixed_size_host_memory_resource* mr;
   };
 
   size_t _chunk_bytes{1};
-  size_t _reserved_size{0};
+  size_t _floor_bytes{0};
   size_t _max_allowed_budget_for_prefetching{0};
   std::unordered_map<int, size_t> _numa_to_arena_index;
   std::vector<host_arena> _host_arenas;
   std::unique_ptr<std::atomic<std::size_t>[]> _arena_chunks;
-  std::vector<std::size_t> _arena_reserved;
+  std::vector<std::size_t> _arena_floor;
   std::atomic<size_t> _n_allocated_chunks{0};
 };
 

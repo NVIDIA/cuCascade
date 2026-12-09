@@ -110,7 +110,10 @@ struct config {
   /// What retires an idle chunk from the cuCascade cache.
   eviction_policy eviction{eviction_policy::lru};
 
-  /// Floor of the cache pool reserved for prefetching, as a fraction of the pool.
+  /// Soft floor of the prefetching cache, as a fraction of each HOST space's capacity:
+  /// memory pressure (the evictor's threshold, a HOST downgrade's reclaim) never takes the
+  /// cache below it on any NUMA node. Nothing is reserved up front; chunks are charged to
+  /// their HOST space only while the cache holds them.
   double min_prefetching_budget_fraction{0.05};
 
   /// Start evicting once the pool fills to this fraction of its capacity.

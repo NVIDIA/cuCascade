@@ -217,7 +217,7 @@ struct two_arena_cache_fixture {
   static constexpr std::size_t reserved_chunks = 2;
   static constexpr std::size_t object_chunks   = 32;
 
-  /// LRU with the threshold at the whole pool, and a prefetch reservation of
+  /// LRU with the threshold at the whole pool, and a prefetching floor of
   /// @ref reserved_chunks per arena.
   static io::cache::config default_config()
   {
@@ -299,8 +299,8 @@ struct two_arena_cache_fixture {
     return handle;
   }
 
-  /// Take every byte arena @p node has left outside the cache, so the cache can only allocate
-  /// there what the arena's prefetch reservation still covers.
+  /// Take every byte arena @p node has left outside the cache, so the cache cannot allocate
+  /// there at all: the prefetching floor reserves nothing to fall back on.
   void exhaust(int node)
   {
     auto& mr = arena(node);

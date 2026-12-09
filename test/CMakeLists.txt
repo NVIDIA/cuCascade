@@ -32,6 +32,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     memory/test_fixed_size_host_memory_resource.cpp
     memory/test_fixed_size_host_memory_resource_reservation_reuse.cpp
     memory/test_numa_affinity.cpp
+    memory/test_pinned_host_mempool_resource.cpp
     memory/test_memory_reservation_manager.cpp
     memory/test_notification_channel.cpp
     memory/test_pinned_host_pool_memory_resource.cpp

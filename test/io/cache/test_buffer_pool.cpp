@@ -45,7 +45,7 @@ using cucascade::test::scoped_allocation_counter;
 constexpr std::size_t chunk           = 64UL << 10;
 constexpr std::size_t blocks_per_pool = 4;
 constexpr std::size_t arena_capacity  = 64 * chunk;
-constexpr std::size_t arena_reserved  = 2 * chunk;  ///< Each arena's prefetch reservation
+constexpr std::size_t arena_floor     = 2 * chunk;  ///< Each arena's prefetching floor
 
 /// Two HOST arenas, ids 0 and 1, each starting with one pool of @c blocks_per_pool chunks.
 std::unique_ptr<memory_reservation_manager> two_arena_memory()
@@ -72,16 +72,16 @@ TEST_CASE("deallocate_bulk returns chunks to their own arena without allocating"
           "[cache][buffer_pool]")
 {
   auto memory = two_arena_memory();
-  buffer_pool pool(*memory,
-                   static_cast<double>(arena_reserved) / static_cast<double>(arena_capacity));
+  buffer_pool pool(*memory, static_cast<double>(arena_floor) / static_cast<double>(arena_capacity));
   auto& a = arena_mr(*memory, 0);
   auto& b = arena_mr(*memory, 1);
   REQUIRE(pool.chunk_size() == chunk);
-  REQUIRE(pool.reservation_size_for_prefetching() == 2 * arena_reserved);
-  REQUIRE(a.get_total_allocated_bytes() == arena_reserved);
-  REQUIRE(b.get_total_allocated_bytes() == arena_reserved);
+  REQUIRE(pool.prefetching_floor_bytes() == 2 * arena_floor);
+  // The floor is policy, not a reservation: an empty cache charges its HOST spaces nothing.
+  REQUIRE(a.get_total_allocated_bytes() == 0);
+  REQUIRE(b.get_total_allocated_bytes() == 0);
 
-  // A grows pool by pool while every earlier chunk is still out; B stays inside its reservation.
+  // A grows pool by pool while every earlier chunk is still out; B stays under its floor.
   std::vector<std::byte*> a_chunks;
   for (int round = 0; round < 3; ++round) {
     auto taken = pool.allocate_bulk_from(blocks_per_pool, 0);
@@ -96,9 +96,11 @@ TEST_CASE("deallocate_bulk returns chunks to their own arena without allocating"
   REQUIRE(a.get_total_blocks() == n_a);
   REQUIRE(a.get_free_blocks() == 0);
   REQUIRE(a.get_total_allocated_bytes() == n_a * chunk);
-  REQUIRE(b.get_total_allocated_bytes() == arena_reserved);
-  REQUIRE(pool.releasable_bytes(0) == n_a * chunk - arena_reserved);
+  REQUIRE(b.get_total_allocated_bytes() == chunk);  // charged as held, floor or not
+  REQUIRE(pool.releasable_bytes(0) == n_a * chunk - arena_floor);
   REQUIRE(pool.releasable_bytes(1) == 0);
+  // Per arena: A's surplus does not license taking B below its floor.
+  REQUIRE(pool.chunks_above_floor() == n_a - arena_floor / chunk);
   REQUIRE(pool.total_allocated_chunks() == n_a + 1);
 
   std::size_t allocations = 0;
@@ -108,17 +110,17 @@ TEST_CASE("deallocate_bulk returns chunks to their own arena without allocating"
     allocations = counter.count();
   }
   CHECK(allocations == 0);
-  // Every chunk is back on A's free list; A keeps its reservation charged, nothing more.
+  // Every chunk is back on A's free list and A is charged nothing.
   CHECK(a.get_free_blocks() == n_a);
   CHECK(a.get_total_blocks() == n_a);
-  CHECK(a.get_total_allocated_bytes() == arena_reserved);
+  CHECK(a.get_total_allocated_bytes() == 0);
   CHECK(pool.releasable_bytes(0) == 0);
   // B is untouched.
   CHECK(b.get_free_blocks() == b_free);
-  CHECK(b.get_total_allocated_bytes() == arena_reserved);
+  CHECK(b.get_total_allocated_bytes() == chunk);
   CHECK(pool.total_allocated_chunks() == 1);
 
-  // B's chunk sat inside B's reservation, so handing it back credits no HOST budget.  The
+  // B's chunk was under B's floor but charged all the same, so handing it back credits B.  The
   // vector overload takes the same path and consumes its list.
   {
     scoped_allocation_counter counter;
@@ -128,7 +130,7 @@ TEST_CASE("deallocate_bulk returns chunks to their own arena without allocating"
   CHECK(allocations == 0);
   CHECK(b_chunks.empty());  // NOLINT(bugprone-use-after-move): documented to leave it empty
   CHECK(b.get_free_blocks() == b_free + 1);
-  CHECK(b.get_total_allocated_bytes() == arena_reserved);
+  CHECK(b.get_total_allocated_bytes() == 0);
   CHECK(a.get_free_blocks() == n_a);
   CHECK(pool.total_allocated_chunks() == 0);
   CHECK(pool.releasable_bytes() == 0);

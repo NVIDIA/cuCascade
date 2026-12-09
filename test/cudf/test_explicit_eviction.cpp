@@ -358,7 +358,8 @@ TEST_CASE("prepare does not publish a request the retry's eviction left short of
                  ->get_memory_resource_of<cucascade::memory::Tier::HOST>();
   REQUIRE(host != nullptr);
   REQUIRE(host->get_block_size() == controlled_chunk_bytes);
-  REQUIRE(host->get_total_reserved_bytes() == 64 * mib);
+  // The prefetching floor is policy, not a reservation: nothing is set aside up front.
+  REQUIRE(host->get_total_reserved_bytes() == 0);
   auto victim = fixture.open(object_path, 2ULL << 30);
   REQUIRE(victim != nullptr);
   advise_range(*victim, 0, 36 * mib);
@@ -495,7 +496,7 @@ TEST_CASE("the evictor retires disposed requests while the pool is under its thr
 // Synchronous reclaim
 // ===========================================================================
 
-TEST_CASE("releasable bytes exclude the per-NUMA prefetch reservation",
+TEST_CASE("releasable bytes exclude the per-NUMA prefetching floor",
           "[cache][eviction][explicit][reclaim]")
 {
   reserved_reclaim_fixture fixture;
@@ -546,11 +547,11 @@ TEST_CASE("releasable bytes are summed per HOST arena, not from combined usage",
   constexpr auto b     = fixture_type::node_b;
   fixture_type fixture;
   auto& cache = fixture.cache();
-  // Before any request each arena is charged exactly its prefetch reservation.
-  REQUIRE(fixture.arena(a).get_total_allocated_bytes() == 2 * chunk);
-  REQUIRE(fixture.arena(b).get_total_allocated_bytes() == 2 * chunk);
+  // Before any request neither arena is charged anything: the floor reserves nothing.
+  REQUIRE(fixture.arena(a).get_total_allocated_bytes() == 0);
+  REQUIRE(fixture.arena(b).get_total_allocated_bytes() == 0);
 
-  // B holds one chunk, inside its 2-chunk reservation; A holds four, two past its own.
+  // B holds one chunk, under its 2-chunk floor; A holds four, two above its own.
   auto const& on_b = fixture.hold(b, 0, 1);
   auto const& on_a = fixture.hold(a, 1, 4);
   for (auto const* c : *on_b.chunks()) {
@@ -563,22 +564,21 @@ TEST_CASE("releasable bytes are summed per HOST arena, not from combined usage",
 
   CHECK(cache.releasable_bytes(a) == 2 * chunk);
   CHECK(cache.releasable_bytes(b) == 0);
-  // Subtracting both reservations from combined usage would give 5C - 4C = C.
+  // Subtracting both floors from combined holdings would give 5C - 4C = C.
   CHECK(cache.releasable_bytes() == 2 * chunk);
-  // The HOST spaces agree: A is charged two chunks past its reservation, B nothing past its own.
+  // Each HOST space is charged exactly the chunks the cache holds on it.
   CHECK(fixture.available(a) == (fixture_type::arena_chunks - 4) * chunk);
-  CHECK(fixture.available(b) == (fixture_type::arena_chunks - 2) * chunk);
+  CHECK(fixture.available(b) == (fixture_type::arena_chunks - 1) * chunk);
 
   // A reclaim with no node takes the chunks of both arenas and returns each buffer to the arena
-  // that supplied it: all four to A, which gets back the two past its reservation, and B's one to
-  // B, which gets no budget back.
+  // that supplied it, crediting each arena in full: four chunks to A and one to B.
   auto const a_available = fixture.available(a);
   auto const b_available = fixture.available(b);
   auto const a_free      = fixture.arena(a).get_free_blocks();
   auto const b_free      = fixture.arena(b).get_free_blocks();
   CHECK(cache.reclaim(reclaim_mode::forced, std::numeric_limits<std::size_t>::max()) == 5 * chunk);
-  CHECK(fixture.available(a) - a_available == 2 * chunk);
-  CHECK(fixture.available(b) == b_available);
+  CHECK(fixture.available(a) - a_available == 4 * chunk);
+  CHECK(fixture.available(b) - b_available == chunk);
   CHECK(fixture.arena(a).get_free_blocks() == a_free + 4);
   CHECK(fixture.arena(b).get_free_blocks() == b_free + 1);
   CHECK(cache.claimed_bytes() == 0);
@@ -629,20 +629,20 @@ TEST_CASE("reclaiming one arena's excess frees only that arena's HOST memory",
   CHECK(b_one->state.get_subscribers() == 1);
   CHECK(fixture.arena(b).get_free_blocks() == b_free);
 
-  // B's chunk sat inside B's reservation: returning it gives B's pool a block back and the
-  // HOST space no budget.  A is not touched by B's reclaim.
+  // B's chunk sat under B's floor, but it was charged to B all the same: returning it gives B's
+  // pool a block back and B's HOST space a chunk of budget.  A is not touched by B's reclaim.
   CHECK(cache.reclaim(reclaim_mode::forced, all, b) == chunk);
   CHECK(b_one->state.get_state() == chunk_state::empty);
   CHECK(fixture.arena(b).get_free_blocks() == b_free + 1);
-  CHECK(fixture.available(b) == b_available);
+  CHECK(fixture.available(b) - b_available == chunk);
   CHECK(fixture.available(a) - a_available == 2 * chunk);
   CHECK(held_on_a() == 2);
   CHECK(cache.claimed_bytes() == 2 * chunk);
 
-  // A's last two chunks are inside A's reservation as well.
+  // A's last two chunks are under A's floor, and are credited back to A as well.
   CHECK(cache.reclaim(reclaim_mode::forced, all, a) == 2 * chunk);
-  CHECK(fixture.available(a) - a_available == 2 * chunk);
-  CHECK(fixture.available(b) == b_available);
+  CHECK(fixture.available(a) - a_available == 4 * chunk);
+  CHECK(fixture.available(b) - b_available == chunk);
   CHECK(cache.claimed_bytes() == 0);
 }
 
@@ -657,14 +657,13 @@ TEST_CASE("buffers from the fallback arena are charged to, and reclaimed from, t
   fixture_type fixture;
   auto& cache = fixture.cache();
 
-  // B holds one chunk inside its reservation; then the rest of B's HOST budget is taken outside
-  // the cache.
+  // B holds one chunk (under its floor); then the rest of B's HOST budget is taken outside the
+  // cache.
   auto const& own = fixture.hold(b, 0, 1);
   fixture.exhaust(b);
   auto const a_available = fixture.available(a);
 
-  // Four more chunks for B: its reservation has room for one, so B cannot supply the request
-  // and the pool takes all four from A.
+  // Four more chunks for B: B has no budget left, so the pool takes all four from A.
   auto const& spilled = fixture.hold(b, 1, 4);
   auto const on_a     = [&] {
     return std::ranges::count_if(*spilled.chunks(), [&](auto const* c) {
@@ -673,24 +672,25 @@ TEST_CASE("buffers from the fallback arena are charged to, and reclaimed from, t
   };
   CHECK(on_a() == 4);
   CHECK(fixture_type::node_of(*own.chunks()->front()) == b);
-  // Two of the four fallback chunks fit A's reservation; only the other two cost A budget.
-  CHECK(a_available - fixture.available(a) == 2 * chunk);
+  // All four fallback chunks are charged to A; two of them are above A's floor.
+  CHECK(a_available - fixture.available(a) == 4 * chunk);
   CHECK(fixture.available(b) == 0);
   CHECK(cache.releasable_bytes(a) == 2 * chunk);
   CHECK(cache.releasable_bytes(b) == 0);
   CHECK(cache.releasable_bytes() == 2 * chunk);
 
   // Scoped to B, a reclaim takes only B's own chunk, not the ones a request for B got from A,
-  // and returning it credits B nothing past its reservation.
+  // and returning it credits B that chunk.
   CHECK(cache.reclaim(reclaim_mode::forced, all, b) == chunk);
-  CHECK(fixture.available(b) == 0);
+  CHECK(fixture.available(b) == chunk);
   CHECK(on_a() == 4);
   CHECK(cache.releasable_bytes(a) == 2 * chunk);
 
-  // Scoped to A, it takes the fallback buffers and A gets its two excess chunks back.
+  // Scoped to A and bounded by what A holds above its floor, it takes two fallback buffers and
+  // A gets those two chunks back; the two under A's floor stay charged.
   CHECK(cache.reclaim(reclaim_mode::forced, cache.releasable_bytes(a), a) == 2 * chunk);
-  CHECK(fixture.available(a) == a_available);
-  CHECK(fixture.available(b) == 0);
+  CHECK(a_available - fixture.available(a) == 2 * chunk);
+  CHECK(fixture.available(b) == chunk);
   CHECK(on_a() == 2);
   CHECK(cache.releasable_bytes() == 0);
   CHECK(cache.claimed_bytes() == 2 * chunk);
@@ -718,7 +718,7 @@ TEST_CASE("a node-scoped reclaim spares another node's buffer put in a slot befo
   fixture_type fixture;
   auto& cache = fixture.cache();
 
-  // Fill B's prefetch reservation, so any further buffer from B costs B budget.
+  // Fill B's prefetching floor, so B holds no surplus before the race below.
   fixture.hold(b, 20, 2);
 
   auto a_request = fixture.request(a, s, t - s + 1);
@@ -791,8 +791,8 @@ TEST_CASE("a node-scoped reclaim spares another node's buffer put in a slot befo
   CHECK(slot->state.get_state() == chunk_state::allocated);
   CHECK(slot->state.get_pin_count() == 0);
   CHECK(slot->state.get_subscribers() == 1);
-  // A's two chunks went back inside A's reservation; B's buffer on s is charged to B and stays so.
-  CHECK(fixture.available(a) == a_available);
+  // A's two chunks went back to A and were credited; B's buffer on s is charged to B and stays so.
+  CHECK(fixture.available(a) - a_available == 2 * chunk);
   CHECK(fixture.available(b) == b_available - chunk);
   CHECK(cache.claimed_bytes() == claimed - chunk);
 }
