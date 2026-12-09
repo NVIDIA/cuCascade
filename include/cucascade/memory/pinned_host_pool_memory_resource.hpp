@@ -23,9 +23,41 @@
 #include <cuda/memory_resource>
 
 #include <cstddef>
+#include <limits>
 
 namespace cucascade {
 namespace memory {
+
+/**
+ * @brief Optional settings of a `pinned_host_pool_memory_resource`, fixed at construction.
+ *
+ * The defaults keep every freed byte for reuse and grow the pool only on demand.
+ */
+struct pinned_host_pool_options {
+  /**
+   * @brief The reserved bytes (in use plus idle) the pool holds onto; when `reserved_bytes()`
+   *        exceeds this threshold and a stream, event or device is synchronized, the driver tries
+   *        to return idle backing memory to the operating system.
+   *
+   * 0 is legal: each synchronization then tries to release all idle memory. Only whole growth
+   * steps with no live allocations can be released, so `reserved_bytes()` may stay above the
+   * threshold.
+   */
+  std::size_t release_threshold = std::numeric_limits<std::size_t>::max();
+
+  /**
+   * @brief The bytes reserved at construction, so the first allocations do not pay for growing the
+   *        pool.
+   *
+   * At most `max_pool_bytes` and at most `release_threshold`. Because the driver rounds backing
+   * reservations up to whole growth steps and releases whole idle steps when `reserved_bytes()`
+   * exceeds `release_threshold`, `initial_pool_bytes <= release_threshold` alone is not enough to
+   * retain a rounded pre-grow: keeping the pre-grown memory across later synchronizations requires
+   * leaving `release_threshold` at `SIZE_MAX` or choosing a threshold that covers the driver's
+   * growth step.
+   */
+  std::size_t initial_pool_bytes = 0;
+};
 
 /**
  * @brief A pinned host memory resource backed by a CUDA HostNuma memory pool.
@@ -34,8 +66,8 @@ namespace memory {
  *
  * The handle is a cheap copyable value: copies share one pool and compare equal, handles over
  * different pools compare unequal, and the pool is destroyed with the last handle. A moved-from
- * handle may only be assigned to or destroyed. Allocation, deallocation and the counters are
- * thread-safe.
+ * handle may only be assigned to or destroyed. Allocation, deallocation, `trim_to` and the counters
+ * are thread-safe.
  *
  * `allocate`, `deallocate`, `allocate_sync`, `deallocate_sync` and equality come from
  * `::cuda::mr::shared_resource`, which forwards them to
@@ -76,18 +108,34 @@ class pinned_host_pool_memory_resource
   static constexpr std::size_t pool_alignment = 256;
 
   /**
-   * @brief Creates a new pool.
+   * @brief Creates a new pool and pre-grows it by `options.initial_pool_bytes`.
    *
    * @param numa_node The NUMA node requested for the pool's memory; 0 or more. Machines without
    *        NUMA use node 0. Unlike `numa_region_pinned_host_memory_resource` and
    *        `host_memory_space_config::numa_id`, -1 ("any node") is not accepted.
    * @param max_pool_bytes The most bytes that may be allocated to callers at once; not 0.
-   * @throws cucascade::logic_error if `numa_node` is negative or `max_pool_bytes` is 0.
-   * @throws cucascade::cuda_error if CUDA cannot create the pool, give a visible device access to
-   *         it, or create the private stream, e.g., when no GPU is visible, the node does not
-   *         exist, or the driver lacks HostNuma pool support.
+   * @param options The optional retention settings.
+   * @throws cucascade::logic_error if `numa_node` is negative, `max_pool_bytes` is 0, or
+   *         `options.initial_pool_bytes` exceeds `max_pool_bytes` or `options.release_threshold`.
+   * @throws cucascade::cuda_error if CUDA cannot create the pool, set its release threshold, give a
+   *         visible device access to it, create the private stream or pre-grow the pool, e.g., when
+   *         no GPU is visible, the node does not exist, or the driver lacks HostNuma pool support.
    */
-  explicit pinned_host_pool_memory_resource(int numa_node, std::size_t max_pool_bytes);
+  explicit pinned_host_pool_memory_resource(int numa_node,
+                                            std::size_t max_pool_bytes,
+                                            pinned_host_pool_options const& options = {});
+
+  /**
+   * @brief Returns idle memory to the operating system while keeping at least `bytes` reserved.
+   *
+   * Does nothing when the pool reserves no more than `bytes`. The driver releases only whole growth
+   * steps that hold no live allocation, so the pool may keep more than `bytes`. Memory freed on a
+   * stream counts as idle only once the freeing stream has been synchronized.
+   *
+   * @param bytes The reserved bytes to keep.
+   * @throws cucascade::cuda_error if the CUDA call fails.
+   */
+  void trim_to(std::size_t bytes) { get().trim_to(bytes); }
 
   /**
    * @brief Returns the configured byte limit.

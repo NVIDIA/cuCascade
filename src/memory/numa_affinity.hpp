@@ -20,6 +20,7 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <climits>
@@ -64,14 +65,25 @@ class kernel_bitmask {
   /// Parses a kernel id list such as "0-3,8,10-11".
   static std::optional<kernel_bitmask> parse_list(std::string_view list)
   {
-    kernel_bitmask mask;
-    while (!list.empty() && (list.back() == '\n' || list.back() == ' ')) {
+    constexpr auto is_space = [](char c) {
+      return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!list.empty() && is_space(list.front())) {
+      list.remove_prefix(1);
+    }
+    while (!list.empty() && is_space(list.back())) {
       list.remove_suffix(1);
     }
+    kernel_bitmask mask;
     while (!list.empty()) {
       auto const comma = list.find(',');
       auto const item  = list.substr(0, comma);
-      list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
+      if (comma == std::string_view::npos) {
+        list = std::string_view{};
+      } else {
+        list = list.substr(comma + 1);
+        if (list.empty()) { return std::nullopt; }
+      }
       auto const dash  = item.find('-');
       auto const first = parse_id(item.substr(0, dash));
       auto const last  = dash == std::string_view::npos ? first : parse_id(item.substr(dash + 1));
@@ -92,6 +104,21 @@ class kernel_bitmask {
   [[nodiscard]] bool empty() const
   {
     return std::all_of(_words.begin(), _words.end(), [](unsigned long w) { return w == 0; });
+  }
+
+  /// Returns the set ids in ascending order.
+  [[nodiscard]] std::vector<int> ids() const
+  {
+    std::vector<int> result;
+    for (std::size_t word_index = 0; word_index < _words.size(); ++word_index) {
+      unsigned long word = _words[word_index];
+      while (word != 0) {
+        auto const bit = static_cast<std::size_t>(std::countr_zero(word));
+        result.push_back(static_cast<int>(word_index * bits_per_word + bit));
+        word &= word - 1UL;
+      }
+    }
+    return result;
   }
 
   /// Restricts the calling thread to these CPUs. Returns false on failure.

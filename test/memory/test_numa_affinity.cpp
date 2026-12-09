@@ -110,20 +110,24 @@ TEST_CASE("NUMA CPU lists preserve ranges and sparse high CPU IDs", "[numa_affin
 {
   struct parse_case {
     std::string_view list;
-    std::vector<std::size_t> cpus;
+    std::vector<int> cpus;
   };
-  for (auto const& entry : std::array<parse_case, 4>{{{"0", {0}},
+  for (auto const& entry : std::array<parse_case, 6>{{{"0", {0}},
                                                       {"0-3,8,10-11", {0, 1, 2, 3, 8, 10, 11}},
+                                                      {" 3-5,1,2-4\n", {1, 2, 3, 4, 5}},
+                                                      {"\t0-1\r\n", {0, 1}},
                                                       {"63-65", {63, 64, 65}},
                                                       {"0,64,2048\n ", {0, 64, 2048}}}}) {
     CAPTURE(entry.list);
     fake_affinity fake;
     auto mask = kernel_bitmask::parse_list(entry.list);
     REQUIRE(mask.has_value());
+    CHECK(mask->ids() == entry.cpus);
     REQUIRE(mask->apply_to_thread(set_affinity));
     cpu_words expected{};
-    for (auto cpu : entry.cpus) {
-      expected[cpu / kernel_bitmask::bits_per_word] |= 1UL << (cpu % kernel_bitmask::bits_per_word);
+    for (int const cpu : entry.cpus) {
+      auto const id = static_cast<std::size_t>(cpu);
+      expected[id / kernel_bitmask::bits_per_word] |= 1UL << (id % kernel_bitmask::bits_per_word);
     }
     CHECK(fake.state.current == expected);
   }
@@ -131,8 +135,19 @@ TEST_CASE("NUMA CPU lists preserve ranges and sparse high CPU IDs", "[numa_affin
 
 TEST_CASE("NUMA CPU lists reject malformed and overflowing IDs", "[numa_affinity]")
 {
-  auto const* list =
-    GENERATE("-1", "4-2", "0,a", "1-", ",1", "1,,2", "4194304", "18446744073709551616");
+  auto const* list = GENERATE("-1",
+                              "4-2",
+                              "3-1",
+                              "abc",
+                              "0,a",
+                              "1-",
+                              ",1",
+                              "1,,2",
+                              "0,",
+                              "4194304",
+                              "2147483647",
+                              "0-2147483647",
+                              "18446744073709551616");
   CAPTURE(list);
   CHECK_FALSE(kernel_bitmask::parse_list(list));
 }
@@ -142,14 +157,18 @@ TEST_CASE("NUMA CPU lists accept the largest supported CPU ID", "[numa_affinity]
   auto mask = kernel_bitmask::parse_list("4194303");
   REQUIRE(mask.has_value());
   CHECK_FALSE(mask->empty());
+  CHECK(mask->ids() == std::vector<int>{4194303});
 }
 
 TEST_CASE("Empty NUMA CPU lists do not change affinity", "[numa_affinity]")
 {
+  auto const* list = GENERATE("", " \t\r\n ");
+  CAPTURE(list);
   fake_affinity fake;
-  auto mask = kernel_bitmask::parse_list("");
+  auto mask = kernel_bitmask::parse_list(list);
   REQUIRE(mask.has_value());
   CHECK(mask->empty());
+  CHECK(mask->ids().empty());
   CHECK_FALSE(mask->apply_to_thread(set_affinity));
   CHECK(fake.state.set_calls == 0);
 }

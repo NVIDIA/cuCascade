@@ -25,7 +25,7 @@ Tooling and environments come from pixi (`pixi.toml`); lint tool versions are pi
   Libraries, tests and benchmarks are built by default.
 - Rebuild one target: `pixi run cmake --build build/release --target cucascade_tests`
 - Test everything: `pixi run test` (`ctest` in `build/release`; it does not build first).
-- Run a subset: each test binary is one CTest test, so filter with Catch2 tags instead, e.g.
+- Run a subset: filter test binaries with Catch2 tags, e.g.
   `./build/release/test/cucascade_cudf_tests "[data_batch]"` (`--list-tags` to discover them).
   Binaries run without `pixi run`.
 - Lint and format: `pixi run lint` (pre-commit; hooks rewrite files in place). Run one hook with

@@ -23,11 +23,15 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
 - [Pinned Host Pool](#pinned-host-pool)
   - [Backing and Configuration](#backing-and-configuration)
   - [Byte Limit](#byte-limit)
+  - [Retention](#retention)
   - [Allocation Rules](#allocation-rules)
   - [Stream-Ordering and Host-Access Contract](#stream-ordering-and-host-access-contract)
   - [Errors](#errors)
   - [Lifetime](#lifetime)
+  - [Concurrency and Placement Checks](#concurrency-and-placement-checks)
   - [Guarantees](#guarantees)
+  - [Use as cudf's Pinned Provider](#use-as-cudfs-pinned-provider)
+  - [Benchmark](#benchmark)
 - [Host Reservation Ledger](#host-reservation-ledger)
   - [What a Reservation Promises](#what-a-reservation-promises)
   - [The Counter](#the-counter)
@@ -388,16 +392,17 @@ for (size_t i = 0; i < alloc->size(); i++) {
 
 ### Backing and Configuration
 
-The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the resource creates and owns directly through the CUDA runtime. The CUDA driver manages page placement and reuse. Freed memory stays reserved in the pool for reuse; it is returned to the operating system when the pool is destroyed and no allocations from it remain outstanding. Every GPU visible at construction is given access to the pool, and the host may access it directly.
+The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the resource creates and owns directly through the CUDA runtime. The CUDA driver manages page placement and reuse. How much freed memory the pool keeps is set by the options in [Retention](#retention). Every GPU visible at construction is given access to the pool, and the host may access it directly.
 
 | Constructor parameter | Type | Rule |
 |---|---|---|
 | `numa_node` | `int` | 0 or more. Machines without NUMA use node 0. Unlike `numa_region_pinned_host_memory_resource` and `host_memory_space_config::numa_id`, -1 ("any node") is rejected. |
 | `max_pool_bytes` | `std::size_t` | Not 0. Limits the bytes allocated at once and sets the CUDA pool size (see [Byte Limit](#byte-limit)). |
+| `options` | `pinned_host_pool_options` | Optional; defaults to `{}`. Holds the retention settings in [Retention](#retention). |
 
-Both parameters are required, so a pool cannot be created with a node or limit chosen by default. `pinned_host_pool_memory_resource::pool_alignment` (256) is the alignment of every returned pointer and the largest alignment a caller may request.
+`numa_node` and `max_pool_bytes` are required, so a pool cannot be created with a node or limit chosen by default. `pinned_host_pool_memory_resource::pool_alignment` (256) is the alignment of every returned pointer and the largest alignment a caller may request.
 
-`pinned_host_pool_memory_resource` is a copyable handle that inherits `cuda::mr::shared_resource` over `detail::pinned_host_pool_memory_resource_impl`. Copies share one pool and compare equal; handles over different pools compare unequal; the pool is destroyed with the last handle. It declares the `cuda::mr::device_accessible` and `cuda::mr::host_accessible` properties, so it converts to `cuda::mr::any_resource` and `rmm::host_device_async_resource_ref`. Allocation, deallocation and the counters are safe to call from many threads at once, on one handle or across copies. As with `std::shared_ptr`, one handle object must not be assigned to while another thread uses it.
+`pinned_host_pool_memory_resource` is a copyable handle that inherits `cuda::mr::shared_resource` over `detail::pinned_host_pool_memory_resource_impl`. Copies share one pool and compare equal; handles over different pools compare unequal; the pool is destroyed with the last handle. It declares the `cuda::mr::device_accessible` and `cuda::mr::host_accessible` properties, so it converts to `cuda::mr::any_resource` and `rmm::host_device_async_resource_ref`. Allocation, deallocation, `trim_to` and the counters are safe to call from many threads at once, on one handle or across copies. As with `std::shared_ptr`, one handle object must not be assigned to while another thread uses it.
 
 ```cpp
 using namespace cucascade::memory;
@@ -412,6 +417,28 @@ pool.deallocate(stream, p, 1 << 20, 256);
 `allocated_bytes()` is the sum of the sizes of the live allocations: it rises when `allocate` or `allocate_sync` succeeds and falls when `deallocate` enqueues the free or `deallocate_sync` finishes waiting for the private stream, using the `bytes` the caller passes. If a free fails in CUDA, the allocation stays live in the pool and `allocated_bytes()` keeps counting it. After validating alignment, `allocate` and `allocate_sync` throw `rmm::out_of_memory` before calling CUDA if the request would raise `allocated_bytes()` above `max_pool_bytes`, so `allocated_bytes()` never exceeds it and `max_pool_bytes() - allocated_bytes()` cannot wrap.
 
 The resource also passes `max_pool_bytes` to CUDA as the pool's maximum size. The driver has been observed to round the size up when growing the pool (32 MiB steps), so `reserved_bytes()` may exceed the configured value; the counter is what enforces the exact limit. With CUDA's default reuse policies enabled, the driver reuses queued frees across streams by inserting stream dependencies, though a request within the limit can still throw `rmm::out_of_memory` from CUDA (for example under fragmentation or host memory exhaustion).
+
+### Retention
+
+Two options and one method decide how much memory the pool holds from the operating system while it is idle:
+
+| Control | Default | Rule |
+|---|---|---|
+| `pinned_host_pool_options::release_threshold` | `SIZE_MAX` | The reserved bytes (in use plus idle) the pool holds onto before trying to release memory. When total reserved memory exceeds this threshold and a stream, event or device is synchronized, the driver tries to return idle backing memory to the operating system. 0 is legal: each synchronization then tries to release all idle memory. |
+| `pinned_host_pool_options::initial_pool_bytes` | 0 | Bytes reserved at construction, so the first allocations do not pay the driver's page-faulting cost. Must be at most `max_pool_bytes` and at most `release_threshold`; because the driver rounds backing reservations up to whole growth steps, keeping the pre-grown memory across later synchronizations requires leaving `release_threshold` at `SIZE_MAX` or choosing a threshold that covers the driver's growth step. |
+
+`trim_to(bytes)` returns idle memory to the operating system while keeping at least `bytes` reserved, and does nothing when the pool reserves no more than `bytes`.
+
+- With the defaults, freed memory stays reserved for reuse until `trim_to` is called or the pool is destroyed with no allocations outstanding.
+- Construction validates both options before any CUDA call. The CUDA pool starts empty; when `initial_pool_bytes` is set, the constructor allocates that many bytes on the private stream, frees them and synchronizes the stream. The pre-grow does not count toward `allocated_bytes()`. The driver rounds backing reservations up to whole growth steps (a 16 MiB request has been observed to reserve 32 MiB), so `reserved_bytes()` is at least `initial_pool_bytes` afterwards and `used_bytes()` is 0. The configured `release_threshold` takes effect only after the pre-grow, so the pre-grow's own synchronization never releases it. Because `initial_pool_bytes <= release_threshold` checks the unrounded request, it alone is not enough when rounding pushes `reserved_bytes()` above `release_threshold` (observed: with both options at 1 MiB, the driver reserves 32 MiB and a later synchronization drops `reserved_bytes()` to 0); keeping the pre-grown memory across later synchronizations requires leaving `release_threshold` at `SIZE_MAX` or choosing a threshold that covers the driver's growth step.
+- Releasing is best effort: CUDA guarantees only that `trim_to(bytes)` keeps at least `bytes`, not that it reaches `bytes` or that a synchronization reaches `release_threshold`. The driver releases memory only in whole growth steps that hold no live allocation, so the pool may still hold more, even with nothing allocated. Memory freed on a stream counts as idle only once the freeing stream has been synchronized.
+
+```cpp
+pinned_host_pool_memory_resource pool{
+  /*numa_node=*/0, /*max_pool_bytes=*/4ull << 30, {.initial_pool_bytes = 1ull << 30}};
+// ... later, once the freeing stream has been synchronized:
+pool.trim_to(0);  // return the idle memory the driver can release
+```
 
 ### Allocation Rules
 
@@ -437,13 +464,14 @@ The resource also passes `max_pool_bytes` to CUDA as the pool's maximum size. Th
 
 | Where | Condition | Throws |
 |---|---|---|
-| Construction | Negative `numa_node` or zero `max_pool_bytes` (checked before any CUDA call) | `cucascade::logic_error` |
-| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, failed device access grant, failed switch or restore around the private stream's device, or private stream creation on it | `cucascade::cuda_error` whose message contains the CUDA status (for private stream creation, inside RMM's error text) and names the NUMA node (and the device for access-grant and private-stream steps) |
+| Construction | Negative `numa_node`, zero `max_pool_bytes`, or `initial_pool_bytes` above `max_pool_bytes` or `release_threshold` (checked before any CUDA call) | `cucascade::logic_error` |
+| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, failed release threshold setup, failed device access grant, failed switch or restore around the private stream's device, private stream creation on it, or failed pre-grow | `cucascade::cuda_error` whose message contains the CUDA status (for private stream creation, inside RMM's error text) and names the NUMA node (and the device for access-grant and private-stream steps) |
 | `allocate`, `allocate_sync` | Invalid alignment | `cucascade::logic_error` |
 | `allocate`, `allocate_sync` | Request that would raise `allocated_bytes()` above `max_pool_bytes` (checked before the driver call) | `rmm::out_of_memory` |
 | `allocate`, `allocate_sync` | CUDA status `cudaErrorMemoryAllocation` (the byte limit or host memory is exhausted) | `rmm::out_of_memory` |
 | `allocate`, `allocate_sync` | Any other CUDA failure | `rmm::bad_alloc` |
 | `reserved_bytes`, `used_bytes` | CUDA query failure | `cucascade::cuda_error` |
+| `trim_to` | CUDA failure | `cucascade::cuda_error` |
 | `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free or to synchronize the private stream | No exception. cuCascade logs an error through the log sink and asserts in debug builds; `allocated_bytes()` is unchanged so the still-live allocation stays counted. |
 
 The exception type is chosen from the CUDA status code, never from the message. No CCCL or RMM-internal exception type such as `rmm::cuda_error` reaches callers. An out-of-memory error leaves the pool usable for later requests. Missing HostNuma support and a nonexistent node are not told apart by type, and there is no fallback to another allocator.
@@ -455,6 +483,16 @@ The exception type is chosen from the CUDA status code, never from the message. 
 - Creating the private stream initializes the primary context of its device, and that context stays alive after the last handle is destroyed.
 - Do not keep handles in static storage, and do not destroy a handle after the CUDA runtime has shut down.
 
+### Concurrency and Placement Checks
+
+The `[pinned_host_pool]` tests in `test/memory/test_pinned_host_pool_memory_resource.cpp` check thread safety and NUMA placement through the public API only:
+
+- **Concurrency:** several threads, each with its own copy of the handle, run a fixed number of mixed-size allocations on their own stream, on one stream shared by all threads, and through `allocate_sync`. Allocations stay live across iterations. The test checks for overlapping address ranges before accessing each allocation, checks data integrity with a host -> device -> host trip, and verifies that caller-accounted `allocated_bytes()` stays between each worker's own live bytes and `max_pool_bytes()` while reading the driver's stream-ordered `used_bytes()` and OS-retained `reserved_bytes()`. Once every stream is drained, `allocated_bytes()` and `used_bytes()` are 0. A companion `[stress]` test contends directly at `max_pool_bytes()` with mixed sync and stream-ordered allocations.
+- **Cold growth:** workers rendezvous after setting up their streams and scratch buffers before making their first allocation on the empty pool, and a second rendezvous keeps those allocations live together.
+- **NUMA placement** (`[.numa-placement]`, hidden and run by hand): on a machine with two or more process-usable host NUMA nodes — hardware host-backing NUMA nodes (`has_memory` intersected with `has_cpu`, excluding CPU-less GPU HBM and CXL device-memory nodes) intersected with `Mems_allowed_list` — a pool is created on each node, every page of an allocation is written, and the kernel is asked through `move_pages` which node holds each spanned page; all must be on the configured node. Because placement on `numa_node` is requested rather than guaranteed by CUDA, a failure on a multi-socket host may surface a driver finding. It skips when fewer than two such nodes exist, or when the kernel refuses `move_pages` (`EPERM` under a seccomp profile, `ENOSYS` without NUMA support). The helper in `test/utils/numa_test_utils.hpp` makes the raw system call, so the tests need no libnuma.
+
+The test helpers bound their own waits, including the start gate and cold-growth rendezvous. Run the concurrency cases through `cucascade_pinned_host_pool_concurrency`. Its 120-second CTest timeout is the backstop for stalls in CUDA calls, worker joins, or the Catch2 listener's device synchronization after a test case.
+
 ### Guarantees
 
 - **Promised:** page-locked; host-accessible; accessible from each configured device at the same address; allocated by CUDA from a stream-ordered pool.
@@ -463,14 +501,63 @@ The exception type is chosen from the CUDA status code, never from the message. 
 
 Every GPU visible at construction is a configured device.
 
+### Use as cudf's Pinned Provider
+
+The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it.
+
+```cpp
+struct scoped_cudf_pinned_provider {
+  rmm::host_device_async_resource_ref previous;
+  explicit scoped_cudf_pinned_provider(rmm::host_device_async_resource_ref mr)
+    : previous(cudf::set_pinned_memory_resource(mr)) {}
+  ~scoped_cudf_pinned_provider() { cudf::set_pinned_memory_resource(previous); }
+  scoped_cudf_pinned_provider(scoped_cudf_pinned_provider const&)            = delete;
+  scoped_cudf_pinned_provider& operator=(scoped_cudf_pinned_provider const&) = delete;
+};
+
+pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/4ull << 30};
+{
+  scoped_cudf_pinned_provider const installed{pool};  // restored before `pool` is destroyed, even on throw
+  // ... cudf work ...
+}
+```
+
+Unlike `small_pinned_host_memory_resource`, which sends requests above 8 KiB to `cudaHostAlloc`, the pool serves cudf's pinned requests up to `max_pool_bytes`; every live allocation counts against that limit and exceeding it throws `rmm::out_of_memory`. Because raising `cudf::set_allocate_host_as_pinned_threshold` routes larger cudf host vectors into the same pool, the threshold and `max_pool_bytes` must be sized together.
+
 ### Design Notes
 
 - The resource uses the CUDA runtime rather than CCCL's driver-API pool. A thread without a current context gets one lazily, so cudf's calls on the default streams behave as they do with `cudaHostAlloc`-based providers.
-- The pool is owned from the moment it is created, so a later construction failure (release threshold, access grant, private stream) frees it. CCCL's pool constructor leaks the pool when its access grant throws.
+- The pool is owned from the moment it is created, so a later construction failure (release threshold, access grant, private stream, pre-grow) frees it. CCCL's pool constructor leaks the pool when its access grant throws.
 - The pool has one owner. `cuda::mr::shared_resource` already shares the implementation object between handles, so a second reference count on the pool would add nothing.
 - Statuses are runtime `cudaError_t` values, so the error names in messages are correct. CCCL reports driver codes, some of which name a different runtime error.
-- Kept from CCCL and RMM: an unlimited release threshold and access for every visible device.
+- Kept from CCCL and RMM: an unlimited default release threshold and access for every visible device.
+- The pre-grow runs on the private stream rather than through `allocate_sync`, so it never touches `allocated_bytes()` and a failure is a construction error (`cucascade::cuda_error`), not an allocation error.
 - Destruction does not synchronize the device. CUDA defers reclaiming a pool that still has outstanding allocations or queued frees.
+
+### Benchmark
+
+`benchmark/benchmark_pinned_host_pool.cpp` in `cucascade_benchmarks` measures the resource on NUMA node 0 and device 0. A cycle is cudf's pattern for a pinned buffer: `allocate(stream)`, synchronize the stream, write one byte from the host, `deallocate(stream)`.
+
+| Benchmark | Measures |
+|---|---|
+| `BM_PoolWarmCycle` | One cycle on one thread, 64 B to 256 MiB, on a pool that already holds the size. |
+| `BM_PoolWarmCycleThreads` | 4 KiB cycles at 1, 2, 8 and 32 threads, one stream per thread, in batches of at least 256 cycles per thread. 4 KiB is the size the baseline was taken at; a warm cycle's time does not depend on its size (see `BM_PoolWarmCycle`), so one size shows how the threads contend. The `Time` column is the wall time of one batch, `us_per_cycle` is the mean wall time one thread spends per cycle, and `cycles_per_s` is the aggregate throughput across all threads (both counters come from the same total time and cycle count). |
+| `BM_PoolFirstAllocation` | One allocation from a new, empty pool, 16 MiB and 256 MiB. As in the baseline, the time covers `allocate(stream)` (where the driver grows, faults and zeroes the backing pages), the synchronize and the one-byte host write; creating the pool and the free are not timed. |
+| `BM_PoolColdGrowth` | Eight ready threads at once each make one allocation from a new, empty pool; the argument is the total over all threads (16 MiB and 256 MiB). The time runs until every thread has synchronized and written its allocation; pool creation and frees are not timed. No baseline exists for this case. |
+| `BM_PoolCopy/h2d`, `BM_PoolCopy/d2h` | `cudaMemcpyAsync` plus stream synchronize for 256 MiB between already-allocated pool memory and device memory after an untimed warm-up copy, reported in the `GB_per_s` counter (10^9 bytes per second). Allocation and free are outside the timed loop, so this reports platform transfer bandwidth over pool memory rather than pool work. |
+
+```bash
+./build/release/benchmark/cucascade_benchmarks --benchmark_filter=BM_Pool
+```
+
+Performance is reported, not enforced. The baselines below were taken from a raw HostNuma `cudaMemPool_t` on two sm_120 GPUs:
+
+| Case | Baseline |
+|---|---|
+| Warm cycle, any size, 1 thread | ~0.9 us |
+| Warm cycle, 8 threads / 32 threads | ~20 us / ~140 us per thread |
+| First allocation, 16 MiB / 256 MiB | ~3 ms / ~23 ms |
+| H2D and D2H copy, 256 MiB | ~57 GB/s |
 
 ---
 

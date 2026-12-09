@@ -332,7 +332,7 @@ A `device_sync_listener` synchronizes the GPU after each test case to catch asyn
 
 ### Running Specific Tests
 
-CTest registers each test executable as a single test, so `ctest -R` selects whole executables. To run a subset, pass a Catch2 test spec (tags, test names, `*` wildcards) to the executable:
+CTest registers each test executable at the suite level (with `[pinned_host_pool_concurrency]` split into its own serial watchdog entry `cucascade_pinned_host_pool_concurrency`), so `ctest -R` selects CTest entries rather than individual Catch2 cases. To run a subset, pass a Catch2 test spec (tags, test names, `*` wildcards) to the executable:
 
 ```bash
 # Run all tests
@@ -340,6 +340,9 @@ pixi run test
 
 # Run one executable through CTest
 ctest --test-dir build/release -R cucascade_io_tests --output-on-failure
+
+# Run pinned host pool concurrency tests under their 120s CTest watchdog
+ctest --test-dir build/release -R '^cucascade_pinned_host_pool_concurrency$' --output-on-failure
 
 # Run with Catch2 filters
 ./build/release/test/cucascade_cudf_tests "[data_batch]"
@@ -368,6 +371,7 @@ Tags starting with `.` are hidden and only run when named explicitly. For exampl
 | | `BM_GpuToHostThroughput`, `BM_HostToGpuThroughput` | Raw copy bandwidth; Size: 64KiB-512MiB, Threads: 1-4 |
 | `benchmark_disk_converter.cpp` | `BM_Convert{GpuToDisk,DiskToGpu,HostToDisk,DiskToHost}`, `BM_ConvertGpuToDisk{String,List,Struct}Columns`, `*Pipeline` | GPU/HOST <-> DISK conversion and the pipeline I/O backend; files are written under `/tmp` |
 | `benchmark_gpu_to_gpu_converter.cpp` | `BM_ConvertGpuToGpu`, `BM_RawPeerCopy` | Cross-GPU conversion vs raw peer copy; skipped without two peer-capable GPUs |
+| `benchmark_pinned_host_pool.cpp` | `BM_Pool*` | Pinned host pool cycles, growth and copy bandwidth. See the "Pinned Host Pool" section of `docs/memory-management.md` |
 
 With `CUCASCADE_BUILD_IO=ON`, the standalone (non-Google Benchmark) executables `cucascade_parquet_benchmark` and `cucascade_parquet_io_benchmark` compare parquet reads through cudf's default datasource and the `cucascade::io` datasources. The S3 variants (`cucascade_s3_parquet_benchmark`, `cucascade_s3_parquet_io_benchmark`) need `CUCASCADE_BUILD_S3_BENCHMARK=ON`; `pixi run -e s3-bench build-s3-bench` builds `cucascade_s3_parquet_benchmark`.
 
