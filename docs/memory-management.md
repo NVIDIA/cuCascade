@@ -481,7 +481,7 @@ pool.trim_to(0);  // return the idle memory the driver can release
 | `is_accessible_from` | Device id outside `[0, cudaGetDeviceCount())` | `cucascade::logic_error` |
 | `reserved_bytes`, `used_bytes`, `is_accessible_from` | CUDA query failure | `cucascade::cuda_error` |
 | `trim_to` | CUDA failure | `cucascade::cuda_error` |
-| `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free, to make the private stream's context current, or to synchronize the private stream | No exception. cuCascade logs an error through the log sink and asserts in debug builds; `allocated_bytes()` is unchanged so the still-live allocation stays counted. |
+| `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free, to switch to or restore from the private stream's context, or to synchronize the private stream | No exception. cuCascade logs an error through the log sink and asserts in debug builds. When the free itself does not complete, `allocated_bytes()` is unchanged so the still-live allocation stays counted; if restoring the context fails after the free completes, `allocated_bytes()` has already dropped and the calling thread's context is not restored. |
 
 The exception type is chosen from the CUDA status code, never from the message. No CCCL or RMM-internal exception type such as `rmm::cuda_error` reaches callers. An out-of-memory error leaves the pool usable for later requests. Missing HostNuma support and a nonexistent node are not told apart by type, and there is no fallback to another allocator.
 
@@ -512,7 +512,7 @@ The configured devices are those in `accessing_devices()`.
 
 ### Use as cudf's Pinned Provider
 
-The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it.
+The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it. Because `cudf::set_pinned_memory_resource` is process-wide and `rmm::host_device_async_resource_ref` carries no device list, a pool installed there must list every GPU cuDF runs on in `accessing_devices`, or leave `accessing_devices` empty; otherwise cuDF faults when reading its buffers from a kernel on an unlisted GPU (see [Device Access](#device-access)).
 
 ```cpp
 struct scoped_cudf_pinned_provider {

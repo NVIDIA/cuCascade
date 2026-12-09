@@ -1093,21 +1093,42 @@ TEST_CASE("Every visible device can use the pool; sync calls from another device
     stream.sync();
   }
   REQUIRE(cudaSetDevice(0) == cudaSuccess);
+  CUcontext const device_0_context = current_context();
+  REQUIRE(device_0_context != nullptr);
 
-  std::exception_ptr failure;
-  bool intact = false;
+  struct sync_call_state {
+    std::exception_ptr failure;
+    CUcontext before{};
+    CUcontext after_allocate{};
+    CUcontext after_deallocate{};
+    int device_after_allocate{-1};
+    int device_after_deallocate{-1};
+    bool intact{false};
+  } state;
   std::thread{[&] {
     try {
       require_success(cudaSetDevice(1), "cudaSetDevice");
-      void* const ptr = pool.allocate_sync(mib);
-      intact          = host_fill_and_check(ptr, mib);
+      require_success(cudaFree(nullptr), "cudaFree");
+      state.before         = current_context();
+      void* const ptr      = pool.allocate_sync(mib);
+      state.after_allocate = current_context();
+      require_success(cudaGetDevice(&state.device_after_allocate), "cudaGetDevice");
+      state.intact = host_fill_and_check(ptr, mib);
       pool.deallocate_sync(ptr, mib);
+      state.after_deallocate = current_context();
+      require_success(cudaGetDevice(&state.device_after_deallocate), "cudaGetDevice");
     } catch (...) {
-      failure = std::current_exception();
+      state.failure = std::current_exception();
     }
   }}.join();
-  if (failure) { std::rethrow_exception(failure); }
-  CHECK(intact);
+  if (state.failure) { std::rethrow_exception(state.failure); }
+  REQUIRE(state.before != nullptr);
+  REQUIRE(state.before != device_0_context);
+  CHECK(state.after_allocate == state.before);
+  CHECK(state.device_after_allocate == 1);
+  CHECK(state.after_deallocate == state.before);
+  CHECK(state.device_after_deallocate == 1);
+  CHECK(state.intact);
   CHECK(pool.used_bytes() == 0);
 }
 
@@ -2269,30 +2290,19 @@ TEST_CASE("Steady-state calls, noexcept frees, and destruction do not heap-alloc
 {
   if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_NO_HEAP_ALLOC_CHILD")) { return; }
 
-  test_stream stream;
-  std::optional<pinned_host_pool_memory_resource> pool{
-    std::in_place, test_numa_node, pool_limit, pinned_host_pool_options{.initial_pool_bytes = mib}};
-
-  // Warm any one-time CUDA runtime state before arming the allocation counter.
-  void* const warm = pool->allocate_sync(mib);
-  pool->deallocate_sync(warm, mib);
-
-  std::size_t steady_state_allocations{};
+  // Warm any one-time CUDA runtime and driver-table state before arming the allocation counter,
+  // using only sync calls so the calling thread stays without a current context for the sweep.
   {
-    cucascade::test::scoped_allocation_counter counter;
-    counter.fail_from(1);
-    void* const async_ptr = pool->allocate(stream.ref(), mib, pool_alignment);
-    pool->deallocate(stream.ref(), async_ptr, mib, pool_alignment);
-    void* const sync_ptr = pool->allocate_sync(mib);
-    pool->deallocate_sync(sync_ptr, mib);
-    stream.sync();
-    pool.reset();
-    steady_state_allocations = counter.count();
+    pinned_host_pool_memory_resource warm{
+      test_numa_node, pool_limit, pinned_host_pool_options{.initial_pool_bytes = mib}};
+    void* const ptr = warm.allocate_sync(mib);
+    warm.deallocate_sync(ptr, mib);
   }
-  CHECK(steady_state_allocations == 0);
+  REQUIRE(current_context() == nullptr);
 
-  // Sweeping `fail_at` across construction with pre-growth verifies no `std::bad_alloc` strands
-  // async CUDA work or leaks pool state.
+  // Sweeping `fail_at` across construction with pre-growth verifies that each injected allocation
+  // failure surfaces as `std::bad_alloc`, leaves the calling thread without a context or sticky
+  // CUDA error, and leaves construction able to succeed.
   for (std::size_t n = 1;; ++n) {
     std::optional<pinned_host_pool_memory_resource> constructed;
     bool injected = false;
@@ -2311,14 +2321,37 @@ TEST_CASE("Steady-state calls, noexcept frees, and destruction do not heap-alloc
       made = counter.count();
     }
     INFO("fault armed at allocation " << n);
+    CHECK(current_context() == nullptr);
+    CHECK(cudaGetLastError() == cudaSuccess);
     if (made < n) {
       REQUIRE_FALSE(injected);
       REQUIRE(constructed.has_value());
       CHECK(constructed->allocated_bytes() == 0);
+      CHECK(constructed->reserved_bytes() >= mib);
       break;
     }
     REQUIRE(injected);
   }
+
+  test_stream stream;
+  std::optional<pinned_host_pool_memory_resource> pool{
+    std::in_place, test_numa_node, pool_limit, pinned_host_pool_options{.initial_pool_bytes = mib}};
+  void* const warm = pool->allocate_sync(mib);
+  pool->deallocate_sync(warm, mib);
+
+  std::size_t steady_state_allocations{};
+  {
+    cucascade::test::scoped_allocation_counter counter;
+    counter.fail_from(1);
+    void* const async_ptr = pool->allocate(stream.ref(), mib, pool_alignment);
+    pool->deallocate(stream.ref(), async_ptr, mib, pool_alignment);
+    void* const sync_ptr = pool->allocate_sync(mib);
+    pool->deallocate_sync(sync_ptr, mib);
+    stream.sync();
+    pool.reset();
+    steady_state_allocations = counter.count();
+  }
+  CHECK(steady_state_allocations == 0);
 }
 
 // Runs in a child process without the test binary's GPU pool, which `cudaDeviceReset` would
@@ -2353,7 +2386,7 @@ TEST_CASE("A pool built after cudaDeviceReset works", "[pinned_host_pool]")
   use_new_pool();
 }
 
-TEST_CASE("An over-limit allocate_sync throws out_of_memory before switching context",
+TEST_CASE("An over-limit allocate_sync throws out_of_memory without leaving a context",
           "[pinned_host_pool]")
 {
   if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_POOL_SYNC_LIMIT_CHILD")) { return; }

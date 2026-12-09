@@ -417,7 +417,7 @@ void report_failure(CUresult status,
 class context_scope {
  public:
   explicit context_scope(CUcontext context) noexcept
-    : _status{driver().push_current_context(context)}
+    : _context{context}, _status{driver().push_current_context(_context)}
   {
   }
 
@@ -440,10 +440,13 @@ class context_scope {
   {
     if (!std::exchange(_active, false)) { return CUDA_SUCCESS; }
     CUcontext popped{};
-    return driver().pop_current_context(&popped);
+    auto const status = driver().pop_current_context(&popped);
+    assert(status != CUDA_SUCCESS || popped == _context);
+    return status;
   }
 
  private:
+  CUcontext const _context;
   CUresult const _status;
   bool _active{_status == CUDA_SUCCESS};
 };
