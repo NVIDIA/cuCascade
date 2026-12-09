@@ -20,6 +20,7 @@ if(TARGET cucascade_objects)
     cucascade_objects
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/disk_access_limiter.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/driver_stream.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/fixed_size_host_memory_resource.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/memory_reservation.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/memory_reservation_manager.cpp
@@ -29,6 +30,7 @@ if(TARGET cucascade_objects)
             ${CMAKE_CURRENT_SOURCE_DIR}/numa_region_pinned_host_allocator.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/oom_handling_policy.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/pinned_host_pool_memory_resource.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/pinned_host_slab_resource.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/reservation_aware_resource_adaptor.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/reservation_manager_configurator.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/small_pinned_host_memory_resource.cpp
