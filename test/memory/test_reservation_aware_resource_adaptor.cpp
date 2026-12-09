@@ -29,6 +29,7 @@
  * They also cover how growing a reservation is charged to the adaptor's allocated bytes.
  */
 
+#include "utils/allocation_counter.hpp"
 #include "utils/test_memory_resources.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -38,6 +39,7 @@
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/oom_handling_policy.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -52,9 +54,13 @@
 #include <catch2/catch_all.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -114,11 +120,13 @@ constexpr std::size_t chunk = 1 << 20;
 
 /// One GPU space (device 0) over the current device resource, so a test can reserve from it and
 /// attach the reservation to a stream.
-std::unique_ptr<memory_reservation_manager> make_gpu_memory(std::size_t capacity)
+std::unique_ptr<memory_reservation_manager> make_gpu_memory(std::size_t capacity,
+                                                            bool per_stream_reservation = true)
 {
   gpu_memory_space_config config;
   config.device_id                  = 0;
   config.memory_capacity            = capacity;
+  config.per_stream_reservation     = per_stream_reservation;
   config.reservation_limit_fraction = 1.0;
   config.mr_factory_fn              = cucascade::test::make_shared_current_device_resource;
   std::vector<memory_space_config> configs;
@@ -150,6 +158,89 @@ class capture_arena_policy : public reservation_limit_policy {
 
  private:
   reserved_arena** _arena;
+};
+
+/// Counts its calls and gives up, as the default OOM policy does.
+class counting_oom_policy : public oom_handling_policy {
+ public:
+  explicit counting_oom_policy(std::atomic<int>& calls) : _calls(calls) {}
+
+  std::string get_policy_name() const noexcept override { return "counting_oom"; }
+
+ protected:
+  void* do_handle_oom([[maybe_unused]] std::size_t bytes,
+                      [[maybe_unused]] ::cuda::stream_ref stream,
+                      std::exception_ptr eptr,
+                      [[maybe_unused]] RetryFunc retry_alloc) override
+  {
+    _calls.fetch_add(1);
+    std::rethrow_exception(eptr);
+  }
+
+ private:
+  std::atomic<int>& _calls;
+};
+
+/// Blocks in its callback until the test releases it, then gives up. Records whether it was
+/// destroyed, and whether that happened while the callback was still running.
+class blocking_oom_policy : public oom_handling_policy {
+ public:
+  struct shared_state {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered{false};
+    bool released{false};
+    std::atomic<bool> in_callback{false};
+    std::atomic<bool> policy_destroyed{false};
+    std::atomic<bool> destroyed_while_in_callback{false};
+
+    /// False if the callback was not entered in time.
+    [[nodiscard]] bool wait_until_entered()
+    {
+      std::unique_lock lock(mutex);
+      return changed.wait_for(lock, std::chrono::seconds(30), [this] { return entered; });
+    }
+
+    void release()
+    {
+      {
+        std::lock_guard lock(mutex);
+        released = true;
+      }
+      changed.notify_all();
+    }
+  };
+
+  explicit blocking_oom_policy(shared_state& state) : _state(state) {}
+
+  ~blocking_oom_policy() override
+  {
+    if (_state.in_callback.load()) { _state.destroyed_while_in_callback.store(true); }
+    _state.policy_destroyed.store(true);
+  }
+
+  std::string get_policy_name() const noexcept override { return "blocking_oom"; }
+
+ protected:
+  void* do_handle_oom([[maybe_unused]] std::size_t bytes,
+                      [[maybe_unused]] ::cuda::stream_ref stream,
+                      std::exception_ptr eptr,
+                      [[maybe_unused]] RetryFunc retry_alloc) override
+  {
+    _state.in_callback.store(true);
+    {
+      std::unique_lock lock(_state.mutex);
+      _state.entered = true;
+      _state.changed.notify_all();
+      // Bounded, so a failed test does not hang.
+      _state.changed.wait_for(lock, std::chrono::seconds(30), [this] { return _state.released; });
+    }
+    _state.in_callback.store(false);
+    std::rethrow_exception(eptr);
+  }
+
+ private:
+  shared_state& _state;
 };
 
 }  // namespace
@@ -485,6 +576,307 @@ TEST_CASE("Growing a device reservation while another thread allocates past it k
   CHECK(mr->get_total_allocated_bytes() == baseline + grown);  // the reservation stays charged
 
   mr->reset_stream_reservation(stream);
+  CHECK(mr->get_total_allocated_bytes() == baseline);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE(
+  "A reservation override charges memory that outlives its work to a reservation of its own",
+  "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const baseline = mr->get_total_allocated_bytes();
+  auto const gpu      = specific_memory_space{Tier::GPU, 0};
+
+  // The surrounding work: a reservation of four chunks, one of them in use.
+  rmm::cuda_stream stream;
+  REQUIRE(mr->attach_reservation_to_tracker(stream, memory->request_reservation(gpu, 4 * chunk)));
+  void* working = mr->allocate(stream, chunk, 256);
+  REQUIRE(mr->get_allocated_bytes(stream) == chunk);
+
+  // Memory that outlives the work is allocated under a reservation of two chunks of its own.
+  void* kept = nullptr;
+  {
+    auto const charged =
+      mr->override_reservation(stream, memory->request_reservation(gpu, 2 * chunk));
+    kept = mr->allocate(stream, chunk, 256);
+    CHECK(mr->get_allocated_bytes(stream) == chunk);  // the override's, not the work's
+    CHECK(mr->get_total_allocated_bytes() == baseline + 6 * chunk);
+  }
+  // The work's reservation is back and never saw the kept chunk. The override's unused chunk
+  // is released; the kept chunk stays counted, held by no reservation.
+  CHECK(mr->is_stream_tracked(stream));
+  CHECK(mr->get_allocated_bytes(stream) == chunk);
+  CHECK(mr->get_peak_allocated_bytes(stream) == chunk);
+  CHECK(mr->get_total_allocated_bytes() == baseline + 5 * chunk);
+
+  // Freed under an override with no reservation, the kept chunk leaves the total at once and
+  // is not credited to the work's reservation.
+  {
+    auto const uncharged = mr->override_reservation(stream, nullptr);
+    CHECK_FALSE(mr->is_stream_tracked(stream));
+    mr->deallocate(stream, kept, chunk, 256);
+  }
+  CHECK(mr->get_allocated_bytes(stream) == chunk);
+  CHECK(mr->get_total_allocated_bytes() == baseline + 4 * chunk);
+
+  mr->deallocate(stream, working, chunk, 256);
+  mr->reset_stream_reservation(stream);
+  CHECK(mr->get_total_allocated_bytes() == baseline);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("A reservation override leaves an untracked key untracked",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const baseline = mr->get_total_allocated_bytes();
+  auto const gpu      = specific_memory_space{Tier::GPU, 0};
+
+  rmm::cuda_stream stream;
+  void* kept = nullptr;
+  {
+    auto const charged = mr->override_reservation(stream, memory->request_reservation(gpu, chunk));
+    CHECK(mr->is_stream_tracked(stream));
+    kept = mr->allocate(stream, chunk, 256);
+  }
+  CHECK_FALSE(mr->is_stream_tracked(stream));
+  CHECK(mr->get_total_allocated_bytes() == baseline + chunk);
+
+  // The key takes a reservation as any untracked key does.
+  REQUIRE(mr->attach_reservation_to_tracker(stream, memory->request_reservation(gpu, chunk)));
+  mr->reset_stream_reservation(stream);
+
+  mr->deallocate(stream, kept, chunk, 256);
+  CHECK(mr->get_total_allocated_bytes() == baseline);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("Nested reservation overrides are put back in reverse order",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const baseline = mr->get_total_allocated_bytes();
+  auto const gpu      = specific_memory_space{Tier::GPU, 0};
+
+  rmm::cuda_stream stream;
+  REQUIRE(mr->attach_reservation_to_tracker(stream, memory->request_reservation(gpu, 4 * chunk)));
+  void* working = mr->allocate(stream, 2 * chunk, 256);
+  {
+    auto const outer = mr->override_reservation(stream, memory->request_reservation(gpu, chunk));
+    void* in_outer   = mr->allocate(stream, chunk, 256);
+    {
+      auto const inner = mr->override_reservation(stream, nullptr);
+      CHECK_FALSE(mr->is_stream_tracked(stream));
+    }
+    CHECK(mr->get_allocated_bytes(stream) == chunk);  // the outer override again
+    mr->deallocate(stream, in_outer, chunk, 256);
+  }
+  CHECK(mr->get_allocated_bytes(stream) == 2 * chunk);  // the work's reservation again
+
+  mr->deallocate(stream, working, 2 * chunk, 256);
+  mr->reset_stream_reservation(stream);
+  CHECK(mr->get_total_allocated_bytes() == baseline);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("A reservation override rejects a reservation made by another resource",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  auto memory = make_gpu_memory(64 * chunk);
+  auto other  = make_gpu_memory(64 * chunk);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const gpu = specific_memory_space{Tier::GPU, 0};
+
+  rmm::cuda_stream stream;
+  REQUIRE_THROWS_AS(mr->override_reservation(stream, other->request_reservation(gpu, chunk)),
+                    std::invalid_argument);
+  CHECK_FALSE(mr->is_stream_tracked(stream));
+  CHECK(gpu_adaptor(*other)->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("A reservation override without a limit policy uses the resource's default",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const baseline = mr->get_total_allocated_bytes();
+  auto const gpu      = specific_memory_space{Tier::GPU, 0};
+  mr->set_default_policy(std::make_unique<fail_reservation_limit_policy>());
+
+  rmm::cuda_stream stream;
+  {
+    auto const charged = mr->override_reservation(stream, memory->request_reservation(gpu, chunk));
+    CHECK_THROWS_AS(mr->allocate(stream, 2 * chunk, 256), rmm::out_of_memory);
+  }
+  {
+    // A policy named for the override wins over the default.
+    auto const charged =
+      mr->override_reservation(stream,
+                               memory->request_reservation(gpu, chunk),
+                               std::make_unique<ignore_reservation_limit_policy>());
+    void* over = mr->allocate(stream, 2 * chunk, 256);
+    mr->deallocate(stream, over, 2 * chunk, 256);
+  }
+  CHECK(mr->get_total_allocated_bytes() == baseline);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("A reservation override with no reservation still uses its OOM policy",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const baseline = mr->get_total_allocated_bytes();
+
+  rmm::cuda_stream stream;
+  std::atomic<int> calls{0};
+  {
+    auto const uncharged = mr->override_reservation(
+      stream, nullptr, nullptr, std::make_unique<counting_oom_policy>(calls));
+    CHECK_FALSE(mr->is_stream_tracked(stream));
+    CHECK_THROWS_AS(mr->allocate(stream, 128 * chunk, 256), rmm::out_of_memory);
+    CHECK(calls.load() == 1);
+  }
+  // Outside the override the resource's own OOM policy is back.
+  CHECK_THROWS_AS(mr->allocate(stream, 128 * chunk, 256), rmm::out_of_memory);
+  CHECK(calls.load() == 1);
+  CHECK(mr->get_total_allocated_bytes() == baseline);
+}
+
+TEST_CASE("Ending a reservation override after a reset restores the reservation without allocating",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const gpu = specific_memory_space{Tier::GPU, 0};
+
+  rmm::cuda_stream stream;
+  REQUIRE(mr->attach_reservation_to_tracker(stream, memory->request_reservation(gpu, 4 * chunk)));
+  {
+    cucascade::test::scoped_allocation_counter host_allocations;
+    {
+      auto const charged =
+        mr->override_reservation(stream, memory->request_reservation(gpu, chunk));
+      mr->reset_stream_reservation(stream);  // drops the override's reservation only
+      CHECK_FALSE(mr->is_stream_tracked(stream));
+      CHECK(mr->get_total_reserved_bytes() == 4 * chunk);
+
+      // A host memory shortage must not cost the key its reservation.
+      host_allocations.fail_from(host_allocations.count() + 1);
+    }
+  }
+  CHECK(mr->is_stream_tracked(stream));
+  CHECK(mr->get_total_reserved_bytes() == 4 * chunk);
+
+  mr->reset_stream_reservation(stream);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("A reservation override of an untracked key leaves no tracker entry behind",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+
+  rmm::cuda_stream stream;
+  // The first pass may grow the tracker's table; a later one must find it as the first left it.
+  {
+    auto const uncharged = mr->override_reservation(stream, nullptr);
+  }
+  cucascade::test::scoped_allocation_counter host_allocations;
+  {
+    auto const uncharged = mr->override_reservation(stream, nullptr);
+  }
+  auto const per_override = host_allocations.count();
+  CHECK(per_override > 0);  // the entry was released, so it is made again
+  {
+    auto const uncharged = mr->override_reservation(stream, nullptr);
+  }
+  CHECK(host_allocations.count() == 2 * per_override);
+}
+
+TEST_CASE("An allocation outlives the reservation override it started under",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  // Per stream: another thread can allocate on the stream while this one ends the override.
+  auto memory = make_gpu_memory(64 * chunk, true);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const baseline = mr->get_total_allocated_bytes();
+  auto const gpu      = specific_memory_space{Tier::GPU, 0};
+
+  rmm::cuda_stream stream;
+  blocking_oom_policy::shared_state oom;
+  std::atomic<bool> threw{false};
+  std::thread allocating;
+  {
+    auto const charged = mr->override_reservation(stream,
+                                                  memory->request_reservation(gpu, chunk),
+                                                  nullptr,
+                                                  std::make_unique<blocking_oom_policy>(oom));
+    allocating         = std::thread([&] {
+      try {
+        mr->allocate(stream, 128 * chunk, 256);
+      } catch (rmm::out_of_memory const&) {
+        threw.store(true);
+      }
+    });
+    auto const entered = oom.wait_until_entered();
+    if (!entered) { oom.release(); }
+    REQUIRE(entered);
+  }
+  // The override is over, but its state must live until the blocked callback has returned.
+  CHECK_FALSE(oom.policy_destroyed.load());
+  oom.release();
+  allocating.join();
+  CHECK(threw.load());
+  CHECK(oom.policy_destroyed.load());
+  CHECK(oom.destroyed_while_in_callback.load() == false);
+  CHECK_FALSE(mr->is_stream_tracked(stream));
   CHECK(mr->get_total_allocated_bytes() == baseline);
   CHECK(mr->get_total_reserved_bytes() == 0);
 }

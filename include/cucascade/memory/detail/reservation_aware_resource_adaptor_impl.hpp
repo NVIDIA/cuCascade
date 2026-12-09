@@ -84,11 +84,13 @@ class reservation_aware_resource_adaptor_impl {
    * @brief Reservation state
    */
   struct stream_ordered_tracker_state {
-    std::unique_ptr<device_reserved_arena>
-      memory_reservation;  /// Stream memory reservation (may be null)
-    std::unique_ptr<reservation_limit_policy>
-      reservation_policy;                             /// Reservation policy for this stream
-    std::unique_ptr<oom_handling_policy> oom_policy;  /// out-of-memory handling policy
+    /// Stream memory reservation. Null in an override without a reservation, which keeps the key
+    /// untracked and only carries an OOM policy.
+    std::unique_ptr<device_reserved_arena> memory_reservation;
+    /// Reservation policy for this stream. Null in an override: the resource's default applies.
+    std::unique_ptr<reservation_limit_policy> reservation_policy;
+    /// Out-of-memory handling policy. Null in an override: the resource's default applies.
+    std::unique_ptr<oom_handling_policy> oom_policy;
 
     friend class reservation_aware_resource_adaptor_impl;
 
@@ -118,10 +120,48 @@ class reservation_aware_resource_adaptor_impl {
                                                std::unique_ptr<reservation_limit_policy> policy,
                                                std::unique_ptr<oom_handling_policy> oom_policy) = 0;
 
-    virtual stream_ordered_tracker_state* get_tracker_state(::cuda::stream_ref stream) = 0;
-
-    virtual const stream_ordered_tracker_state* get_tracker_state(
+    /// The state of @p stream's key, or null. The result keeps the state alive while it is used,
+    /// where another thread can replace it (a per-stream key).
+    virtual std::shared_ptr<stream_ordered_tracker_state> get_tracker_state(
       ::cuda::stream_ref stream) const = 0;
+
+    /// Starts an override: swaps the state of @p stream's key with @p state and keeps the key's
+    /// entry until the matching end_override. Either state may be null.
+    virtual void begin_override(::cuda::stream_ref stream,
+                                std::shared_ptr<stream_ordered_tracker_state>& state) = 0;
+
+    /// Ends an override: swaps the state of @p stream's key with @p state. Does not allocate.
+    virtual void end_override(::cuda::stream_ref stream,
+                              std::shared_ptr<stream_ordered_tracker_state>& state) noexcept = 0;
+  };
+
+  /**
+   * @brief Replaces the reservation a tracker key is charged to, for the life of this object
+   *
+   * Returned by `override_reservation`. Destruction puts the replaced reservation back and
+   * releases the unused part of the overriding one; memory still allocated under the overriding
+   * reservation stays counted in the resource's total and is no longer held by a reservation.
+   *
+   * Destroy it on the thread that created it, before the adaptor, and in reverse order of
+   * creation when overrides of one key nest.
+   */
+  class reservation_override {
+   public:
+    reservation_override(reservation_override const&)            = delete;
+    reservation_override& operator=(reservation_override const&) = delete;
+    reservation_override& operator=(reservation_override&&)      = delete;
+    reservation_override(reservation_override&& other) noexcept;
+    ~reservation_override();
+
+   private:
+    friend class reservation_aware_resource_adaptor_impl;
+    reservation_override(reservation_aware_resource_adaptor_impl& impl,
+                         ::cuda::stream_ref stream,
+                         std::shared_ptr<stream_ordered_tracker_state> replaced) noexcept;
+
+    reservation_aware_resource_adaptor_impl* _impl;
+    ::cuda::stream_ref _stream;
+    std::shared_ptr<stream_ordered_tracker_state> _replaced;
   };
 
   enum class AllocationTrackingScope {
@@ -190,6 +230,13 @@ class reservation_aware_resource_adaptor_impl {
     std::unique_ptr<oom_handling_policy> stream_oom_policy              = nullptr);
 
   void reset_stream_reservation(::cuda::stream_ref stream);
+
+  [[nodiscard]] reservation_override override_reservation(
+    ::cuda::stream_ref stream,
+    std::unique_ptr<reservation> reserved_bytes,
+    std::unique_ptr<reservation_limit_policy> stream_reservation_policy = nullptr,
+    std::unique_ptr<oom_handling_policy> stream_oom_policy              = nullptr);
+
   void set_default_policy(std::unique_ptr<reservation_limit_policy> policy);
   const reservation_limit_policy& get_default_reservation_policy() const;
   const oom_handling_policy& get_default_oom_handling_policy() const;
@@ -233,16 +280,23 @@ class reservation_aware_resource_adaptor_impl {
   bool grow_reservation_by(device_reserved_arena& arena, std::size_t bytes);
   void shrink_reservation_to_fit(device_reserved_arena& arena);
   std::size_t untrack_allocation(device_reserved_arena& arena, std::size_t bytes) noexcept;
-  void* do_allocate_managed(std::size_t bytes, ::cuda::stream_ref stream);
+  void* do_allocate_managed(std::size_t bytes,
+                            oom_handling_policy& oom_policy,
+                            ::cuda::stream_ref stream);
   void* do_allocate_managed(std::size_t bytes,
                             stream_ordered_tracker_state* state,
                             ::cuda::stream_ref stream);
+  /// The state of @p stream's key if it holds a reservation, else null.
+  std::shared_ptr<stream_ordered_tracker_state> get_reserved_state(::cuda::stream_ref stream) const;
+  std::shared_ptr<reservation_limit_policy> default_reservation_policy() const;
   void* do_allocate_unmanaged(std::size_t bytes,
                               std::size_t tracking_bytes,
                               ::cuda::stream_ref stream);
   bool do_reserve(std::size_t size_bytes, std::size_t limit_bytes);
   std::size_t do_reserve_upto(std::size_t size_bytes, std::size_t limit_bytes);
   void do_release_reservation(device_reserved_arena* reservation) noexcept;
+  void restore_reservation(::cuda::stream_ref stream,
+                           std::shared_ptr<stream_ordered_tracker_state> replaced) noexcept;
 
   memory_space_id _space_id;
   rmm::device_async_resource_ref _upstream;
@@ -254,7 +308,9 @@ class reservation_aware_resource_adaptor_impl {
   std::atomic<size_t> _number_of_allocations{0UL};
   utils::atomic_bounded_counter<std::size_t> _total_allocated_bytes{0UL};
   utils::atomic_peak_tracker<std::size_t> _peak_total_allocated_bytes{0UL};
-  std::unique_ptr<reservation_limit_policy> _default_reservation_policy;
+  /// Guards _default_reservation_policy, which set_default_policy can replace while it is in use.
+  mutable std::mutex _default_policy_mutex;
+  std::shared_ptr<reservation_limit_policy> _default_reservation_policy;
   std::unique_ptr<oom_handling_policy> _default_oom_policy;
 };
 

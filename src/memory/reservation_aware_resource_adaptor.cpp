@@ -37,6 +37,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace cucascade {
 namespace memory {
@@ -47,18 +48,33 @@ using device_reserved_arena        = impl_type::device_reserved_arena;
 
 namespace {
 
+/// One tracker key. `overrides` counts the live overrides of the key: its entry stays in the map
+/// while they last, so ending an override finds it without allocating.
+struct tracker_slot {
+  std::shared_ptr<stream_ordered_tracker_state> state;
+  std::size_t overrides{0};
+};
+
+[[nodiscard]] bool holds_reservation(tracker_slot const& slot) noexcept
+{
+  return slot.state && slot.state->memory_reservation;
+}
+
 struct stream_ordered_allocation_tracker : public impl_type::allocation_tracker_iface {
   mutable std::mutex mutex;
-  std::unordered_map<cudaStream_t, std::unique_ptr<stream_ordered_tracker_state>> stream_stats_map;
+  std::unordered_map<cudaStream_t, tracker_slot> stream_stats_map;
 
   stream_ordered_allocation_tracker() = default;
 
   void reset_tracker_state(::cuda::stream_ref stream) override
   {
+    // Destroyed after the lock is released: it may be the last owner of a reservation.
+    std::shared_ptr<stream_ordered_tracker_state> dropped;
     std::lock_guard lock(mutex);
     auto it = stream_stats_map.find(stream.get());
     if (it == stream_stats_map.end()) { return; }
-    stream_stats_map.erase(stream.get());
+    dropped = std::move(it->second.state);
+    if (it->second.overrides == 0) { stream_stats_map.erase(it); }
   }
 
   void assign_reservation_to_tracker(::cuda::stream_ref stream,
@@ -66,30 +82,42 @@ struct stream_ordered_allocation_tracker : public impl_type::allocation_tracker_
                                      std::unique_ptr<reservation_limit_policy> policy,
                                      std::unique_ptr<oom_handling_policy> oom_policy) override
   {
+    auto state = std::make_shared<stream_ordered_tracker_state>(
+      std::move(arena), std::move(policy), std::move(oom_policy));
     std::lock_guard lock(mutex);
-    auto it = stream_stats_map.find(stream.get());
-    if (it != stream_stats_map.end()) {
+    auto& slot = stream_stats_map[stream.get()];
+    if (holds_reservation(slot)) {
       throw rmm::logic_error("Stream already has reservation state set");
     }
-
-    stream_stats_map[stream.get()] = std::make_unique<stream_ordered_tracker_state>(
-      std::move(arena), std::move(policy), std::move(oom_policy));
+    slot.state = std::move(state);
   }
 
-  stream_ordered_tracker_state* get_tracker_state(::cuda::stream_ref stream) override
+  std::shared_ptr<stream_ordered_tracker_state> get_tracker_state(
+    ::cuda::stream_ref stream) const override
   {
     std::lock_guard lock(mutex);
     auto it = stream_stats_map.find(stream.get());
     if (it == stream_stats_map.end()) { return nullptr; }
-    return it->second.get();
+    return it->second.state;
   }
 
-  const stream_ordered_tracker_state* get_tracker_state(::cuda::stream_ref stream) const override
+  void begin_override(::cuda::stream_ref stream,
+                      std::shared_ptr<stream_ordered_tracker_state>& state) override
+  {
+    std::lock_guard lock(mutex);
+    auto& slot = stream_stats_map[stream.get()];
+    ++slot.overrides;
+    std::swap(slot.state, state);
+  }
+
+  void end_override(::cuda::stream_ref stream,
+                    std::shared_ptr<stream_ordered_tracker_state>& state) noexcept override
   {
     std::lock_guard lock(mutex);
     auto it = stream_stats_map.find(stream.get());
-    if (it == stream_stats_map.end()) { return nullptr; }
-    return it->second.get();
+    if (it == stream_stats_map.end()) { return; }
+    std::swap(it->second.state, state);
+    if (--it->second.overrides == 0 && !it->second.state) { stream_stats_map.erase(it); }
   }
 };
 
@@ -107,8 +135,7 @@ struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
   //
   // Keyed by `this` so each adaptor sees only the reservation state assigned
   // to it. Thread-local storage keeps lookup lock-free within the thread.
-  using state_map = std::unordered_map<ptds_allocation_tracker const*,
-                                       std::unique_ptr<stream_ordered_tracker_state>>;
+  using state_map = std::unordered_map<ptds_allocation_tracker const*, tracker_slot>;
   static state_map& tls_states() noexcept
   {
     thread_local state_map map;
@@ -119,7 +146,11 @@ struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
 
   void reset_tracker_state([[maybe_unused]] ::cuda::stream_ref stream) override
   {
-    tls_states().erase(this);
+    auto& map = tls_states();
+    auto it   = map.find(this);
+    if (it == map.end()) { return; }
+    it->second.state.reset();
+    if (it->second.overrides == 0) { map.erase(it); }
   }
 
   void assign_reservation_to_tracker([[maybe_unused]] ::cuda::stream_ref stream,
@@ -127,26 +158,43 @@ struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
                                      std::unique_ptr<reservation_limit_policy> policy,
                                      std::unique_ptr<oom_handling_policy> oom_policy) override
   {
-    auto& slot = tls_states()[this];
-    if (slot) { throw rmm::logic_error("Thread already has reservation state set"); }
-    slot = std::make_unique<stream_ordered_tracker_state>(
+    auto state = std::make_shared<stream_ordered_tracker_state>(
       std::move(arena), std::move(policy), std::move(oom_policy));
+    auto& map  = tls_states();
+    auto& slot = map[this];
+    if (holds_reservation(slot)) {
+      throw rmm::logic_error("Thread already has reservation state set");
+    }
+    slot.state = std::move(state);
   }
 
-  stream_ordered_tracker_state* get_tracker_state(
-    [[maybe_unused]] ::cuda::stream_ref stream) override
-  {
-    auto& map = tls_states();
-    auto it   = map.find(this);
-    return (it == map.end()) ? nullptr : it->second.get();
-  }
-
-  const stream_ordered_tracker_state* get_tracker_state(
+  std::shared_ptr<stream_ordered_tracker_state> get_tracker_state(
     [[maybe_unused]] ::cuda::stream_ref stream) const override
   {
     auto& map = tls_states();
     auto it   = map.find(this);
-    return (it == map.end()) ? nullptr : it->second.get();
+    if (it == map.end()) { return nullptr; }
+    // Only this thread can replace the state, so the result does not need to own it: an alias
+    // with no owner costs no reference count on the allocation path.
+    return {std::shared_ptr<void>{}, it->second.state.get()};
+  }
+
+  void begin_override([[maybe_unused]] ::cuda::stream_ref stream,
+                      std::shared_ptr<stream_ordered_tracker_state>& state) override
+  {
+    auto& slot = tls_states()[this];
+    ++slot.overrides;
+    std::swap(slot.state, state);
+  }
+
+  void end_override([[maybe_unused]] ::cuda::stream_ref stream,
+                    std::shared_ptr<stream_ordered_tracker_state>& state) noexcept override
+  {
+    auto& map = tls_states();
+    auto it   = map.find(this);
+    if (it == map.end()) { return; }
+    std::swap(it->second.state, state);
+    if (--it->second.overrides == 0 && !it->second.state) { map.erase(it); }
   }
 };
 
@@ -183,7 +231,7 @@ stream_ordered_tracker_state::stream_ordered_tracker_state(
 }
 
 std::size_t impl_type::stream_ordered_tracker_state::check_reservation_and_handle_overflow(
-  [[maybe_unused]] impl_type& adaptor, std::size_t allocation_size, ::cuda::stream_ref stream)
+  impl_type& adaptor, std::size_t allocation_size, ::cuda::stream_ref stream)
 {
   int64_t stream_tracking_size       = static_cast<int64_t>(allocation_size);
   std::size_t upstream_tracking_size = allocation_size;
@@ -195,12 +243,15 @@ std::size_t impl_type::stream_ordered_tracker_state::check_reservation_and_handl
     memory_reservation->allocated_bytes.try_add(stream_tracking_size, reservation_size);
   if (!success) {
     boundary_lock.unlock();  // the policy may grow the reservation, which takes the lock
-    if (reservation_policy) {
+    // An override that names no policy uses the resource's default, kept alive while it runs.
+    auto const default_policy = reservation_policy ? nullptr : adaptor.default_reservation_policy();
+    auto* policy = reservation_policy ? reservation_policy.get() : default_policy.get();
+    if (policy != nullptr) {
       std::lock_guard lock(_arbitration_mutex);
-      reservation_policy->handle_over_reservation(stream,
-                                                  allocation_size,
-                                                  static_cast<std::size_t>(post_allocation_inc),
-                                                  memory_reservation.get());
+      policy->handle_over_reservation(stream,
+                                      allocation_size,
+                                      static_cast<std::size_t>(post_allocation_inc),
+                                      memory_reservation.get());
     }
     // The allocation crosses the end of the reservation. Count it against the current size (the
     // policy may just have grown it).
@@ -293,7 +344,7 @@ std::size_t impl_type::get_available_memory() const noexcept
 std::size_t impl_type::get_available_memory(::cuda::stream_ref stream) const noexcept
 {
   auto upstream_available_memory = get_available_memory();
-  if (auto* state = _allocation_tracker->get_tracker_state(stream); state) {
+  if (auto const state = get_reserved_state(stream); state) {
     upstream_available_memory += state->memory_reservation->get_available_memory();
   }
   return upstream_available_memory;
@@ -302,7 +353,7 @@ std::size_t impl_type::get_available_memory(::cuda::stream_ref stream) const noe
 std::size_t impl_type::get_available_memory_print(::cuda::stream_ref stream) const noexcept
 {
   auto upstream_available_memory = get_available_memory();
-  if (auto* state = _allocation_tracker->get_tracker_state(stream); state) {
+  if (auto const state = get_reserved_state(stream); state) {
     upstream_available_memory += state->memory_reservation->get_available_memory();
   }
   return upstream_available_memory;
@@ -310,7 +361,7 @@ std::size_t impl_type::get_available_memory_print(::cuda::stream_ref stream) con
 
 std::size_t impl_type::get_allocated_bytes(::cuda::stream_ref stream) const
 {
-  const auto* stats = _allocation_tracker->get_tracker_state(stream);
+  auto const stats = get_reserved_state(stream);
   return stats ? static_cast<std::size_t>(
                    std::max(int64_t{0}, stats->memory_reservation->allocated_bytes.load()))
                : 0;
@@ -318,7 +369,7 @@ std::size_t impl_type::get_allocated_bytes(::cuda::stream_ref stream) const
 
 std::size_t impl_type::get_peak_allocated_bytes(::cuda::stream_ref stream) const
 {
-  const auto* stats = _allocation_tracker->get_tracker_state(stream);
+  auto const stats = get_reserved_state(stream);
   return stats ? static_cast<std::size_t>(
                    std::max(int64_t{0}, stats->memory_reservation->peak_allocated_bytes.peak()))
                : 0;
@@ -333,7 +384,7 @@ std::size_t impl_type::get_peak_total_allocated_bytes() const
 
 void impl_type::reset_peak_allocated_bytes(::cuda::stream_ref stream)
 {
-  auto* stats = _allocation_tracker->get_tracker_state(stream);
+  auto const stats = get_reserved_state(stream);
   if (stats) { stats->memory_reservation->peak_allocated_bytes.reset(0); }
 }
 
@@ -341,7 +392,21 @@ std::size_t impl_type::get_total_reserved_bytes() const { return _total_reserved
 
 bool impl_type::is_stream_tracked(::cuda::stream_ref stream) const
 {
-  return _allocation_tracker->get_tracker_state(stream) != nullptr;
+  return get_reserved_state(stream) != nullptr;
+}
+
+std::shared_ptr<stream_ordered_tracker_state> impl_type::get_reserved_state(
+  ::cuda::stream_ref stream) const
+{
+  auto state = _allocation_tracker->get_tracker_state(stream);
+  if (state && !state->memory_reservation) { state.reset(); }
+  return state;
+}
+
+std::shared_ptr<reservation_limit_policy> impl_type::default_reservation_policy() const
+{
+  std::lock_guard lock(_default_policy_mutex);
+  return _default_reservation_policy;
 }
 
 bool impl_type::attach_reservation_to_tracker(
@@ -350,8 +415,7 @@ bool impl_type::attach_reservation_to_tracker(
   std::unique_ptr<reservation_limit_policy> stream_reservation_policy,
   std::unique_ptr<oom_handling_policy> stream_oom_policy)
 {
-  auto* stats = _allocation_tracker->get_tracker_state(stream);
-  if (stats) { return false; }
+  if (get_reserved_state(stream)) { return false; }
 
   if (!stream_reservation_policy) {
     stream_reservation_policy = make_default_reservation_limit_policy();
@@ -371,6 +435,62 @@ bool impl_type::attach_reservation_to_tracker(
 void impl_type::reset_stream_reservation(::cuda::stream_ref stream)
 {
   _allocation_tracker->reset_tracker_state(stream);
+}
+
+impl_type::reservation_override::reservation_override(
+  impl_type& impl,
+  ::cuda::stream_ref stream,
+  std::shared_ptr<stream_ordered_tracker_state> replaced) noexcept
+  : _impl(&impl), _stream(stream), _replaced(std::move(replaced))
+{
+}
+
+impl_type::reservation_override::reservation_override(reservation_override&& other) noexcept
+  : _impl(std::exchange(other._impl, nullptr)),
+    _stream(other._stream),
+    _replaced(std::move(other._replaced))
+{
+}
+
+impl_type::reservation_override::~reservation_override()
+{
+  if (_impl != nullptr) { _impl->restore_reservation(_stream, std::move(_replaced)); }
+}
+
+impl_type::reservation_override impl_type::override_reservation(
+  ::cuda::stream_ref stream,
+  std::unique_ptr<reservation> reserved_bytes,
+  std::unique_ptr<reservation_limit_policy> stream_reservation_policy,
+  std::unique_ptr<oom_handling_policy> stream_oom_policy)
+{
+  // Policies left null fall back to the resource's defaults when they are needed.
+  std::shared_ptr<stream_ordered_tracker_state> state;
+  if (reserved_bytes) {
+    auto* arena = dynamic_cast<device_reserved_arena*>(reserved_bytes->_arena.get());
+    if (arena == nullptr || arena->_impl != this) {
+      throw std::invalid_argument(
+        "override_reservation: the reservation was not made by this memory resource");
+    }
+    // Built before the arena changes hands, so a failed allocation leaves the reservation whole.
+    state = std::make_shared<stream_ordered_tracker_state>(
+      nullptr, std::move(stream_reservation_policy), std::move(stream_oom_policy));
+    reserved_bytes->_arena.release();
+    state->memory_reservation.reset(arena);
+  } else if (stream_oom_policy) {
+    // No reservation to charge: the state only carries the OOM policy.
+    state = std::make_shared<stream_ordered_tracker_state>(
+      nullptr, nullptr, std::move(stream_oom_policy));
+  }
+  _allocation_tracker->begin_override(stream, state);
+  return reservation_override{*this, stream, std::move(state)};
+}
+
+void impl_type::restore_reservation(::cuda::stream_ref stream,
+                                    std::shared_ptr<stream_ordered_tracker_state> replaced) noexcept
+{
+  // `replaced` leaves holding the overriding state. Its reservation is released with it, here or
+  // when an allocation still using it on another thread finishes.
+  _allocation_tracker->end_override(stream, replaced);
 }
 
 std::unique_ptr<reserved_arena> impl_type::reserve(std::size_t bytes,
@@ -427,28 +547,31 @@ void* impl_type::allocate(::cuda::stream_ref stream,
                           std::size_t bytes,
                           [[maybe_unused]] std::size_t alignment)
 {
-  auto* reservation_state = _allocation_tracker->get_tracker_state(stream);
-  if (reservation_state != nullptr) {
-    return do_allocate_managed(bytes, reservation_state, stream);
-  } else {
-    return do_allocate_managed(bytes, stream);
+  // Owned for the whole allocation: another thread may end an override of a per-stream key.
+  auto const state = _allocation_tracker->get_tracker_state(stream);
+  if (state && state->memory_reservation) {
+    return do_allocate_managed(bytes, state.get(), stream);
   }
+  auto& oom_policy = (state && state->oom_policy) ? *state->oom_policy : *_default_oom_policy;
+  return do_allocate_managed(bytes, oom_policy, stream);
 }
 
-void* impl_type::do_allocate_managed(std::size_t bytes, ::cuda::stream_ref stream)
+void* impl_type::do_allocate_managed(std::size_t bytes,
+                                     oom_handling_policy& oom_policy,
+                                     ::cuda::stream_ref stream)
 {
   auto tracking_size = rmm::align_up(bytes, 256);
   try {
     return do_allocate_unmanaged(bytes, tracking_size, stream);
   } catch (...) {
-    return _default_oom_policy->handle_oom(bytes,
-                                           stream,
-                                           std::current_exception(),
-                                           std::bind(&impl_type::do_allocate_unmanaged,
-                                                     this,
-                                                     std::placeholders::_1,
-                                                     tracking_size,
-                                                     std::placeholders::_2));
+    return oom_policy.handle_oom(bytes,
+                                 stream,
+                                 std::current_exception(),
+                                 std::bind(&impl_type::do_allocate_unmanaged,
+                                           this,
+                                           std::placeholders::_1,
+                                           tracking_size,
+                                           std::placeholders::_2));
   }
 }
 
@@ -458,18 +581,19 @@ void* impl_type::do_allocate_managed(std::size_t bytes,
 {
   auto padded_bytes  = rmm::align_up(bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
   auto tracking_size = state->check_reservation_and_handle_overflow(*this, padded_bytes, stream);
+  auto& oom_policy   = state->oom_policy ? *state->oom_policy : *_default_oom_policy;
   try {
     return do_allocate_unmanaged(bytes, tracking_size, stream);
   } catch (...) {
     try {
-      return state->oom_policy->handle_oom(bytes,
-                                           stream,
-                                           std::current_exception(),
-                                           std::bind(&impl_type::do_allocate_unmanaged,
-                                                     this,
-                                                     std::placeholders::_1,
-                                                     tracking_size,
-                                                     std::placeholders::_2));
+      return oom_policy.handle_oom(bytes,
+                                   stream,
+                                   std::current_exception(),
+                                   std::bind(&impl_type::do_allocate_unmanaged,
+                                             this,
+                                             std::placeholders::_1,
+                                             tracking_size,
+                                             std::placeholders::_2));
     } catch (...) {
       // Undo the allocation as a deallocation would. Its upstream charge is not held (it was never
       // made, or was given back when the upstream allocation failed), so settle the difference: a
@@ -541,7 +665,7 @@ void impl_type::deallocate(::cuda::stream_ref stream,
 {
   auto tracking_bytes           = rmm::align_up(bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
   auto upstream_reclaimed_bytes = tracking_bytes;
-  auto* reservation_state       = _allocation_tracker->get_tracker_state(stream);
+  auto const reservation_state  = get_reserved_state(stream);
   if (reservation_state != nullptr) {
     upstream_reclaimed_bytes =
       untrack_allocation(*reservation_state->memory_reservation, tracking_bytes);
@@ -601,7 +725,9 @@ void impl_type::do_release_reservation(device_reserved_arena* arena) noexcept
 
 void impl_type::set_default_policy(std::unique_ptr<reservation_limit_policy> policy)
 {
-  _default_reservation_policy = std::move(policy);
+  std::shared_ptr<reservation_limit_policy> replaced = std::move(policy);
+  std::lock_guard lock(_default_policy_mutex);
+  _default_reservation_policy.swap(replaced);
 }
 
 const reservation_limit_policy& impl_type::get_default_reservation_policy() const
@@ -748,6 +874,19 @@ bool reservation_aware_resource_adaptor::attach_reservation_to_tracker(
 void reservation_aware_resource_adaptor::reset_stream_reservation(::cuda::stream_ref stream)
 {
   get().reset_stream_reservation(stream);
+}
+
+reservation_aware_resource_adaptor::reservation_override
+reservation_aware_resource_adaptor::override_reservation(
+  ::cuda::stream_ref stream,
+  std::unique_ptr<reservation> reserved_bytes,
+  std::unique_ptr<reservation_limit_policy> stream_reservation_policy,
+  std::unique_ptr<oom_handling_policy> stream_oom_policy)
+{
+  return get().override_reservation(stream,
+                                    std::move(reserved_bytes),
+                                    std::move(stream_reservation_policy),
+                                    std::move(stream_oom_policy));
 }
 
 void reservation_aware_resource_adaptor::set_default_policy(
