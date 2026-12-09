@@ -545,6 +545,110 @@ TEST_CASE("data_batch clone preserves tier information", "[data_batch]")
 }
 
 // =============================================================================
+// Properties tests
+// =============================================================================
+
+namespace {
+
+class sorted_on_properties final : public idata_batch_properties {
+ public:
+  explicit sorted_on_properties(int column) : column(column) {}
+  int column;
+};
+
+void register_mock_to_mock(representation_converter_registry& registry)
+{
+  registry.register_converter<mock_data_representation, mock_data_representation>(
+    [](const idata_representation& source,
+       const memory::memory_space* target_space,
+       ::cuda::stream_ref,
+       memory::reservation*) -> std::unique_ptr<idata_representation> {
+      return std::make_unique<mock_data_representation>(target_space->get_tier(),
+                                                        source.get_size_in_bytes());
+    });
+}
+
+}  // namespace
+
+TEST_CASE("data_batch has no properties until some are attached", "[data_batch][properties]")
+{
+  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
+  REQUIRE(batch->get_properties() == nullptr);
+  REQUIRE(batch->to_read_only().get_properties() == nullptr);
+}
+
+TEST_CASE("data_batch properties can be attached, replaced and cleared", "[data_batch][properties]")
+{
+  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
+  auto first = std::make_shared<const sorted_on_properties>(0);
+  batch->set_properties(first);
+  REQUIRE(batch->get_properties() == first);
+  REQUIRE(batch->to_read_only().get_properties() == first);
+  REQUIRE(batch->to_mutable().get_properties() == first);
+
+  auto second = std::make_shared<const sorted_on_properties>(3);
+  batch->set_properties(second);
+  auto const seen = std::dynamic_pointer_cast<const sorted_on_properties>(batch->get_properties());
+  REQUIRE(seen != nullptr);
+  REQUIRE(seen->column == 3);
+
+  batch->set_properties(nullptr);
+  REQUIRE(batch->get_properties() == nullptr);
+}
+
+TEST_CASE("data_batch properties are shared by clones", "[data_batch][properties]")
+{
+  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
+  auto properties = std::make_shared<const sorted_on_properties>(2);
+  batch->set_properties(properties);
+  ::cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+
+  SECTION("clone of a read-only batch")
+  {
+    auto cloned = batch->to_read_only().clone(2, stream);
+    REQUIRE(cloned->get_properties() == properties);
+  }
+  SECTION("clone of a mutable batch")
+  {
+    auto cloned = batch->to_mutable().clone(2, stream);
+    REQUIRE(cloned->get_properties() == properties);
+  }
+  SECTION("clone_to another memory space")
+  {
+    representation_converter_registry registry;
+    register_mock_to_mock(registry);
+    auto host_space = make_mock_memory_space(memory::Tier::HOST, 0);
+    auto cloned     = batch->to_read_only().clone_to<mock_data_representation>(
+      registry, 2, host_space.get(), stream);
+    REQUIRE(cloned->get_properties() == properties);
+    REQUIRE(cloned->to_read_only().get_current_tier() == memory::Tier::HOST);
+  }
+  SECTION("a clone's properties change independently")
+  {
+    auto cloned = batch->to_read_only().clone(2, stream);
+    cloned->set_properties(nullptr);
+    REQUIRE(batch->get_properties() == properties);
+  }
+}
+
+TEST_CASE("data_batch properties survive in-place conversion", "[data_batch][properties]")
+{
+  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
+  auto properties = std::make_shared<const sorted_on_properties>(1);
+  batch->set_properties(properties);
+  representation_converter_registry registry;
+  register_mock_to_mock(registry);
+  auto host_space = make_mock_memory_space(memory::Tier::HOST, 0);
+  {
+    auto mut = batch->to_mutable();
+    mut.convert_to<mock_data_representation>(
+      registry, host_space.get(), ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}});
+  }
+  REQUIRE(batch->to_read_only().get_current_tier() == memory::Tier::HOST);
+  REQUIRE(batch->get_properties() == properties);
+}
+
+// =============================================================================
 // Real GPU data clone tests (TEST-05)
 // =============================================================================
 

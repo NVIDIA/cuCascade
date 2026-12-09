@@ -386,7 +386,9 @@ std::shared_ptr<data_batch> read_only_data_batch::clone(
 {
   if (_batch->_data == nullptr) { throw std::runtime_error("Cannot clone: data is null"); }
   auto cloned_data = _batch->_data->clone(stream);
-  return data_batch::make(new_batch_id, std::move(cloned_data), std::move(probe));
+  auto clone       = data_batch::make(new_batch_id, std::move(cloned_data), std::move(probe));
+  clone->set_properties(_batch->get_properties());
+  return clone;
 }
 
 // ========== mutable_data_batch ==========
@@ -437,7 +439,9 @@ std::shared_ptr<data_batch> mutable_data_batch::clone(
 {
   if (_batch->_data == nullptr) { throw std::runtime_error("Cannot clone: data is null"); }
   auto cloned_data = _batch->_data->clone(stream);
-  return data_batch::make(new_batch_id, std::move(cloned_data), std::move(probe));
+  auto clone       = data_batch::make(new_batch_id, std::move(cloned_data), std::move(probe));
+  clone->set_properties(_batch->get_properties());
+  return clone;
 }
 
 }  // namespace cucascade
