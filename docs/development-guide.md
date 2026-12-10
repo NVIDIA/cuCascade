@@ -52,7 +52,7 @@ Building, testing, benchmarking, and contributing to cuCascade.
 | NVIDIA GPU | Compute capability 7.5+ |
 | NVIDIA Driver | Compatible with the CUDA Toolkit |
 | RMM | Required by the core library (installed with libcudf) |
-| libcudf | Nightly or stable RAPIDS release (see `pixi.toml`); only for `CUCASCADE_BUILD_CUDF` |
+| libcudf | 26.12+ (Pixi provides the stable and nightly RAPIDS releases, see `pixi.toml`); only for `CUCASCADE_BUILD_CUDF` |
 | liburing, OpenSSL, pkg-config | Required by `CUCASCADE_BUILD_IO` (ON by default) |
 
 The easiest way to get all dependencies is via [Pixi](https://pixi.sh/), which manages the full environment.
