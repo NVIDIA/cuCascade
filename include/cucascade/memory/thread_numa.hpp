@@ -51,5 +51,17 @@ int refresh_thread_numa_node() noexcept;
 /// The NUMA node of @p cpu from the sysfs table, or -1 if it is not listed.
 [[nodiscard]] int numa_node_of_cpu(int cpu) noexcept;
 
+/**
+ * @brief The CPU the calling thread runs on, read from its rseq area.
+ *
+ * No system call and no vDSO: one load from the thread's restartable-sequences
+ * area, which the kernel keeps current. Exact at the moment of the read (the
+ * thread may migrate right after). Requires glibc >= 2.35 with rseq
+ * registration enabled (the default) on aarch64 or x86-64.
+ *
+ * @return the CPU id, or -1 when rseq is unavailable for this thread.
+ */
+[[nodiscard]] int rseq_current_cpu() noexcept;
+
 }  // namespace memory
 }  // namespace cucascade

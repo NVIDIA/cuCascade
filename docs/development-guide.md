@@ -110,6 +110,9 @@ cuCascade/
 │   │   ├── fixed_size_host_memory_resource.hpp
 │   │   ├── small_pinned_host_memory_resource.hpp
 │   │   ├── pinned_host_mempool_resource.hpp
+│   │   ├── pinned_host_tcache_resource.hpp
+│   │   ├── detail/pinned_host_tcache_size_classes.hpp
+│   │   ├── numa_pinned_host_tcache_resource.hpp
 │   │   ├── thread_numa.hpp
 │   │   ├── disk_access_limiter.hpp
 │   │   ├── disk_table.hpp

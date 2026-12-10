@@ -33,6 +33,8 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     memory/test_fixed_size_host_memory_resource_reservation_reuse.cpp
     memory/test_numa_affinity.cpp
     memory/test_pinned_host_mempool_resource.cpp
+    memory/test_pinned_host_tcache_resource.cpp
+    memory/test_numa_pinned_host_tcache_resource.cpp
     memory/test_memory_reservation_manager.cpp
     memory/test_notification_channel.cpp
     memory/test_pinned_host_pool_memory_resource.cpp
@@ -192,6 +194,9 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     cudf/test_gpu_to_gpu_converter.cpp
     cudf/test_pinned_host_pool_cudf_provider.cpp
     cudf/test_release_table_stream.cpp
+    # Memory resources used as cuDF's pinned resource
+    memory/test_pinned_host_tcache_resource_cudf.cpp
+    memory/test_numa_pinned_host_tcache_resource_cudf.cpp
     # Main test runner
     unittest.cpp)
 

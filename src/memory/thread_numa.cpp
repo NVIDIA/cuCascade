@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+#include "rseq_cpu.hpp"
+
 #include <cucascade/memory/thread_numa.hpp>
 
 #include <sched.h>
@@ -154,6 +156,14 @@ int cached_thread_numa_node(std::uint32_t refresh_interval) noexcept
   }
   --cache.calls_left;
   return cache.node;
+}
+
+int rseq_current_cpu() noexcept
+{
+  static detail::rseq_location const where = detail::find_rseq();
+  if (!where.usable) { return -1; }
+  int const cpu = detail::rseq_cpu_at(where.offset);
+  return cpu < 0 ? -1 : cpu;
 }
 
 }  // namespace memory

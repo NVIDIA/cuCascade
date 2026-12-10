@@ -1,0 +1,13 @@
+# ThreadSanitizer suppressions for the uninstrumented CUDA vendor libraries.
+#
+# The CUDA driver (and a dynamically linked runtime) synchronize internally with
+# code TSan cannot see, so TSan reports races between their own allocations and
+# mutexes, e.g. when two threads grow the same cudaMemPool_t. Only interceptor
+# calls made from these libraries are suppressed; races in cuCascade (or any
+# instrumented) code are still reported.
+#
+# Used by the `tsan` test preset (`ctest --preset tsan`). To run a test binary
+# directly:
+#   TSAN_OPTIONS="suppressions=$PWD/test/tsan.supp" ./build/tsan/test/cucascade_tests "[tag]"
+called_from_lib:libcuda.so*
+called_from_lib:libcudart.so*
