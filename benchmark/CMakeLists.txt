@@ -36,6 +36,26 @@ set(BENCHMARK_ENABLE_INSTALL
 
 FetchContent_MakeAvailable(benchmark)
 
+# Pinned host allocator benchmarks (throughput/latency, peak memory,
+# fragmentation). They need only the core library, so they are declared before
+# the cudf early return below. Run them through
+# scripts/run_pinned_allocator_benchmarks.py.
+add_executable(cucascade_pinned_allocator_benchmarks
+               ${CMAKE_CURRENT_SOURCE_DIR}/benchmark_pinned_host_allocators.cpp)
+
+target_include_directories(cucascade_pinned_allocator_benchmarks
+                           PRIVATE ${benchmark_SOURCE_DIR}/include)
+
+target_compile_options(
+  cucascade_pinned_allocator_benchmarks
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${CUCASCADE_CXX_WARNING_FLAGS};-Wno-null-dereference>
+    ${CUCASCADE_CUDA_WARNING_FLAGS})
+
+target_link_libraries(
+  cucascade_pinned_allocator_benchmarks
+  PRIVATE cucascade benchmark::benchmark CUDA::cudart_static ${CMAKE_DL_LIBS})
+
 # The benchmarks exercise the cudf-backed representation converters, so they
 # require the cucascade-cudf library. Skip them when it is not built.
 if(NOT CUCASCADE_BUILD_CUDF)

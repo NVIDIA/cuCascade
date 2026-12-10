@@ -141,6 +141,72 @@ pixi run -e s3-bench build-s3-bench
 pixi run -e s3-bench cmake --build build/s3-bench --target cucascade_s3_parquet_io_benchmark
 ```
 
+## Pinned Host Allocator Benchmarks
+
+`cucascade_pinned_allocator_benchmarks` (`benchmark_pinned_host_allocators.cpp`) compares the
+pinned host allocators: `pinned_host_tcache_resource` (A: `same_stream_reuse`, A2:
+`event_per_free`), `numa_pinned_host_tcache_resource` (B: `pinned_threads`, B2:
+`migrating_threads`), `small_pinned_host_memory_resource` (C, pools only requests <= 8 KiB, so
+it runs only workloads within that range), `pinned_host_mempool_resource` (D, cudaMemPool),
+`malloc`/`free` (E, not pinned; reference only) and a harness floor (N: an out-of-line call that
+returns a fixed buffer; the cost of the benchmark loop itself). It needs only the core library
+(no cudf), so it is built whenever the benchmarks are.
+
+Use the runner, which writes the raw output and a `report.md` under
+`results/pinned_allocator/<timestamp>/` (git-ignored):
+
+```bash
+pixi run cmake --preset release -B build/bench
+pixi run cmake --build build/bench --target cucascade_pinned_allocator_benchmarks
+python scripts/run_pinned_allocator_benchmarks.py --repeat 3   # final numbers, ~20 min per run
+python scripts/run_pinned_allocator_benchmarks.py --quick      # smoke run, about 2 minutes
+python scripts/run_pinned_allocator_benchmarks.py --report-only results/pinned_allocator/<dir>
+# Arguments after -- go to the executable:
+python scripts/run_pinned_allocator_benchmarks.py -- --threads=1,8 --benchmark_filter=tp/pair
+```
+
+The runner refuses to start a run when the 1-minute load average is above `--max-load` (1.0)
+unless `--allow-busy` is given (the report then says so). It records the source tree (a hash of
+`git diff HEAD -- src include` plus untracked sources, the `git status --porcelain` hash), the
+binaries' timestamps (warning when a source is newer) and the allocator defaults compiled in.
+With `--repeat N` each run gets its own `run<i>/` directory and the report shows medians across
+runs and a run-to-run spread.
+
+The executable has three sections (`--section=throughput|memory|all`, plus `context` for the
+machine description):
+
+- **Throughput and latency** (Google Benchmark, one benchmark per cell, `--benchmark_out` for
+  JSON). Workloads: allocate+free pairs of a fixed size; a random mix over a live set per thread
+  (rpmalloc-benchmark style, a seeded per-thread trace replayed identically for every allocator);
+  cross-thread frees (n/2 producers only allocate, n/2 consumers only free, through a bounded
+  SPSC ring per pair, so frees go back to the producer's memory); a balanced handoff ring (every
+  thread allocates and frees at the same rate); bursts of 256 allocations then 256 frees; and
+  rotation over 16 streams per thread (stream API only). Threads are pinned fastest core first
+  and start together on a barrier. Each cell is validated once outside the timed region (a
+  pattern written over every held block and checked after all threads wrote it), then: a
+  warm-up, `--reps` windows of at least `--window-ms` and `--min-steps` steps with no per-call
+  timing (each thread reads the clock about every 10 us for its deadline), and latency windows
+  in which calls chosen by a per-thread random gap (mean 64 calls, down to every call for calls
+  of 1 us or more) are timed into a log-linear histogram, repeated until each kind has
+  `--min-samples` samples or `--latency-cap-ms`. The reported time is ns per call (one allocate
+  or one deallocate) of the median thread (true median) in the median repetition; counters hold
+  the median over the fastest cores only, the thread and repetition spread, total Mops/s, steps,
+  machine-wide busy CPUs, driver calls and (tcache) slow-path counters per call, latency
+  percentiles with their sample counts, and the bytes the tcache retains after the run.
+- **Memory** (deterministic traces, `--json-out`): peak memory for the random mix, the same mix
+  with GPU work pending on the blocks at free time (A, A2, D), and a grow / shrink / regrow ramp;
+  external fragmentation at checkpoints of a fill / free 50 % / free to 10 % /
+  refill-with-other-sizes trace; internal fragmentation of each allocator's rounding; reuse of
+  freed blocks by the same and by a larger size; and thread-cache retention (with the threads
+  alive, after they exit, after `trim()`). Every measurement creates fresh allocators and a fresh
+  upstream pool (`initial_pool_size = 0`), so high-water marks are its own. The `malloc`
+  measurements run in a child process each and use its peak RSS (`VmHWM`).
+
+All pinned allocations are capped by `--max-pinned-bytes` (default 2 GiB: the pools'
+`max_pool_size`); cells whose planned live bytes exceed 3/4 of it are skipped with an error. The
+report starts with self-checks (sampled latency consistent with the throughput, machine load per
+cell) and states which numbers are not comparable.
+
 ## Adding New Benchmarks
 
 To add new benchmarks:
