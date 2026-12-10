@@ -275,6 +275,44 @@ Each tracked stream has a `stream_ordered_tracker_state` containing:
 - A `reservation_limit_policy` for handling over-reservation
 - An `oom_handling_policy` for handling allocation failures
 
+### Memory That Outlives Its Work
+
+A key (a stream, or a thread) holds one reservation, and `attach_reservation_to_tracker` refuses a
+key that already has one. Memory allocated by a piece of work is therefore charged to that work's
+reservation, and memory freed there is credited to it, whoever allocated it. For memory that
+outlives the work that allocates it, such as a hash table kept for later work, that gives the wrong
+answers: the work's peak includes the kept memory, and a later free inside other work is credited
+to a reservation that never held the bytes, so the total stays too high until that work ends.
+
+`override_reservation` charges a key to another reservation, or to none, for the life of the
+object it returns. The reservation the key had is set aside untouched and put back afterwards.
+
+```cpp
+// Allocate under a reservation of its own; the surrounding reservation does not see it.
+{
+  auto charged = adaptor->override_reservation(stream, std::move(reservation));
+  kept = build_kept_state(stream);
+}
+// Free with no reservation: the bytes leave the total at once and are credited to nobody.
+{
+  auto uncharged = adaptor->override_reservation(stream, nullptr);
+  kept.reset();
+}
+```
+
+When the first override ends, the unused part of its reservation is released; the memory still
+allocated stays counted in the total and is held by no reservation. Overrides of one key nest and
+must be destroyed in reverse order, on the thread that created them.
+
+An override may name its own limit and OOM policies. One left out falls back to the resource's
+default (`set_default_policy` for the limit policy), and an OOM policy also applies to an override
+with no reservation. Resetting the key while it is overridden drops the overriding reservation
+only, and the one set aside is still put back; ending an override does not allocate host memory.
+A reservation can be attached under an override that has none; it is released when that override
+ends.
+Under per-stream tracking, an allocation another thread has in flight on the stream when the
+override ends finishes against the overriding reservation, which lives until it returns.
+
 ### Allocation Flow
 
 ```mermaid
