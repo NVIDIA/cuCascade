@@ -64,6 +64,16 @@ cudaError_t copy_peer_bytes(void* destination,
                             cudaStream_t stream);
 
 /**
+ * @brief Adds one (modulo 256) to each of @p bytes bytes at @p data with GPU loads and stores
+ *
+ * @p data may be host-pinned memory, such as memory from `pinned_host_pool_memory_resource`, as
+ * long as the device that owns @p stream can access it.
+ *
+ * @return The kernel launch error
+ */
+cudaError_t increment_bytes(void* data, std::size_t bytes, cudaStream_t stream);
+
+/**
  * @brief Launch one thread that spins until @p release is nonzero or @p timeout_ns elapses
  *
  * @p release must be host memory mapped into the device address space, so that the host can end the
