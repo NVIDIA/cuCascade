@@ -150,6 +150,24 @@ class pinned_host_pool_memory_resource_impl {
   [[nodiscard]] void* allocate(::cuda::stream_ref stream, std::size_t bytes, std::size_t alignment);
 
   /**
+   * @brief Enqueues a free of `ptr` ordered on `stream` and subtracts `bytes` from
+   *        `allocated_bytes()` on success; returns `cudaSuccess` for `nullptr` or 0 bytes.
+   *
+   * Does not log, assert, or clear CUDA's sticky error on failure, leaving the allocation live and
+   * counted so an internal caller can handle the status.
+   *
+   * @param stream The stream the free is ordered on.
+   * @param ptr The memory to free.
+   * @param bytes The size passed to the matching allocation.
+   * @param alignment The alignment passed to the matching allocation; checked only in debug builds.
+   * @return `cudaSuccess`, or the failed CUDA runtime status without changing `allocated_bytes()`.
+   */
+  [[nodiscard]] cudaError_t try_deallocate(::cuda::stream_ref stream,
+                                           void* ptr,
+                                           std::size_t bytes,
+                                           std::size_t alignment) noexcept;
+
+  /**
    * @brief Frees `ptr` ordered on `stream`; does nothing for `nullptr` or 0 bytes.
    *
    * @param stream The stream the free is ordered on.

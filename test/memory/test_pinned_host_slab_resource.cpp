@@ -327,6 +327,16 @@ template <typename Function>
   return cucascade::test::run_in_child(marker, 60s, {{"CUCASCADE_TEST_GPU_POOL_BYTES", "0"}});
 }
 
+[[nodiscard]] std::set<std::byte*> block_pointer_set(
+  pinned_host_slab_resource::allocation const& alloc)
+{
+  std::set<std::byte*> ptrs;
+  for (auto const& h : alloc.blocks()) {
+    ptrs.insert(h.data());
+  }
+  return ptrs;
+}
+
 class scoped_driver_api {
  public:
   explicit scoped_driver_api(cucascade::memory::detail::driver_api table) : _table{table}
@@ -346,6 +356,7 @@ struct driver_fault_tracker {
   static inline std::atomic<std::size_t> released_contexts{0};
   static inline std::atomic<std::size_t> created_streams{0};
   static inline std::atomic<std::size_t> destroyed_streams{0};
+  static inline std::atomic<cudaStream_t> last_created_stream{nullptr};
   static inline std::atomic<int> fail_pop_call{0};
   static inline std::atomic<int> pop_calls{0};
 
@@ -355,6 +366,7 @@ struct driver_fault_tracker {
     released_contexts.store(0, std::memory_order_relaxed);
     created_streams.store(0, std::memory_order_relaxed);
     destroyed_streams.store(0, std::memory_order_relaxed);
+    last_created_stream.store(nullptr, std::memory_order_relaxed);
     fail_pop_call.store(fail_pop_at, std::memory_order_relaxed);
     pop_calls.store(0, std::memory_order_relaxed);
   }
@@ -377,7 +389,10 @@ struct driver_fault_tracker {
     table.create_stream = [](CUstream* pstream, unsigned int flags) -> CUresult {
       auto const st = cucascade::memory::detail::loaded_driver_api("pinned_host_slab")
                         .create_stream(pstream, flags);
-      if (st == CUDA_SUCCESS) { created_streams.fetch_add(1, std::memory_order_relaxed); }
+      if (st == CUDA_SUCCESS) {
+        created_streams.fetch_add(1, std::memory_order_relaxed);
+        last_created_stream.store(*pstream, std::memory_order_relaxed);
+      }
       return st;
     };
     table.destroy_stream = [](CUstream stream) -> CUresult {
@@ -397,6 +412,53 @@ struct driver_fault_tracker {
     };
     return table;
   }
+};
+
+struct slab_with_captured_stream {
+  pinned_host_slab_resource slab;
+  cudaStream_t stream;
+};
+
+[[nodiscard]] slab_with_captured_stream make_slab_with_captured_stream(
+  pinned_host_pool_memory_resource const& pool,
+  std::size_t block_size,
+  pinned_host_slab_options const& options)
+{
+  driver_fault_tracker::reset();
+  scoped_driver_api const guard{driver_fault_tracker::make_counting_table()};
+  pinned_host_slab_resource slab{pool, block_size, options};
+  cudaStream_t const stream =
+    driver_fault_tracker::last_created_stream.load(std::memory_order_relaxed);
+  REQUIRE(stream != nullptr);
+  return slab_with_captured_stream{.slab = std::move(slab), .stream = stream};
+}
+
+class scoped_invalidated_stream_capture {
+ public:
+  scoped_invalidated_stream_capture(int device, cudaStream_t stream) : _stream{stream}
+  {
+    REQUIRE(cudaSetDevice(device) == cudaSuccess);
+    REQUIRE(cudaStreamBeginCapture(_stream, cudaStreamCaptureModeRelaxed) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(_stream) == cudaErrorStreamCaptureUnsupported);
+    (void)cudaGetLastError();
+  }
+
+  ~scoped_invalidated_stream_capture() noexcept { reset(); }
+
+  scoped_invalidated_stream_capture(scoped_invalidated_stream_capture const&)            = delete;
+  scoped_invalidated_stream_capture& operator=(scoped_invalidated_stream_capture const&) = delete;
+
+  void reset() noexcept
+  {
+    if (cudaStream_t const stream = std::exchange(_stream, nullptr); stream != nullptr) {
+      cudaGraph_t abandoned{};
+      (void)cudaStreamEndCapture(stream, &abandoned);
+      (void)cudaGetLastError();
+    }
+  }
+
+ private:
+  cudaStream_t _stream{nullptr};
 };
 
 }  // namespace
@@ -1076,14 +1138,8 @@ TEST_CASE("release_blocks, return_blocks, shared slab copies, and lowest-index-f
     REQUIRE(slab.total_blocks() == 8);
     REQUIRE(slab.free_blocks() == 0);
 
-    std::set<std::byte*> chunk0_ptrs;
-    for (auto const& h : chunk0.blocks()) {
-      chunk0_ptrs.insert(h.data());
-    }
-    std::set<std::byte*> chunk1_ptrs;
-    for (auto const& h : chunk1.blocks()) {
-      chunk1_ptrs.insert(h.data());
-    }
+    auto const chunk0_ptrs = block_pointer_set(chunk0);
+    auto const chunk1_ptrs = block_pointer_set(chunk1);
 
     auto c0_handles = chunk0.release_blocks();
     auto c1_handles = chunk1.release_blocks();
@@ -1296,6 +1352,25 @@ TEST_CASE("Slab on a pool narrowed to device 1 never activates device 0 or pollu
       CHECK(slab.allocated_blocks() == 0);
       CHECK_FALSE(primary_context_active(0));
       CHECK(current_context() == nullptr);
+
+      CHECK(slab.release_free_chunks() == 32768);
+      CHECK(slab.total_blocks() == 0);
+      CHECK(pool.allocated_bytes() == 0);
+      CHECK(pool.used_bytes() == 0);
+      CHECK_FALSE(primary_context_active(0));
+      CHECK(current_context() == nullptr);
+
+      // Regrow one chunk and return its block so ~impl() also exercises live-chunk teardown on
+      // device 1 without activating device 0 or polluting the caller's context.
+      {
+        auto regrown = slab.allocate_blocks(4096);
+        REQUIRE(regrown.size() == 1);
+      }
+      REQUIRE(slab.total_blocks() == 4);
+      REQUIRE(slab.free_blocks() == 4);
+      REQUIRE(pool.allocated_bytes() > 0);
+      CHECK_FALSE(primary_context_active(0));
+      CHECK(current_context() == nullptr);
     }
 
     CHECK(pool.allocated_bytes() == 0);
@@ -1505,6 +1580,71 @@ TEST_CASE("Heap-allocation counts and std::bad_alloc strong exception guarantees
     CHECK(pool->allocated_bytes() == 0);
   }
 
+  SECTION(
+    "release_free_chunks performs zero heap allocations without an active debug sink and "
+    "preserves slot index-stack capacity for regrowth")
+  {
+    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+    pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
+
+    auto c0         = slab.allocate_blocks(4 * 4096);
+    auto c0_handles = c0.release_blocks();
+    std::optional<pinned_host_slab_resource::allocation> c1{slab.allocate_blocks(4 * 4096)};
+    REQUIRE(slab.total_blocks() == 8);
+
+    std::size_t noop_partial  = 1;
+    std::size_t released_two  = 0;
+    std::size_t noop_empty    = 1;
+    std::size_t release_alloc = 1;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(1);
+
+      slab.return_blocks(std::span{&c0_handles[1], 3});
+      noop_partial = slab.release_free_chunks();
+      slab.return_blocks(std::span{&c0_handles[0], 1});
+      c1.reset();  // ~allocation() returns chunk 1's 4 blocks
+      released_two  = slab.release_free_chunks();
+      noop_empty    = slab.release_free_chunks();
+      release_alloc = counter.count();
+    }
+    CHECK(noop_partial == 0);
+    CHECK(released_two == 32768);
+    CHECK(noop_empty == 0);
+    CHECK(release_alloc == 0);
+    CHECK(slab.total_blocks() == 0);
+    CHECK(pool.allocated_bytes() == 0);
+
+    // Regrowing into released slot 0 makes only 1 heap allocation (the owner's block_handle
+    // vector) because _chunks, _non_full_words, and slot.free_indices preserved their capacity.
+    std::optional<pinned_host_slab_resource::allocation> regrown;
+    std::size_t regrow_allocs = 0;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(2);
+      regrown.emplace(slab.allocate_blocks(4 * 4096));
+      regrow_allocs = counter.count();
+    }
+    REQUIRE(regrown.has_value());
+    CHECK(regrown->size() == 4);
+    CHECK(regrow_allocs == 1);
+
+    // return_blocks and ~allocation() after slot reuse still make zero heap allocations.
+    auto regrown_handles = regrown->release_blocks();
+    std::optional<pinned_host_slab_resource::allocation> second_regrown{
+      slab.allocate_blocks(4 * 4096)};
+    std::size_t post_reuse_return_allocs = 1;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(1);
+      slab.return_blocks(regrown_handles);
+      second_regrown.reset();
+      post_reuse_return_allocs = counter.count();
+    }
+    CHECK(post_reuse_return_allocs == 0);
+    CHECK(slab.free_blocks() == 8);
+  }
+
   SECTION("fail_at sweep across pinned_host_slab_resource construction leaks nothing")
   {
     pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
@@ -1635,15 +1775,16 @@ class callback_recording_sink final : public cucascade::log::sink {
 }  // namespace
 #endif
 
-TEST_CASE("Debug logging emits outside _mutex only when chunks grow", "[pinned_host_slab]")
+TEST_CASE("Debug logging emits outside _mutex only when chunks grow or release",
+          "[pinned_host_slab]")
 {
 #if !defined(CUCASCADE_MIN_LOG_LEVEL) || CUCASCADE_MIN_LOG_LEVEL <= 1
   if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_SLAB_LOGGING_CHILD")) { return; }
 
   {
     INFO(
-      "multi-chunk growth emits one debug record outside _mutex and warm/teardown paths emit "
-      "none");
+      "multi-chunk growth and multi-chunk release each emit one debug record outside _mutex while "
+      "no-op, warm, and teardown paths emit none");
     pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
     std::optional<pinned_host_slab_resource> slab{
       std::in_place, pool, 4096, pinned_host_slab_options{.blocks_per_chunk = 4}};
@@ -1651,17 +1792,42 @@ TEST_CASE("Debug logging emits outside _mutex only when chunks grow", "[pinned_h
     auto sink = std::make_shared<callback_recording_sink>(&(*slab));
     cucascade::test::scoped_sink const guard{sink, cucascade::log::level::debug};
 
-    // Request 6 blocks -> grows 2 chunks (8 total blocks, 6 allocated).
-    auto first = slab->allocate_blocks(6 * 4096);
+    // Empty-slab release_free_chunks emits zero records.
+    CHECK(slab->release_free_chunks() == 0);
+    CHECK(sink->entries().empty());
+
+    // Request 10 blocks -> grows 3 chunks (12 total blocks, 10 allocated) -> 1 growth record.
+    auto first = slab->allocate_blocks(10 * 4096);
     auto recs  = sink->entries();
     REQUIRE(recs.size() == 1);
     CHECK(recs[0].lvl == cucascade::log::level::debug);
-    CHECK(recs[0].observed_total == 8);
-    CHECK(recs[0].observed_allocated == 6);
+    CHECK(recs[0].observed_total == 12);
+    CHECK(recs[0].observed_allocated == 10);
     CHECK(recs[0].message.find("pinned_host_slab") != std::string::npos);
-    CHECK(recs[0].message.find("2") != std::string::npos);
+    CHECK(recs[0].message.find("3") != std::string::npos);
     CHECK(recs[0].message.find("16384") != std::string::npos);
-    CHECK(recs[0].message.find("8") != std::string::npos);
+    CHECK(recs[0].message.find("12") != std::string::npos);
+
+    // Partially occupied chunks: return 1 block in chunk 2 (now 3 free across slab, 0 chunks fully
+    // free) -> no-op release_free_chunks emits zero records.
+    auto first_handles = first.release_blocks();
+    slab->return_blocks(std::span{&first_handles[9], 1});
+    CHECK(slab->release_free_chunks() == 0);
+    CHECK(sink->entries().size() == 1);
+
+    // Free chunks 1 and 2 while keeping 1 block in chunk 0 -> releasing 2 chunks emits one summary
+    // debug record outside _mutex.
+    slab->return_blocks(std::span{&first_handles[1], 8});
+    CHECK(slab->release_free_chunks() == 32768);
+    recs = sink->entries();
+    REQUIRE(recs.size() == 2);
+    CHECK(recs[1].lvl == cucascade::log::level::debug);
+    CHECK(recs[1].observed_total == 4);
+    CHECK(recs[1].observed_allocated == 1);
+    CHECK(recs[1].message.find("pinned_host_slab") != std::string::npos);
+    CHECK(recs[1].message.find("released 2 chunk(s)") != std::string::npos);
+    CHECK(recs[1].message.find("16384 bytes") != std::string::npos);
+    CHECK(recs[1].message.find("total_blocks=4") != std::string::npos);
 
     // Warm paths and teardown: 0-byte alloc, warm 2-block alloc, release_blocks, return_blocks,
     // allocation destruction, and slab teardown emit zero records.
@@ -1669,11 +1835,11 @@ TEST_CASE("Debug logging emits outside _mutex only when chunks grow", "[pinned_h
     auto warm    = slab->allocate_blocks(2 * 4096);
     auto handles = warm.release_blocks();
     slab->return_blocks(handles);
-    first = {};
-    zero  = {};
+    slab->return_blocks(std::span{&first_handles[0], 1});
+    zero = {};
     sink->clear_slab();
     slab.reset();
-    CHECK(sink->entries().size() == 1);
+    CHECK(sink->entries().size() == 2);
   }
 
   {
@@ -1692,6 +1858,77 @@ TEST_CASE("Debug logging emits outside _mutex only when chunks grow", "[pinned_h
     CHECK(recs[0].lvl == cucascade::log::level::debug);
     CHECK(recs[0].observed_total == 4);
     CHECK(recs[0].observed_allocated == 0);
+  }
+
+  {
+    INFO(
+      "release_free_chunks emits zero records on push or rejected-free failure and one record "
+      "outside _mutex if restore throws after freeing chunks");
+    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+    auto [slab, slab_stream] =
+      make_slab_with_captured_stream(pool, 4096, pinned_host_slab_options{.blocks_per_chunk = 4});
+    {
+      auto alloc = slab.allocate_blocks(8 * 4096);
+      REQUIRE(alloc.size() == 8);
+    }
+
+    auto sink = std::make_shared<callback_recording_sink>(&slab);
+    cucascade::test::scoped_sink const guard{sink, cucascade::log::level::debug};
+
+    // Context push fails before any chunk is freed -> 0 records.
+    {
+      auto table                 = driver_fault_tracker::make_counting_table();
+      table.push_current_context = [](CUcontext) -> CUresult { return CUDA_ERROR_INVALID_CONTEXT; };
+      scoped_driver_api const api_guard{table};
+      CHECK_THROWS_AS((void)slab.release_free_chunks(), cucascade::cuda_error);
+    }
+    CHECK(sink->entries().empty());
+
+    // Rejected chunk free before any chunk is accepted -> 0 records.
+    {
+      scoped_invalidated_stream_capture const bad_capture{pool.accessing_devices().front(),
+                                                          slab_stream};
+      CHECK_THROWS_AS((void)slab.release_free_chunks(), cucascade::cuda_error);
+    }
+    CHECK(sink->entries().empty());
+
+    // Context restore fails after freeing 2 chunks -> 1 debug summary record outside _mutex.
+    {
+      auto const table = driver_fault_tracker::make_counting_table();
+      driver_fault_tracker::reset(1);
+      scoped_driver_api const api_guard{table};
+      CHECK_THROWS_AS((void)slab.release_free_chunks(), cucascade::cuda_error);
+    }
+    auto const recs = sink->entries();
+    REQUIRE(recs.size() == 1);
+    CHECK(recs[0].lvl == cucascade::log::level::debug);
+    CHECK(recs[0].observed_total == 0);
+    CHECK(recs[0].observed_allocated == 0);
+  }
+
+  {
+    INFO(
+      "debug sink reassigning the last owning slab handle during release_free_chunks still "
+      "returns the released byte count safely");
+    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+    pinned_host_slab_resource replacement{pool, 8192, {.blocks_per_chunk = 2}};
+    pinned_host_slab_resource target{pool, 4096, {.blocks_per_chunk = 4}};
+    {
+      auto alloc = target.allocate_blocks(8 * 4096);
+      REQUIRE(alloc.size() == 8);
+    }
+
+    bool sink_reassigned = false;
+    auto sink            = cucascade::log::make_sink([&](cucascade::log::record const&) {
+      target          = replacement;
+      sink_reassigned = true;
+    });
+    cucascade::test::scoped_sink const guard{sink, cucascade::log::level::debug};
+
+    CHECK(target.release_free_chunks() == 32768);
+    CHECK(sink_reassigned);
+    CHECK(target == replacement);
+    CHECK(pool.allocated_bytes() == 0);
   }
 #endif
 }
@@ -1789,4 +2026,784 @@ TEST_CASE("Concurrent multi-threaded slab allocation, return_blocks, and counter
   CHECK(slab.free_blocks() == slab.total_blocks());
   CHECK(slab.total_blocks() > 0);
   CHECK(slab.peak_allocated_blocks() >= 1);
+}
+
+TEST_CASE("release_free_chunks accounting, synchronous pool reclamation, no-trim, and no-auto-OOM",
+          "[pinned_host_slab]")
+{
+  SECTION(
+    "returns usable chunk bytes, synchronously lowers pool allocated and used bytes without "
+    "trimming, and keeps chunks with live blocks")
+  {
+    pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+    // block_size=8192, blocks_per_chunk=4, block_alignment=8192:
+    // usable chunk_bytes = 32768; raw_chunk_bytes = 32768 + (8192 - 256) = 40704.
+    pinned_host_slab_resource slab{pool, 8192, {.blocks_per_chunk = 4, .block_alignment = 8192}};
+
+    // Empty slab releases nothing.
+    CHECK(slab.release_free_chunks() == 0);
+    CHECK(slab.total_blocks() == 0);
+    CHECK(slab.free_blocks() == 0);
+    CHECK(pool.allocated_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+
+    // Grow 3 chunks (12 blocks total).
+    auto c0 = slab.allocate_blocks(4 * 8192);
+    auto c1 = slab.allocate_blocks(4 * 8192);
+    auto c2 = slab.allocate_blocks(4 * 8192);
+    REQUIRE(slab.total_blocks() == 12);
+    REQUIRE(slab.allocated_blocks() == 12);
+    REQUIRE(slab.peak_allocated_blocks() == 12);
+    REQUIRE(pool.allocated_bytes() == 122112);  // 3 * 40704
+    auto const used_at_peak = pool.used_bytes();
+    REQUIRE(used_at_peak >= 122112);
+    auto const reserved_at_peak = pool.reserved_bytes();
+    REQUIRE(reserved_at_peak >= used_at_peak);
+
+    // While every chunk has >= 1 block out (even with 3 of 4 blocks free in each), nothing
+    // releases.
+    auto c0_handles = c0.release_blocks();
+    auto c1_handles = c1.release_blocks();
+    auto c2_handles = c2.release_blocks();
+    slab.return_blocks(std::span{&c0_handles[1], 3});
+    slab.return_blocks(std::span{&c1_handles[1], 3});
+    slab.return_blocks(std::span{&c2_handles[1], 3});
+    REQUIRE(slab.free_blocks() == 9);
+    REQUIRE(slab.allocated_blocks() == 3);
+
+    CHECK(slab.release_free_chunks() == 0);
+    CHECK(slab.total_blocks() == 12);
+    CHECK(slab.free_blocks() == 9);
+    CHECK(slab.allocated_blocks() == 3);
+    CHECK(slab.peak_allocated_blocks() == 12);
+    CHECK(pool.allocated_bytes() == 122112);
+    CHECK(pool.used_bytes() == used_at_peak);
+
+    // Return the last live block in chunks 1 and 2 while keeping 1 block in chunk 0.
+    slab.return_blocks(std::span{&c1_handles[0], 1});
+    slab.return_blocks(std::span{&c2_handles[0], 1});
+    REQUIRE(slab.free_blocks() == 11);
+    REQUIRE(slab.allocated_blocks() == 1);
+
+    // Releasing 2 chunks returns 2 * 32768 = 65536 usable bytes, lowers pool.allocated_bytes() by
+    // 2 * 40704 = 81408, and synchronously reduces pool.used_bytes() without trimming reserved OS
+    // pages.
+    CHECK(slab.release_free_chunks() == 65536);
+    CHECK(slab.total_blocks() == 4);
+    CHECK(slab.free_blocks() == 3);
+    CHECK(slab.allocated_blocks() == 1);
+    CHECK(slab.peak_allocated_blocks() == 12);
+    CHECK(pool.allocated_bytes() == 40704);
+    auto const used_after_partial = pool.used_bytes();
+    CHECK(used_after_partial >= 40704);
+    CHECK(used_after_partial < used_at_peak);
+    CHECK(pool.reserved_bytes() == reserved_at_peak);
+
+    // Return the final block in chunk 0 and release the remaining chunk.
+    slab.return_blocks(std::span{&c0_handles[0], 1});
+    CHECK(slab.release_free_chunks() == 32768);
+    CHECK(slab.total_blocks() == 0);
+    CHECK(slab.free_blocks() == 0);
+    CHECK(slab.allocated_blocks() == 0);
+    CHECK(slab.peak_allocated_blocks() == 12);
+    CHECK(pool.allocated_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+    CHECK(pool.reserved_bytes() == reserved_at_peak);
+  }
+
+  SECTION(
+    "unblocks contiguous pool allocations after a block spike and is never called automatically on "
+    "OOM")
+  {
+    // Pool sized for exactly 2 chunks of 4 * 4096 B (2 * 20224 = 40448 B).
+    constexpr std::size_t two_chunk_cap = 2 * ((4 * 4096) + (4096 - 256));
+    pinned_host_pool_memory_resource pool{test_numa_node, two_chunk_cap};
+    pinned_host_slab_resource spike_slab{pool, 4096, {.blocks_per_chunk = 4}};
+    pinned_host_slab_resource second_slab{pool, 4096, {.blocks_per_chunk = 4}};
+
+    {
+      auto spike = spike_slab.allocate_blocks(8 * 4096);
+      REQUIRE(spike.size() == 8);
+    }
+    REQUIRE(spike_slab.total_blocks() == 8);
+    REQUIRE(spike_slab.free_blocks() == 8);
+    REQUIRE(pool.allocated_bytes() == two_chunk_cap);
+
+    // Free blocks cached in spike_slab starve both contiguous pool requests and another slab on
+    // the same pool; OOM never triggers automatic chunk release.
+    CHECK_THROWS_AS((void)pool.allocate_sync(32768), rmm::out_of_memory);
+    CHECK_THROWS_AS((void)second_slab.allocate_blocks(4096), rmm::out_of_memory);
+    CHECK(spike_slab.total_blocks() == 8);
+    CHECK(spike_slab.free_blocks() == 8);
+
+    // Explicit release_free_chunks hands both chunks back to the pool so contiguous allocation
+    // succeeds immediately.
+    CHECK(spike_slab.release_free_chunks() == 32768);
+    CHECK(pool.allocated_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+
+    void* const contiguous = pool.allocate_sync(32768);
+    REQUIRE(contiguous != nullptr);
+    std::memset(contiguous, 0xAB, 32768);
+    pool.deallocate_sync(contiguous, 32768);
+    CHECK(pool.allocated_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+  }
+}
+
+TEST_CASE("release_free_chunks placement, interior-hole release, and lowest-slot reuse",
+          "[pinned_host_slab]")
+{
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+
+  SECTION(
+    "retaining 1 block in chunk 0 releases chunks 1 and 2, draws from chunk 0 before growing, and "
+    "reuses released slots lowest-first")
+  {
+    pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
+
+    auto c0 = slab.allocate_blocks(4 * 4096);
+    auto c1 = slab.allocate_blocks(4 * 4096);
+    auto c2 = slab.allocate_blocks(4 * 4096);
+    REQUIRE(slab.total_blocks() == 12);
+
+    auto const c0_ptrs = block_pointer_set(c0);
+
+    auto c0_handles = c0.release_blocks();
+    // Keep 1 block in chunk 0; return the other 3 blocks in chunk 0 and all blocks in chunks 1 & 2.
+    slab.return_blocks(std::span{&c0_handles[1], 3});
+    c1 = {};
+    c2 = {};
+
+    CHECK(slab.release_free_chunks() == 32768);
+    CHECK(slab.total_blocks() == 4);
+    CHECK(slab.free_blocks() == 3);
+    CHECK(slab.allocated_blocks() == 1);
+
+    // New 3-block allocation draws from chunk 0's remaining free blocks without growing.
+    auto from_c0 = slab.allocate_blocks(3 * 4096);
+    REQUIRE(from_c0.size() == 3);
+    CHECK(slab.total_blocks() == 4);
+    CHECK(slab.free_blocks() == 0);
+    for (auto const& h : from_c0.blocks()) {
+      CHECK(c0_ptrs.contains(h.data()));
+    }
+
+    // Grow two replacement chunks into the released slots (slots 1 and 2).
+    auto new_s1 = slab.allocate_blocks(4 * 4096);
+    auto new_s2 = slab.allocate_blocks(4 * 4096);
+    REQUIRE(slab.total_blocks() == 12);
+    REQUIRE(slab.free_blocks() == 0);
+
+    test_stream stream;
+    require_round_trip(new_s1, 0, stream, 0x5A);
+
+    auto const new_s1_ptrs = block_pointer_set(new_s1);
+    auto const new_s2_ptrs = block_pointer_set(new_s2);
+
+    auto s1_handles = new_s1.release_blocks();
+    auto s2_handles = new_s2.release_blocks();
+
+    // Return 1 block to slot 2 first, then slot 1, then slot 0.
+    slab.return_blocks(std::span{&s2_handles[0], 1});
+    slab.return_blocks(std::span{&s1_handles[0], 1});
+    slab.return_blocks(std::span{&c0_handles[0], 1});
+
+    auto pick0 = slab.allocate_blocks(4096);
+    auto pick1 = slab.allocate_blocks(4096);
+    auto pick2 = slab.allocate_blocks(4096);
+    CHECK(c0_ptrs.contains(pick0.blocks()[0].data()));
+    CHECK(new_s1_ptrs.contains(pick1.blocks()[0].data()));
+    CHECK(new_s2_ptrs.contains(pick2.blocks()[0].data()));
+
+    slab.return_blocks(std::span{&s1_handles[1], 3});
+    slab.return_blocks(std::span{&s2_handles[1], 3});
+  }
+
+  SECTION(
+    "releasing interior chunks 0 and 1 below live chunk 2 leaves holes that subsequent growth "
+    "reuses ahead of chunk 2")
+  {
+    pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
+
+    auto c0 = slab.allocate_blocks(4 * 4096);
+    auto c1 = slab.allocate_blocks(4 * 4096);
+    auto c2 = slab.allocate_blocks(4 * 4096);
+
+    auto const c2_ptrs = block_pointer_set(c2);
+
+    // Free chunks 0 and 1 completely; retain 1 block in chunk 2 (slot 2).
+    c0              = {};
+    c1              = {};
+    auto c2_handles = c2.release_blocks();
+    slab.return_blocks(std::span{&c2_handles[1], 3});
+
+    CHECK(slab.release_free_chunks() == 32768);
+    CHECK(slab.total_blocks() == 4);
+    CHECK(slab.free_blocks() == 3);
+    CHECK(slab.allocated_blocks() == 1);
+
+    // Exhaust chunk 2's 3 remaining free blocks without growing.
+    auto fill_c2 = slab.allocate_blocks(3 * 4096);
+    REQUIRE(fill_c2.size() == 3);
+    CHECK(slab.total_blocks() == 4);
+    CHECK(slab.free_blocks() == 0);
+    for (auto const& h : fill_c2.blocks()) {
+      CHECK(c2_ptrs.contains(h.data()));
+    }
+
+    // Grow two new chunks: they must reuse interior slots 0 and 1 rather than appending at slots
+    // 3 and 4 past live slot 2.
+    auto new_a = slab.allocate_blocks(4 * 4096);
+    auto new_b = slab.allocate_blocks(4 * 4096);
+    REQUIRE(slab.total_blocks() == 12);
+    REQUIRE(slab.free_blocks() == 0);
+
+    auto const new_a_ptrs = block_pointer_set(new_a);
+    auto const new_b_ptrs = block_pointer_set(new_b);
+
+    auto a_handles = new_a.release_blocks();
+    auto b_handles = new_b.release_blocks();
+
+    // Return 1 block to chunk 2 first, then new_b, then new_a. Lowest-slot-first placement proves
+    // new_a occupies slot 0 and new_b occupies slot 1 ahead of chunk 2 at slot 2.
+    slab.return_blocks(std::span{&c2_handles[0], 1});
+    slab.return_blocks(std::span{&b_handles[0], 1});
+    slab.return_blocks(std::span{&a_handles[0], 1});
+
+    auto first_pick  = slab.allocate_blocks(4096);
+    auto second_pick = slab.allocate_blocks(4096);
+    auto third_pick  = slab.allocate_blocks(4096);
+    CHECK(new_a_ptrs.contains(first_pick.blocks()[0].data()));
+    CHECK(new_b_ptrs.contains(second_pick.blocks()[0].data()));
+    CHECK(c2_ptrs.contains(third_pick.blocks()[0].data()));
+
+    slab.return_blocks(std::span{&a_handles[1], 3});
+    slab.return_blocks(std::span{&b_handles[1], 3});
+  }
+
+  SECTION(
+    "multi-word bitmap (> 64 chunks) releases across 64-bit word boundaries and reuses slot 0")
+  {
+    pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 1, .block_alignment = 256}};
+
+    auto all = slab.allocate_blocks(70 * 4096);
+    REQUIRE(all.size() == 70);
+    auto handles            = all.release_blocks();
+    std::byte* const slot68 = handles[68].data();
+
+    // Return every chunk except slot 68 (in bitmap word 1).
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+      if (i == 68) { continue; }
+      slab.return_blocks(std::span{&handles[i], 1});
+    }
+
+    CHECK(slab.release_free_chunks() == 69 * 4096);
+    CHECK(slab.total_blocks() == 1);
+    CHECK(slab.free_blocks() == 0);
+    CHECK(slab.allocated_blocks() == 1);
+
+    // Regrow 2 chunks (reusing slots 0 and 1 in word 0), then return slot 68, slot 1, and slot 0.
+    auto regrown_0 = slab.allocate_blocks(4096);
+    auto regrown_1 = slab.allocate_blocks(4096);
+    CHECK(slab.total_blocks() == 3);
+
+    auto r0 = regrown_0.release_blocks();
+    auto r1 = regrown_1.release_blocks();
+    slab.return_blocks(std::span{&handles[68], 1});
+    slab.return_blocks(r1);
+    slab.return_blocks(r0);
+
+    auto p0  = slab.allocate_blocks(4096);
+    auto p1  = slab.allocate_blocks(4096);
+    auto p68 = slab.allocate_blocks(4096);
+    CHECK(p0.blocks()[0].data() == r0[0].data());
+    CHECK(p1.blocks()[0].data() == r1[0].data());
+    CHECK(p68.blocks()[0].data() == slot68);
+  }
+}
+
+TEST_CASE(
+  "release_free_chunks preserves caller CUDA context and handles driver switch/restore "
+  "errors",
+  "[pinned_host_slab]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_SLAB_RELEASE_CONTEXT_CHILD")) { return; }
+
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+
+  SECTION("contextless caller thread stays contextless across no-op and active release_free_chunks")
+  {
+    std::exception_ptr failure;
+    bool stayed_contextless = false;
+    std::size_t released    = 0;
+
+    std::thread{[&] {
+      try {
+        if (current_context() != nullptr) {
+          throw std::runtime_error{"fresh thread started with a CUDA context"};
+        }
+        pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
+        if (slab.release_free_chunks() != 0 || current_context() != nullptr) {
+          throw std::runtime_error{"empty release_free_chunks altered context"};
+        }
+        {
+          auto alloc = slab.allocate_blocks(8 * 4096);
+          if (alloc.size() != 8) { throw std::runtime_error{"unexpected alloc size"}; }
+        }
+        released = slab.release_free_chunks();
+        if (current_context() != nullptr) {
+          throw std::runtime_error{"active release_free_chunks left a CUDA context"};
+        }
+        stayed_contextless = true;
+      } catch (...) {
+        failure = std::current_exception();
+      }
+    }}.join();
+    if (failure) { std::rethrow_exception(failure); }
+
+    CHECK(stayed_contextless);
+    CHECK(released == 32768);
+    CHECK(pool.allocated_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+  }
+
+  SECTION(
+    "no-op release_free_chunks never pushes a CUDA context even when free_blocks >= "
+    "blocks_per_chunk across partially occupied chunks")
+  {
+    pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
+
+    auto table                 = driver_fault_tracker::make_counting_table();
+    table.push_current_context = [](CUcontext) -> CUresult { return CUDA_ERROR_INVALID_CONTEXT; };
+
+    // Case 1: completely empty slab (free_blocks < blocks_per_chunk).
+    {
+      scoped_driver_api const guard{table};
+      CHECK(slab.release_free_chunks() == 0);
+    }
+
+    // Case 2: 2 chunks of 4 blocks with 1 block held in each -> free_blocks() == 6 >= 4, yet no
+    // chunk is completely free.
+    auto c0         = slab.allocate_blocks(4 * 4096);
+    auto c1         = slab.allocate_blocks(4 * 4096);
+    auto c0_handles = c0.release_blocks();
+    auto c1_handles = c1.release_blocks();
+    slab.return_blocks(std::span{&c0_handles[1], 3});
+    slab.return_blocks(std::span{&c1_handles[1], 3});
+    REQUIRE(slab.free_blocks() == 6);
+
+    {
+      scoped_driver_api const guard{table};
+      CHECK(slab.release_free_chunks() == 0);
+    }
+
+    slab.return_blocks(std::span{&c0_handles[0], 1});
+    slab.return_blocks(std::span{&c1_handles[0], 1});
+    CHECK(slab.release_free_chunks() == 32768);
+  }
+
+  struct release_fault_outcome {
+    std::string message;
+    bool stayed_contextless{false};
+    cudaError_t sticky_error{cudaSuccess};
+  };
+
+  auto const run_failing_release = [](pinned_host_slab_resource& target,
+                                      cucascade::memory::detail::driver_api const& table,
+                                      int fail_pop_at = 0) {
+    driver_fault_tracker::reset(fail_pop_at);
+    scoped_driver_api const guard{table};
+
+    release_fault_outcome out;
+    std::exception_ptr unexpected;
+    std::thread{[&] {
+      try {
+        if (current_context() != nullptr) {
+          throw std::runtime_error{"fresh thread started with a CUDA context"};
+        }
+        try {
+          (void)target.release_free_chunks();
+          throw std::runtime_error{"expected release_free_chunks to throw cucascade::cuda_error"};
+        } catch (cucascade::cuda_error const& err) {
+          out.message = err.what();
+        }
+        out.stayed_contextless = (current_context() == nullptr);
+        out.sticky_error       = cudaGetLastError();
+      } catch (...) {
+        unexpected = std::current_exception();
+      }
+    }}.join();
+    if (unexpected) { std::rethrow_exception(unexpected); }
+    return out;
+  };
+
+  SECTION(
+    "cuCtxPushCurrent failure when releasing chunks throws cuda_error with strong guarantee "
+    "and allows retry")
+  {
+    constexpr std::size_t raw_chunk = (4 * 4096) + (4096 - 256);
+    pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4, .block_alignment = 4096}};
+    {
+      auto alloc = slab.allocate_blocks(8 * 4096);
+      REQUIRE(alloc.size() == 8);
+    }
+    REQUIRE(slab.total_blocks() == 8);
+    REQUIRE(slab.free_blocks() == 8);
+    REQUIRE(pool.allocated_bytes() == 2 * raw_chunk);
+    auto const used_before = pool.used_bytes();
+    REQUIRE(used_before >= 2 * raw_chunk);
+
+    auto table                 = driver_fault_tracker::make_counting_table();
+    table.push_current_context = [](CUcontext) -> CUresult { return CUDA_ERROR_INVALID_CONTEXT; };
+    auto const out             = run_failing_release(slab, table);
+
+    CHECK_THAT(out.message, Catch::Matchers::StartsWith("pinned_host_slab: "));
+    CHECK(out.stayed_contextless);
+    CHECK(out.sticky_error == cudaSuccess);
+    CHECK(slab.total_blocks() == 8);
+    CHECK(slab.free_blocks() == 8);
+    CHECK(pool.allocated_bytes() == 2 * raw_chunk);
+    CHECK(pool.used_bytes() == used_before);
+
+    // Retry after restoring the real driver table succeeds cleanly.
+    CHECK(slab.release_free_chunks() == 32768);
+    CHECK(slab.total_blocks() == 0);
+    CHECK(slab.free_blocks() == 0);
+    CHECK(pool.allocated_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+  }
+
+  SECTION(
+    "cuCtxPopCurrent failure after releasing chunks throws cuda_error with consistent slab "
+    "and pool state")
+  {
+    std::optional<pinned_host_slab_resource> slab{
+      std::in_place, pool, 4096, pinned_host_slab_options{.blocks_per_chunk = 4}};
+    {
+      auto alloc = slab->allocate_blocks(8 * 4096);
+      REQUIRE(alloc.size() == 8);
+    }
+
+    auto const table = driver_fault_tracker::make_counting_table();
+    auto const out   = run_failing_release(*slab, table, 1);
+
+    CHECK_THAT(out.message, Catch::Matchers::StartsWith("pinned_host_slab: "));
+    CHECK(out.stayed_contextless);
+    CHECK(out.sticky_error == cudaSuccess);
+    CHECK(slab->total_blocks() == 0);
+    CHECK(slab->free_blocks() == 0);
+    CHECK(pool.allocated_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+
+    // Destroying the slab does not double-free or assert because released slots are empty.
+    slab.reset();
+    CHECK(pool.allocated_bytes() == 0);
+  }
+
+  SECTION(
+    "rejected chunk free throws cuda_error while leaving unfreed chunks live, charged, and "
+    "retryable")
+  {
+    constexpr std::size_t raw_chunk = (4 * 4096) + (4096 - 256);
+
+    auto [slab, slab_stream] = make_slab_with_captured_stream(
+      pool, 4096, pinned_host_slab_options{.blocks_per_chunk = 4, .block_alignment = 4096});
+
+    std::set<std::byte*> original_ptrs;
+    {
+      auto alloc = slab.allocate_blocks(8 * 4096);
+      REQUIRE(alloc.size() == 8);
+      original_ptrs = block_pointer_set(alloc);
+    }
+    REQUIRE(slab.total_blocks() == 8);
+    REQUIRE(slab.free_blocks() == 8);
+    REQUIRE(pool.allocated_bytes() == 2 * raw_chunk);
+    auto const used_before = pool.used_bytes();
+    REQUIRE(used_before >= 2 * raw_chunk);
+
+    // Put the slab's private stream into an invalidated capture state so cudaFreeAsync rejects the
+    // free without releasing the pool allocation.
+    scoped_invalidated_stream_capture bad_capture{pool.accessing_devices().front(), slab_stream};
+
+    auto const out = run_failing_release(slab, driver_fault_tracker::make_counting_table());
+
+    CHECK_THAT(out.message, Catch::Matchers::StartsWith("pinned_host_slab: "));
+    CHECK(out.stayed_contextless);
+    CHECK(out.sticky_error == cudaSuccess);
+    CHECK(cudaGetLastError() == cudaSuccess);
+
+    // Combined rejected free + context-restore failure must also throw cleanly without aborting
+    // debug builds or losing ownership of the chunks.
+    auto const combined_out =
+      run_failing_release(slab, driver_fault_tracker::make_counting_table(), 1);
+    CHECK_THAT(combined_out.message, Catch::Matchers::StartsWith("pinned_host_slab: "));
+    CHECK(combined_out.stayed_contextless);
+    CHECK(combined_out.sticky_error == cudaSuccess);
+
+    // Both chunks remain live in the slab and charged to the pool.
+    CHECK(slab.total_blocks() == 8);
+    CHECK(slab.free_blocks() == 8);
+    CHECK(pool.allocated_bytes() == 2 * raw_chunk);
+    CHECK(pool.used_bytes() == used_before);
+
+    // Warm allocation still reuses the retained free blocks without growing.
+    {
+      auto reused = slab.allocate_blocks(8 * 4096);
+      REQUIRE(reused.size() == 8);
+      CHECK(slab.total_blocks() == 8);
+      CHECK(slab.free_blocks() == 0);
+      CHECK(block_pointer_set(reused) == original_ptrs);
+    }
+    CHECK(slab.free_blocks() == 8);
+
+    // Clear the invalidated capture state and verify retry releases both chunks cleanly.
+    bad_capture.reset();
+
+    CHECK(slab.release_free_chunks() == 32768);
+    CHECK(slab.total_blocks() == 0);
+    CHECK(slab.free_blocks() == 0);
+    CHECK(pool.allocated_bytes() == 0);
+    CHECK(pool.used_bytes() == 0);
+  }
+
+  SECTION(
+    "host heap exhaustion while formatting a CUDA error throws bad_alloc without corrupting slab "
+    "or context state")
+  {
+    constexpr std::size_t raw_chunk = (4 * 4096) + (4096 - 256);
+    std::optional<pinned_host_slab_resource> slab;
+    cudaStream_t slab_stream{};
+    {
+      auto [built_slab, captured_stream] = make_slab_with_captured_stream(
+        pool, 4096, pinned_host_slab_options{.blocks_per_chunk = 4, .block_alignment = 4096});
+      slab.emplace(std::move(built_slab));
+      slab_stream = captured_stream;
+    }
+    {
+      auto alloc = slab->allocate_blocks(8 * 4096);
+      REQUIRE(alloc.size() == 8);
+    }
+
+    auto const run_oom_fault = [](pinned_host_slab_resource& target) {
+      bool caught_bad_alloc   = false;
+      bool stayed_contextless = false;
+      cudaError_t sticky      = cudaErrorUnknown;
+      std::exception_ptr unexpected;
+      std::thread{[&] {
+        try {
+          if (current_context() != nullptr) {
+            throw std::runtime_error{"fresh thread started with a CUDA context"};
+          }
+          {
+            cucascade::test::scoped_allocation_counter counter;
+            counter.fail_from(1);
+            try {
+              (void)target.release_free_chunks();
+            } catch (std::bad_alloc const&) {
+              caught_bad_alloc = true;
+            }
+          }
+          stayed_contextless = (current_context() == nullptr);
+          sticky             = cudaGetLastError();
+        } catch (...) {
+          unexpected = std::current_exception();
+        }
+      }}.join();
+      if (unexpected) { std::rethrow_exception(unexpected); }
+      return std::tuple{caught_bad_alloc, stayed_contextless, sticky};
+    };
+
+    // Rejected free + fail_from(1): formatting cucascade::cuda_error throws std::bad_alloc after
+    // restoring the caller's context, leaving both chunks live and retryable.
+    {
+      scoped_invalidated_stream_capture const bad_capture{pool.accessing_devices().front(),
+                                                          slab_stream};
+      auto const [caught_bad_alloc, stayed_contextless, sticky] = run_oom_fault(*slab);
+      CHECK(caught_bad_alloc);
+      CHECK(stayed_contextless);
+      CHECK(sticky == cudaSuccess);
+      CHECK(slab->total_blocks() == 8);
+      CHECK(slab->free_blocks() == 8);
+      CHECK(pool.allocated_bytes() == 2 * raw_chunk);
+    }
+
+    // Post-release pop failure + fail_from(1): chunks are already freed and cleared before the
+    // error message fails to allocate, so slab teardown does not double-free or assert.
+    {
+      auto const table = driver_fault_tracker::make_counting_table();
+      driver_fault_tracker::reset(1);
+      scoped_driver_api const guard{table};
+      auto const [caught_bad_alloc, stayed_contextless, sticky] = run_oom_fault(*slab);
+      CHECK(caught_bad_alloc);
+      CHECK(stayed_contextless);
+      CHECK(sticky == cudaSuccess);
+      CHECK(slab->total_blocks() == 0);
+      CHECK(slab->free_blocks() == 0);
+      CHECK(pool.allocated_bytes() == 0);
+      CHECK(pool.used_bytes() == 0);
+    }
+
+    slab.reset();
+    CHECK(pool.allocated_bytes() == 0);
+  }
+}
+
+TEST_CASE("Concurrent allocate_blocks and return_blocks racing release_free_chunks",
+          "[pinned_host_slab]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_SLAB_RELEASE_CONCURRENCY_CHILD")) {
+    return;
+  }
+
+  constexpr std::size_t alloc_threads   = 6;
+  constexpr std::size_t release_threads = 2;
+  constexpr std::size_t total_threads   = alloc_threads + release_threads;
+  constexpr std::size_t iterations      = 200;
+
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+  pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
+
+  std::atomic<bool> start_gate{false};
+  std::atomic<bool> aborted{false};
+  std::atomic<bool> recorded_failure{false};
+  std::atomic<std::size_t> finished_workers{0};
+  std::exception_ptr first_failure;
+
+  auto const record_worker_exception = [&]() noexcept {
+    aborted.store(true, std::memory_order_release);
+    if (!recorded_failure.exchange(true, std::memory_order_acq_rel)) {
+      first_failure = std::current_exception();
+    }
+  };
+
+  {
+    std::vector<std::jthread> workers;
+    workers.reserve(total_threads);
+    auto const abort_on_exit = cucascade::utils::on_scope_exit(
+      [&]() noexcept { aborted.store(true, std::memory_order_release); });
+
+    auto const spawn_worker = [&](char const* gate_label, auto body) {
+      workers.emplace_back([&, gate_label, body = std::move(body)] {
+        auto const mark_done = cucascade::utils::on_scope_exit(
+          [&]() noexcept { finished_workers.fetch_add(1, std::memory_order_release); });
+        try {
+          wait_until(
+            [&] {
+              return start_gate.load(std::memory_order_acquire) ||
+                     aborted.load(std::memory_order_acquire);
+            },
+            gate_label,
+            4096);
+          if (aborted.load(std::memory_order_acquire)) { return; }
+          body();
+        } catch (...) {
+          record_worker_exception();
+        }
+      });
+    };
+
+    {
+      auto const release_gate = cucascade::utils::on_scope_exit([&]() noexcept {
+        if (workers.size() < total_threads) { aborted.store(true, std::memory_order_release); }
+        start_gate.store(true, std::memory_order_release);
+      });
+
+      for (std::size_t tid = 0; tid < alloc_threads; ++tid) {
+        spawn_worker("waiting for concurrent release_free_chunks start gate", [&, tid] {
+          auto const tag = static_cast<std::byte>((tid + 1) * 29u);
+          for (std::size_t iter = 0; iter < iterations; ++iter) {
+            if (aborted.load(std::memory_order_acquire)) { return; }
+
+            auto const nblocks = ((iter + tid) % 7) + 1;
+            auto primary       = slab.allocate_blocks(nblocks * 4096);
+            std::optional<pinned_host_slab_resource::allocation> burst;
+            if ((iter % 5) == 0) {
+              // Periodically spike an extra whole chunk so chunks drain and regrow under race.
+              burst.emplace(slab.allocate_blocks(4 * 4096));
+            }
+
+            for (std::size_t b = 0; b < primary.size(); ++b) {
+              primary[b][0]    = tag;
+              primary[b][2048] = tag;
+              primary[b][4095] = tag;
+            }
+            if (burst.has_value()) {
+              for (std::size_t b = 0; b < burst->size(); ++b) {
+                (*burst)[b][0]    = tag;
+                (*burst)[b][4095] = tag;
+              }
+            }
+
+            (void)slab.free_blocks();
+            (void)slab.total_blocks();
+            (void)slab.allocated_blocks();
+            (void)slab.peak_allocated_blocks();
+
+            for (std::size_t b = 0; b < primary.size(); ++b) {
+              if (primary[b][0] != tag || primary[b][2048] != tag || primary[b][4095] != tag) {
+                throw std::runtime_error{"concurrent block tag corruption during chunk release"};
+              }
+            }
+            if (burst.has_value()) {
+              for (std::size_t b = 0; b < burst->size(); ++b) {
+                if ((*burst)[b][0] != tag || (*burst)[b][4095] != tag) {
+                  throw std::runtime_error{"concurrent burst block tag corruption"};
+                }
+              }
+              burst.reset();
+            }
+
+            if ((iter & 1u) == 0u) {
+              auto handles = primary.release_blocks();
+              std::ranges::reverse(handles);
+              auto const split = handles.size() / 2;
+              slab.return_blocks(std::span{handles.data(), split});
+              slab.return_blocks(std::span{handles.data() + split, handles.size() - split});
+            } else {
+              primary = {};
+            }
+
+            if ((iter % 11) == 0) {
+              auto const bytes = slab.release_free_chunks();
+              if ((bytes % slab.chunk_bytes()) != 0) {
+                throw std::runtime_error{"released byte count not a multiple of chunk_bytes()"};
+              }
+            }
+          }
+        });
+      }
+
+      for (std::size_t r = 0; r < release_threads; ++r) {
+        spawn_worker("waiting for concurrent releaser start gate", [&] {
+          for (std::size_t iter = 0; iter < iterations; ++iter) {
+            if (aborted.load(std::memory_order_acquire)) { return; }
+            auto const bytes = slab.release_free_chunks();
+            if ((bytes % slab.chunk_bytes()) != 0) {
+              throw std::runtime_error{"releaser saw byte count not a multiple of chunk_bytes()"};
+            }
+            (void)slab.free_blocks();
+            (void)slab.total_blocks();
+          }
+        });
+      }
+    }
+
+    wait_until([&] { return finished_workers.load(std::memory_order_acquire) == total_threads; },
+               "waiting for concurrent release_free_chunks workers");
+  }
+
+  if (first_failure) { std::rethrow_exception(first_failure); }
+
+  auto const remaining_total = slab.total_blocks();
+  CHECK(slab.allocated_blocks() == 0);
+  CHECK(slab.free_blocks() == remaining_total);
+  CHECK(slab.peak_allocated_blocks() >= 1);
+
+  CHECK(slab.release_free_chunks() == remaining_total * slab.block_size());
+  CHECK(slab.total_blocks() == 0);
+  CHECK(slab.free_blocks() == 0);
+  CHECK(slab.allocated_blocks() == 0);
+  CHECK(pool.allocated_bytes() == 0);
+  CHECK(pool.used_bytes() == 0);
 }

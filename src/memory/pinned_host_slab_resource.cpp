@@ -105,6 +105,18 @@ void emit_growth_log(std::size_t chunks_grown,
   }
 }
 
+void emit_release_log(std::size_t chunks_released,
+                      std::size_t chunk_bytes,
+                      std::size_t total_blocks_after) noexcept
+{
+  if (chunks_released > 0) {
+    CUCASCADE_LOG_DEBUG("pinned_host_slab: released {} chunk(s) of {} bytes (total_blocks={})",
+                        chunks_released,
+                        chunk_bytes,
+                        total_blocks_after);
+  }
+}
+
 }  // namespace
 
 //===--------------------------------------------------------------------------------------===//
@@ -251,6 +263,75 @@ class pinned_host_slab_resource::impl {
     return_blocks_unlocked(blocks);
   }
 
+  std::size_t release_free_chunks()
+  {
+    constexpr std::string_view operation = "releasing free chunks";
+    auto const chunk_bytes               = _chunk_bytes;
+    std::size_t chunks_released          = 0;
+    std::size_t total_blocks_after       = 0;
+    std::exception_ptr failure;
+
+    {
+      std::scoped_lock const lock{_mutex};
+      if (_free_blocks < _blocks_per_chunk) { return 0; }
+
+      std::size_t first_idx = 0;
+      while (first_idx < _chunks.size() && !is_chunk_fully_free(_chunks[first_idx])) {
+        ++first_idx;
+      }
+      if (first_idx == _chunks.size()) { return 0; }
+
+      try {
+        auto const stream_status =
+          detail::in_context(_private_stream.context(), slab_component, operation, [&] {
+            cudaError_t first_error = cudaSuccess;
+            for (std::size_t slot_idx = first_idx; slot_idx < _chunks.size(); ++slot_idx) {
+              auto& slot = _chunks[slot_idx];
+              if (!is_chunk_fully_free(slot)) { continue; }
+              assert(slot.free_indices.size() == _blocks_per_chunk);
+              auto const free_status = _pool.get().try_deallocate(
+                _private_stream.ref(), slot.raw_ptr, _raw_chunk_bytes, pool_alignment);
+              if (free_status != cudaSuccess) {
+                (void)cudaGetLastError();
+                first_error = free_status;
+                break;
+              }
+              slot.raw_ptr      = nullptr;
+              slot.aligned_base = nullptr;
+              slot.free_count   = 0;
+              slot.free_indices.clear();
+              clear_non_full_bit_unlocked(slot_idx);
+              _total_blocks -= _blocks_per_chunk;
+              _free_blocks -= _blocks_per_chunk;
+              ++chunks_released;
+            }
+
+            if (chunks_released > 0) {
+              _lowest_non_full_slot = find_non_full_slot_from_word_unlocked(0);
+              total_blocks_after    = _total_blocks;
+              if (auto const sync_status = cudaStreamSynchronize(_private_stream.get());
+                  sync_status != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (first_error == cudaSuccess) { first_error = sync_status; }
+              }
+            }
+            return first_error;
+          });
+        if (stream_status != cudaSuccess) {
+          detail::throw_cuda_error(slab_component, stream_status, operation);
+        }
+      } catch (...) {
+        if (chunks_released == 0) { throw; }
+        failure = std::current_exception();
+      }
+    }
+
+    auto const released_bytes = chunks_released * chunk_bytes;
+    emit_release_log(chunks_released, chunk_bytes, total_blocks_after);
+    if (failure) { std::rethrow_exception(failure); }
+    return released_bytes;
+  }
+
  private:
   struct chunk_slot {
     void* raw_ptr{nullptr};  ///< The exact unadjusted pointer returned by @c _pool.allocate()
@@ -335,20 +416,32 @@ class pinned_host_slab_resource::impl {
     _free_blocks += _blocks_per_chunk;
   }
 
+  [[nodiscard]] bool is_chunk_fully_free(chunk_slot const& slot) const noexcept
+  {
+    return slot.raw_ptr != nullptr && slot.free_count == _blocks_per_chunk;
+  }
+
+  void clear_non_full_bit_unlocked(std::size_t slot_idx) noexcept
+  {
+    _non_full_words[slot_idx / 64] &= ~(std::uint64_t{1} << (slot_idx % 64));
+  }
+
+  [[nodiscard]] std::size_t find_non_full_slot_from_word_unlocked(
+    std::size_t start_word) const noexcept
+  {
+    for (std::size_t w = start_word; w < _non_full_words.size(); ++w) {
+      auto const word = _non_full_words[w];
+      if (word != 0) { return (w * 64) + static_cast<std::size_t>(std::countr_zero(word)); }
+    }
+    return no_slot;
+  }
+
   void clear_non_full_bit_and_advance_unlocked(std::size_t slot_idx) noexcept
   {
-    auto const word_idx = slot_idx / 64;
-    _non_full_words[word_idx] &= ~(std::uint64_t{1} << (slot_idx % 64));
-    if (_lowest_non_full_slot != slot_idx) { return; }
-
-    for (std::size_t w = word_idx; w < _non_full_words.size(); ++w) {
-      auto const word = _non_full_words[w];
-      if (word != 0) {
-        _lowest_non_full_slot = (w * 64) + static_cast<std::size_t>(std::countr_zero(word));
-        return;
-      }
+    clear_non_full_bit_unlocked(slot_idx);
+    if (_lowest_non_full_slot == slot_idx) {
+      _lowest_non_full_slot = find_non_full_slot_from_word_unlocked(slot_idx / 64);
     }
-    _lowest_non_full_slot = no_slot;
   }
 
   void return_blocks_unlocked(std::span<block_handle const> blocks) noexcept
@@ -495,6 +588,13 @@ void pinned_host_slab_resource::return_blocks(std::span<block_handle const> bloc
   CUCASCADE_FUNC_RANGE();
   if (blocks.empty()) { return; }
   _impl->return_blocks_from_owner(blocks);
+}
+
+std::size_t pinned_host_slab_resource::release_free_chunks()
+{
+  CUCASCADE_FUNC_RANGE();
+  auto const self = _impl;
+  return self->release_free_chunks();
 }
 
 std::size_t pinned_host_slab_resource::block_size() const noexcept { return _impl->block_size(); }

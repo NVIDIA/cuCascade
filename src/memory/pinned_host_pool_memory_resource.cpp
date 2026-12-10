@@ -405,7 +405,7 @@ void* pinned_host_pool_memory_resource_impl::allocate_reserved(::cuda::stream_re
   return ptr;
 }
 
-void pinned_host_pool_memory_resource_impl::deallocate(
+cudaError_t pinned_host_pool_memory_resource_impl::try_deallocate(
   ::cuda::stream_ref stream,
   void* ptr,
   std::size_t bytes,
@@ -413,13 +413,22 @@ void pinned_host_pool_memory_resource_impl::deallocate(
 {
   CUCASCADE_FUNC_RANGE();
   assert(is_valid_alignment(alignment));
-  if (ptr == nullptr || bytes == 0) { return; }
+  if (ptr == nullptr || bytes == 0) { return cudaSuccess; }
   // A failed free leaves the allocation live in the pool, so keep its bytes counted.
-  if (auto const status = cudaFreeAsync(ptr, stream.get()); status == cudaSuccess) {
-    release_bytes(bytes);
-  } else {
-    report_failure(status);
+  if (auto const status = cudaFreeAsync(ptr, stream.get()); status != cudaSuccess) {
+    return status;
   }
+  release_bytes(bytes);
+  return cudaSuccess;
+}
+
+void pinned_host_pool_memory_resource_impl::deallocate(::cuda::stream_ref stream,
+                                                       void* ptr,
+                                                       std::size_t bytes,
+                                                       std::size_t alignment) noexcept
+{
+  CUCASCADE_FUNC_RANGE();
+  report_failure(try_deallocate(stream, ptr, bytes, alignment));
 }
 
 void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, std::size_t alignment)

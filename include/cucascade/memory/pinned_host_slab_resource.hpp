@@ -71,8 +71,8 @@ struct pinned_host_slab_options {
  * moved-from @c pinned_host_slab_resource may only be assigned to or destroyed. All operations on a
  * live handle are thread-safe.
  *
- * Chunk growth and slab teardown execute on a private non-blocking stream bound to the retained
- * primary context of the lowest device id in @c
+ * Chunk growth, @c release_free_chunks, and slab teardown execute on a private non-blocking stream
+ * bound to the retained primary context of the lowest device id in @c
  * pinned_host_pool_memory_resource::accessing_devices(), restoring the calling thread's prior CUDA
  * context and current device (including having no active context). Each live chunk reserves
  *   @c chunk_bytes() + @c block_alignment - @c pinned_host_pool_memory_resource::pool_alignment
@@ -309,6 +309,33 @@ class pinned_host_slab_resource {
    * allocation::release_blocks.
    */
   void return_blocks(std::span<block_handle const> blocks) noexcept;
+
+  /**
+   * @brief Returns every fully free chunk in the slab to the backing @c
+   * pinned_host_pool_memory_resource.
+   *
+   * Frees every chunk whose blocks are all currently unallocated to the backing pool on the slab's
+   * private stream and synchronizes that stream before returning so @c
+   * pinned_host_pool_memory_resource::allocated_bytes decreases by the released chunks (including
+   * alignment slack) and @c pinned_host_pool_memory_resource::used_bytes decreases synchronously
+   * (to @c 0 when no pool allocations remain); does no CUDA work when no chunk is fully free.
+   * Chunks with at least one block held by a caller remain live. If context switching or the first
+   * chunk free fails before CUDA accepts any free, all chunks and slab/pool counters stay unchanged
+   * and retryable; if a later free, stream synchronization, or context restoration fails after @c K
+   * chunks were accepted, those @c K slots are cleared while any remaining unfreed chunks stay
+   * live, charged, and retryable. Successful chunk release and no-op calls perform no host heap
+   * allocations unless an active @c cucascade::log::level::debug sink formats a summary log message
+   * after releasing the lock (constructing @c cucascade::cuda_error on a CUDA failure may also
+   * allocate). Never calls @c pinned_host_pool_memory_resource::trim_to and is never invoked
+   * automatically, including when @c allocate_blocks encounters out-of-memory.
+   *
+   * @return Usable block bytes released (released chunk count multiplied by @c chunk_bytes()),
+   * excluding alignment slack, or 0 if no chunk was fully free.
+   * @throws cucascade::cuda_error if context switching, stream-ordered chunk deallocation, stream
+   * synchronization, or context restoration fails when releasing at least one chunk (or @c
+   * std::bad_alloc if formatting that error exhausts host memory).
+   */
+  std::size_t release_free_chunks();
 
   /**
    * @brief Returns the fixed byte size of each block.
