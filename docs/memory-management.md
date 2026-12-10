@@ -32,6 +32,12 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Guarantees](#guarantees)
   - [Use as cudf's Pinned Provider](#use-as-cudfs-pinned-provider)
   - [Benchmark](#benchmark)
+- [Host Reservation Ledger](#host-reservation-ledger)
+  - [What a Reservation Promises](#what-a-reservation-promises)
+  - [The Counter](#the-counter)
+  - [Reserving](#reserving)
+  - [Charging and Crediting](#charging-and-crediting)
+  - [Notification](#notification)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -593,6 +599,60 @@ Performance is reported, not enforced. The baselines below were taken from a raw
 
 ---
 
+## Host Reservation Ledger
+
+**File**: `include/cucascade/memory/host_reservation_ledger.hpp`
+
+`host_reservation_ledger` is per-pool admission-control accounting for block bytes taken from a `pinned_host_pool_memory_resource`. It holds no memory. It is part of the cudf-free core and is not yet used by `memory_space`.
+
+| Constructor parameter | Type | Rule |
+|---|---|---|
+| `pool` | `pinned_host_pool_memory_resource` | The pool whose block bytes are accounted for. Its `max_pool_bytes()` is the ledger's capacity. |
+| `mem_limit` | `std::size_t` | From 1 to the capacity; otherwise `cucascade::logic_error`. Bounds reservations. |
+| `channel` | `std::shared_ptr<notification_channel>` | Optional. Posted to after every credit (see [Notification](#notification)). |
+
+The ledger is a copyable handle: copies share one counter. Every arena holds a copy, so the ledger outlives its arenas, and the ledger holds a copy of the pool handle. Reserving, charging, crediting and reading the counters are thread-safe across copies or on a single handle that is not concurrently moved from, assigned to or destroyed.
+
+### What a Reservation Promises
+
+A reservation is admission control only. It bounds how much block memory callers may claim; it sets no memory aside. A block allocation made under a reservation can still throw `rmm::out_of_memory` when the pool is physically full. Contiguous pool allocations (for example cudf's pinned requests) are outside the accounting; only the pool's own limit bounds them.
+
+### The Counter
+
+The ledger keeps one byte counter: the sizes of the live reservations plus the block bytes charged outside them. It does not count free blocks cached by a slab, chunk slack or contiguous pool allocations. It counts exact bytes and never rounds; callers that hand out whole blocks round before they charge.
+
+| Getter | Returns |
+|---|---|
+| `get_total_reserved_bytes()` | The sum of the sizes of the live reservations |
+| `get_active_reservation_count()` | The number of live arenas, size-0 arenas included |
+| `get_total_allocated_bytes()` | The counter |
+| `get_available_memory()` | The smaller of (capacity - counter) and (capacity - pool `used_bytes()`); can throw `cucascade::cuda_error` because `used_bytes()` can |
+
+There are no peak getters. `get_available_memory()` drops when a contiguous pool allocation is made; `reserve` and `reserve_upto` check only the counter.
+
+### Reserving
+
+- `reserve(bytes, on_release = nullptr)` returns a `reserved_arena` of `bytes` if they fit under `mem_limit` now, null if they do not, and throws `cucascade::logic_error` if `bytes` alone is above `mem_limit`. Zero bytes gives a size-0 arena.
+- `reserve_upto(bytes, on_release = nullptr)` reserves the smaller of `bytes` and `max(mem_limit - counter, 0)` (0 when charges have raised the counter to or above `mem_limit`). It never returns null and never throws for size; the arena may have size 0.
+- Size-0 arenas count as active reservations. `on_release` is an `event_notifier` posted once when the arena is destroyed, after the ledger has released the reservation. A refused reservation does not post it.
+- Arenas implement `reserved_arena`. `grow_by` is admitted against `mem_limit` (requiring both the grown reservation and the resulting counter to stay within `mem_limit`) and returns `false` when it does not fit; `shrink_to_fit` shrinks the arena down to the bytes charged under it, or leaves its size unchanged when charged bytes already meet or exceed the reservation.
+
+### Charging and Crediting
+
+`charge(bytes, arena)` and `credit(bytes, arena)` account for bytes handed out and given back. Each arena has shared state holding the bytes charged under it; an arena of size `S` with `A` bytes charged under it adds `max(S, A)` to the counter.
+
+- With an arena, bytes that fit inside the reservation are not charged again; only the overflow past it is. Without one, every byte is charged.
+- Charges are bounded by the capacity, not by `mem_limit`. A charge that would pass it throws `rmm::out_of_memory` and changes nothing.
+- `charge` throws `cucascade::logic_error` for an arena that is not from this ledger. `credit` is `noexcept`: such an arena asserts in debug builds and otherwise credits all the bytes, as a null arena does.
+- A reservation need not outlive the bytes charged under it. Releasing it credits only its unused part; bytes still charged stay counted until they are credited with a null arena.
+- `grow_by` over bytes already charged past the reservation charges nothing extra for them.
+
+### Notification
+
+After every credit -- `credit`, the release of a reservation, and `shrink_to_fit` when it releases unused bytes -- the ledger posts to its channel after releasing its lock, so a receiver woken by it may call back into the ledger. While at least one reservation is live (including size-0 arenas) or the counter is non-zero, the ledger keeps an active notifier on the channel; once both reach 0, it releases that notifier so `notification_channel::scoped_waiter::wait()` returns `IDLE`.
+
+---
+
 ## Disk Memory Management
 
 **File**: `include/cucascade/memory/disk_access_limiter.hpp`
@@ -719,6 +779,7 @@ auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::
 | `include/cucascade/memory/fixed_size_host_memory_resource.hpp` | Block-based pinned host allocator |
 | `include/cucascade/memory/pinned_host_pool_memory_resource.hpp` | The HostNuma pinned pool handle |
 | `include/cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp` | Shared state behind the pinned host pool handle |
+| `include/cucascade/memory/host_reservation_ledger.hpp` | Admission-control accounting for block bytes over a pinned host pool |
 | `include/cucascade/memory/disk_access_limiter.hpp` | Disk tier reservation tracker |
 | `include/cucascade/memory/notification_channel.hpp` | Cross-reservation signaling |
 | `include/cucascade/memory/stream_pool.hpp` | `exclusive_stream_pool` with RAII borrowing |

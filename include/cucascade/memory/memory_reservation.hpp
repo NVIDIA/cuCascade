@@ -193,6 +193,14 @@ struct reserved_arena {
 
   [[gnu::always_inline]] int64_t size() const noexcept { return _size; }
 
+ protected:
+  /**
+   * @brief Sets the size `size()` reports, for derived arenas that resize themselves.
+   *
+   * @param size The new size in bytes.
+   */
+  void set_size(int64_t size) noexcept { _size = size; }
+
  private:
   int64_t _size;
   const notify_on_exit _on_exit;
