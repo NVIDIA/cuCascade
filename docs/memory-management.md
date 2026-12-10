@@ -308,6 +308,8 @@ An override may name its own limit and OOM policies. One left out falls back to 
 default (`set_default_policy` for the limit policy), and an OOM policy also applies to an override
 with no reservation. Resetting the key while it is overridden drops the overriding reservation
 only, and the one set aside is still put back; ending an override does not allocate host memory.
+A reservation can be attached under an override that has none; it is released when that override
+ends.
 Under per-stream tracking, an allocation another thread has in flight on the stream when the
 override ends finishes against the overriding reservation, which lives until it returns.
 

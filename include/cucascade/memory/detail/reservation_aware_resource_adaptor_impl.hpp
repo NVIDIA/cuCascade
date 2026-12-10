@@ -120,8 +120,8 @@ class reservation_aware_resource_adaptor_impl {
                                                std::unique_ptr<reservation_limit_policy> policy,
                                                std::unique_ptr<oom_handling_policy> oom_policy) = 0;
 
-    /// The state of @p stream's key, or null. The result keeps the state alive while it is used,
-    /// where another thread can replace it (a per-stream key).
+    /// The state of @p stream's key, or null. The result keeps the state alive while it is used:
+    /// another thread can replace a per-stream key's state, and an OOM policy can reset any key.
     virtual std::shared_ptr<stream_ordered_tracker_state> get_tracker_state(
       ::cuda::stream_ref stream) const = 0;
 

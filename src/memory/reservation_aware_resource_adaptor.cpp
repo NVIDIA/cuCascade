@@ -89,7 +89,9 @@ struct stream_ordered_allocation_tracker : public impl_type::allocation_tracker_
     if (holds_reservation(slot)) {
       throw rmm::logic_error("Stream already has reservation state set");
     }
-    slot.state = std::move(state);
+    // Swapped, not assigned: a displaced state (an override's OOM policy) is destroyed by `state`
+    // after the lock is released, so its destructor may call back into this tracker.
+    std::swap(slot.state, state);
   }
 
   std::shared_ptr<stream_ordered_tracker_state> get_tracker_state(
@@ -149,7 +151,8 @@ struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
     auto& map = tls_states();
     auto it   = map.find(this);
     if (it == map.end()) { return; }
-    it->second.state.reset();
+    // Destroyed last, once the map is consistent: a policy's destructor may call back in.
+    auto const dropped = std::move(it->second.state);
     if (it->second.overrides == 0) { map.erase(it); }
   }
 
@@ -174,9 +177,9 @@ struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
     auto& map = tls_states();
     auto it   = map.find(this);
     if (it == map.end()) { return nullptr; }
-    // Only this thread can replace the state, so the result does not need to own it: an alias
-    // with no owner costs no reference count on the allocation path.
-    return {std::shared_ptr<void>{}, it->second.state.get()};
+    // Owned, though only this thread can replace the state: an OOM policy may reset the key from
+    // inside the allocation that is using it.
+    return it->second.state;
   }
 
   void begin_override([[maybe_unused]] ::cuda::stream_ref stream,
@@ -547,7 +550,8 @@ void* impl_type::allocate(::cuda::stream_ref stream,
                           std::size_t bytes,
                           [[maybe_unused]] std::size_t alignment)
 {
-  // Owned for the whole allocation: another thread may end an override of a per-stream key.
+  // Owned for the whole allocation: another thread may end an override of a per-stream key, and
+  // an OOM policy may reset the key.
   auto const state = _allocation_tracker->get_tracker_state(stream);
   if (state && state->memory_reservation) {
     return do_allocate_managed(bytes, state.get(), stream);

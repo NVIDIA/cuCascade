@@ -250,10 +250,15 @@ class reservation_aware_resource_adaptor
    * destroyed. Destroying the result also releases the unused part of @p reserved_bytes. Memory
    * still allocated under it stays counted in the total, held by no reservation.
    *
-   * A `reset_stream_reservation` of the key while it is overridden drops the overriding
-   * reservation only: the one set aside is still put back. Under per-stream tracking another
-   * thread may be allocating on @p stream when the result is destroyed; that allocation finishes
-   * against the overriding reservation and its policies, which live until it returns.
+   * Attaching and resetting act on the override while it lives. A `reset_stream_reservation` of
+   * the key drops the overriding reservation only: the one set aside is still put back. An
+   * `attach_reservation_to_tracker` succeeds only under an override with no reservation. The
+   * attached reservation and its policies then take the place of the override's OOM policy, and
+   * are released when the result is destroyed; the reservation set aside is put back.
+   *
+   * Under per-stream tracking another thread may be allocating on @p stream when the result is
+   * destroyed; that allocation finishes against the overriding reservation and its policies,
+   * which live until it returns.
    *
    * @param stream The CUDA stream whose key is overridden
    * @param reserved_bytes The reservation to charge, made by this resource, or null for none

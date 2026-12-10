@@ -181,6 +181,79 @@ class counting_oom_policy : public oom_handling_policy {
   std::atomic<int>& _calls;
 };
 
+/// Resets the key of the failed allocation, then gives up. The key's state owns this policy, so
+/// the reset must not destroy it while its callback runs; `destroyed_in_callback` records that.
+class resetting_oom_policy : public oom_handling_policy {
+ public:
+  struct shared_state {
+    std::atomic<bool> in_callback{false};
+    std::atomic<bool> destroyed_in_callback{false};
+  };
+
+  resetting_oom_policy(reservation_aware_resource_adaptor& mr, shared_state& state)
+    : _mr(mr), _state(state)
+  {
+  }
+
+  ~resetting_oom_policy() override
+  {
+    if (_state.in_callback.load()) { _state.destroyed_in_callback.store(true); }
+  }
+
+  std::string get_policy_name() const noexcept override { return "resetting_oom"; }
+
+ protected:
+  void* do_handle_oom([[maybe_unused]] std::size_t bytes,
+                      ::cuda::stream_ref stream,
+                      std::exception_ptr eptr,
+                      [[maybe_unused]] RetryFunc retry_alloc) override
+  {
+    // Through a local, so nothing below reads this object after the reset.
+    auto& state = _state;
+    state.in_callback.store(true);
+    _mr.reset_stream_reservation(stream);
+    state.in_callback.store(false);
+    std::rethrow_exception(eptr);
+  }
+
+ private:
+  reservation_aware_resource_adaptor& _mr;
+  shared_state& _state;
+};
+
+/// Asks the resource about a key from its destructor, which takes the tracker's lock.
+class querying_oom_policy : public oom_handling_policy {
+ public:
+  querying_oom_policy(reservation_aware_resource_adaptor& mr,
+                      ::cuda::stream_ref stream,
+                      std::atomic<int>& destroyed)
+    : _mr(mr), _stream(stream), _destroyed(destroyed)
+  {
+  }
+
+  ~querying_oom_policy() override
+  {
+    static_cast<void>(_mr.is_stream_tracked(_stream));
+    _destroyed.fetch_add(1);
+  }
+
+  std::string get_policy_name() const noexcept override { return "querying_oom"; }
+
+ protected:
+  void* do_handle_oom([[maybe_unused]] std::size_t bytes,
+                      [[maybe_unused]] ::cuda::stream_ref stream,
+                      std::exception_ptr eptr,
+                      [[maybe_unused]] RetryFunc retry_alloc) override
+  {
+    std::rethrow_exception(eptr);
+  }
+
+ private:
+  reservation_aware_resource_adaptor& _mr;
+  ::cuda::stream_ref _stream;
+  std::atomic<int>& _destroyed;
+};
+
 /// Blocks in its callback until the test releases it, then gives up. Records whether it was
 /// destroyed, and whether that happened while the callback was still running.
 class blocking_oom_policy : public oom_handling_policy {
@@ -852,6 +925,7 @@ TEST_CASE("An allocation outlives the reservation override it started under",
   rmm::cuda_stream stream;
   blocking_oom_policy::shared_state oom;
   std::atomic<bool> threw{false};
+  bool entered = false;
   std::thread allocating;
   {
     auto const charged = mr->override_reservation(stream,
@@ -863,20 +937,109 @@ TEST_CASE("An allocation outlives the reservation override it started under",
         mr->allocate(stream, 128 * chunk, 256);
       } catch (rmm::out_of_memory const&) {
         threw.store(true);
+      } catch (...) {
+        // Reported below by `threw`; an exception leaving the thread would abort the binary.
       }
     });
-    auto const entered = oom.wait_until_entered();
-    if (!entered) { oom.release(); }
-    REQUIRE(entered);
+    entered            = oom.wait_until_entered();
   }
   // The override is over, but its state must live until the blocked callback has returned.
-  CHECK_FALSE(oom.policy_destroyed.load());
+  bool const destroyed_early = oom.policy_destroyed.load();
+  // Nothing may fail fatally before the worker is joined.
   oom.release();
   allocating.join();
+  REQUIRE(entered);
+  CHECK_FALSE(destroyed_early);
   CHECK(threw.load());
   CHECK(oom.policy_destroyed.load());
   CHECK(oom.destroyed_while_in_callback.load() == false);
   CHECK_FALSE(mr->is_stream_tracked(stream));
   CHECK(mr->get_total_allocated_bytes() == baseline);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("A reservation attached under an override with no reservation ends with the override",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const gpu = specific_memory_space{Tier::GPU, 0};
+
+  rmm::cuda_stream stream;
+  REQUIRE(mr->attach_reservation_to_tracker(stream, memory->request_reservation(gpu, 4 * chunk)));
+  {
+    auto const charged = mr->override_reservation(stream, memory->request_reservation(gpu, chunk));
+    // An override that holds a reservation refuses another, as a key outside an override does.
+    CHECK_FALSE(mr->attach_reservation_to_tracker(stream, memory->request_reservation(gpu, chunk)));
+  }
+  {
+    auto const uncharged = mr->override_reservation(stream, nullptr);
+    REQUIRE(mr->attach_reservation_to_tracker(stream, memory->request_reservation(gpu, chunk)));
+    CHECK(mr->is_stream_tracked(stream));
+    CHECK(mr->get_total_reserved_bytes() == 5 * chunk);
+  }
+  // The attached reservation went with the override; the one set aside is back.
+  CHECK(mr->is_stream_tracked(stream));
+  CHECK(mr->get_total_reserved_bytes() == 4 * chunk);
+
+  mr->reset_stream_reservation(stream);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("An OOM policy may reset the key its allocation is charged to",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const baseline = mr->get_total_allocated_bytes();
+  auto const gpu      = specific_memory_space{Tier::GPU, 0};
+
+  rmm::cuda_stream stream;
+  resetting_oom_policy::shared_state oom;
+  REQUIRE(mr->attach_reservation_to_tracker(stream,
+                                            memory->request_reservation(gpu, chunk),
+                                            nullptr,
+                                            std::make_unique<resetting_oom_policy>(*mr, oom)));
+  // The policy drops the key's state and gives up. The allocation still uses that state: it owns
+  // the running policy, and undoing the allocation needs its reservation.
+  CHECK_THROWS_AS(mr->allocate(stream, 128 * chunk, 256), rmm::out_of_memory);
+  CHECK_FALSE(oom.destroyed_in_callback.load());
+  CHECK_FALSE(mr->is_stream_tracked(stream));
+  CHECK(mr->get_total_allocated_bytes() == baseline);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("A policy displaced by an attach may call the resource from its destructor",
+          "[reservation_aware][gpu][override]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const gpu = specific_memory_space{Tier::GPU, 0};
+
+  rmm::cuda_stream stream;
+  std::atomic<int> destroyed{0};
+  {
+    auto const uncharged = mr->override_reservation(
+      stream, nullptr, nullptr, std::make_unique<querying_oom_policy>(*mr, stream, destroyed));
+    // Replaces the override's state, whose policy asks the resource about the key as it dies.
+    REQUIRE(mr->attach_reservation_to_tracker(stream, memory->request_reservation(gpu, chunk)));
+    CHECK(destroyed.load() == 1);
+  }
+  CHECK_FALSE(mr->is_stream_tracked(stream));
   CHECK(mr->get_total_reserved_bytes() == 0);
 }
