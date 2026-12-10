@@ -81,6 +81,10 @@ struct host_memory_space_config {
   /// @c mr_factory_fn, or the default one) is called concurrently, so it must be thread-safe.
   std::size_t initial_pool_threads = 1;
   bool make_portable               = false;
+  /// Whether other components, such as the cuDF peer-copy fallback, may borrow blocks from this
+  /// space's pool through @c find_host_pool. A pool that can be destroyed while another component
+  /// still copies through it, such as a scan cache's, must not be shared.
+  bool share_host_pool = true;
 
   DeviceMemoryResourceFactoryFn mr_factory_fn{nullptr};
 

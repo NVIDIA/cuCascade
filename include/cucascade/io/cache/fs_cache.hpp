@@ -51,6 +51,7 @@
 namespace cucascade::io {
 class ioctx;
 class datasource;
+class advising_reader;
 }  // namespace cucascade::io
 
 namespace cucascade::cuda {
@@ -311,11 +312,12 @@ class cache_handle {
 
 class fs_cache {
   // The cache only accepts new prefetch requests through
-  // datasource::fadvise — that's the single entry point for the
-  // fadvise(scan_stage) protocol.  Friending the
-  // datasource keeps insert() out of the public API while still letting
+  // datasource::fadvise (or advising_reader, which is its cudf-free counterpart) — that's the
+  // entry point for the fadvise(scan_stage) protocol.  Friending them
+  // keeps insert() out of the public API while still letting
   // fadvise dispatch through it.
   friend class cucascade::io::datasource;
+  friend class cucascade::io::advising_reader;
   friend class cache_handle;
   friend struct fs_cache_test_access;
 
@@ -517,6 +519,30 @@ class fs_cache {
   /// Observe totals and activity since the last refresh without advancing the baseline.
   [[nodiscard]] std::string summary() const;
 
+  /// Cumulative counts since the cache was created.
+  struct counters_snapshot {
+    uint64_t n_reads{0};    ///< device read requests served by the cache
+    uint64_t hits{0};       ///< chunks served from the cache
+    uint64_t h2d{0};        ///< chunks (re)loaded via host-to-device IO
+    uint64_t misses{0};     ///< chunks read without the cache
+    uint64_t evictions{0};  ///< chunks evicted back to the pool
+  };
+
+  /// The cumulative counters that @ref summary reports, for a caller that wants numbers.
+  [[nodiscard]] counters_snapshot counters() const noexcept;
+
+  /// Clear the eviction priority of the cached chunks of @p ranges of @p obj, so that they are
+  /// evicted oldest-first again, for example after the admission policy released them. Chunks that
+  /// are not cached, or are being filled or reclaimed, are skipped. A request that names one of
+  /// these chunks at the same time can have its raise undone, so lower only chunks that no request
+  /// still wants kept (see @c cached_chunk::lower_pinned_eviction_priority).
+  void lower_eviction_priority(const io_object& obj, std::span<const byte_range> ranges);
+
+  /// As above, for the version of an object whose @c io_object::identity_cache_key() is
+  /// @p identity_key, so no open handle of it is needed. Does nothing if that version is not
+  /// cached.
+  void lower_eviction_priority(std::string const& identity_key, std::span<const byte_range> ranges);
+
   /// Advance the query epoch and close one cache-wide reporting interval. Returns
   /// the report for that exact sample; concurrent queries may contribute to it.
   std::string prepare_for_query();
@@ -603,10 +629,21 @@ class fs_cache {
  private:
   struct cached_copy_retirement;
 
+  /// @param bridge_gaps Fuse ranges whose gap is within the backend's merge gap, as a prefetch
+  ///        of a scan wants. Advice that names exactly the ranges to keep passes false, so the
+  ///        bytes between them are neither filled nor kept.
   [[nodiscard]] cache_handle initiate_prefetching_request(const io_object& obj,
                                                           std::span<const byte_range> ranges,
                                                           std::optional<int> gpu_id      = {},
-                                                          std::uint8_t eviction_priority = 0);
+                                                          std::uint8_t eviction_priority = 0,
+                                                          bool bridge_gaps               = true);
+
+  /// If every byte of @p ranges is cached, raise the eviction priority of their chunks to
+  /// @p eviction_priority and return true; otherwise return false. A read of cached ranges then
+  /// needs no request, so repeated hits add nothing for the evictor to track.
+  [[nodiscard]] bool refresh_if_cached(const io_object& obj,
+                                       std::span<const byte_range> ranges,
+                                       std::uint8_t eviction_priority);
 
   /// Attach staging buffers to @p handle's request, so a following @ref prefetch
   /// has chunks it can claim: a chunk without a buffer cannot be taken for
@@ -725,26 +762,18 @@ class fs_cache {
   // ---- Telemetry counters --------------------------------------------------
   // Global cumulative counts.  @c _last_reported snapshots them on every cache
   // refresh (prepare_for_query). Intervals are cache-wide, not attributed to a query.
-  struct counters {
+  struct atomic_counters {
     std::atomic<uint64_t> n_reads{0};    // device read requests served by the cache
     std::atomic<uint64_t> hits{0};       // chunks served from cache (read pin acquired, in_use)
     std::atomic<uint64_t> h2d{0};        // chunks (re)loaded via host->device IO (mark_loading)
     std::atomic<uint64_t> misses{0};     // chunks read fresh (missing / not yet usable)
     std::atomic<uint64_t> evictions{0};  // chunks evicted back to the pool
   };
-  struct counters_snapshot {
-    uint64_t n_reads{0};
-    uint64_t hits{0};
-    uint64_t h2d{0};
-    uint64_t misses{0};
-    uint64_t evictions{0};
-  };
-
   [[nodiscard]] counters_snapshot sample_counters() const noexcept;
   [[nodiscard]] static std::string format_summary(counters_snapshot const& sample,
                                                   counters_snapshot const& baseline);
 
-  counters _counters;
+  atomic_counters _counters;
   /// Serializes sampling the counters against the @c _last_reported baseline:
   /// summary() samples and reads it, prepare_for_query() samples, reads and
   /// advances it as one step, and an embedder may call both from concurrent

@@ -57,7 +57,10 @@ inline constexpr std::size_t controlled_chunk_bytes = 1U << 20;
 
 struct controlled_reactor_config {
   [[nodiscard]] std::size_t min_alignment_requirement() const noexcept { return 1; }
-  [[nodiscard]] std::size_t merge_gap_size() const noexcept { return 0; }
+  [[nodiscard]] std::size_t merge_gap_size() const noexcept { return merge_gap; }
+
+  /// Gap up to which a prefetch request fuses neighbouring ranges (0: only touching ones).
+  std::size_t merge_gap{0};
 
   std::size_t n_max_concurrent_scans{1};
   std::size_t staging_bytes{controlled_chunk_bytes};

@@ -20,6 +20,9 @@
 #include "launched_read.hpp"
 #include "utils/child_test_runner.hpp"
 
+#include <cucascade/io/advising_reader.hpp>
+#include <cucascade/io/column_admission.hpp>
+
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
@@ -31,9 +34,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <future>
+#include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -867,4 +873,597 @@ TEST_CASE("every prefetch refusal reports neither success nor coverage exactly o
   CHECK_FALSE(seen[0].ok);
   CHECK_FALSE(seen[0].covered);
   CHECK(fixture.context->backend().pending_count() == 0);
+}
+
+namespace {
+/// A read spanning four chunks, starting and ending inside one.
+constexpr std::size_t span_offset = controlled_chunk_bytes / 2;
+constexpr std::size_t span_size   = 3 * controlled_chunk_bytes;
+
+std::uint8_t pattern(std::size_t offset) { return static_cast<std::uint8_t>((offset * 131U + 7U)); }
+
+/// Complete every slice of @p fill with bytes that depend on their object offset, so a byte that
+/// lands in the wrong place shows.
+void complete_with_pattern(held_request& fill)
+{
+  REQUIRE(fill.request != nullptr);
+  while (!fill.request->empty()) {
+    auto slice = fill.request->take_front();
+    REQUIRE(slice.is_fragmented());
+    for (auto* chunk : slice.h_buffer.fragments()) {
+      auto const piece =
+        cucascade::io::intersect(cucascade::io::range{slice.offset(), slice.size()},
+                                 cucascade::io::range{chunk->offset, controlled_chunk_bytes});
+      for (auto offset = piece.offset; offset < piece.end(); ++offset) {
+        chunk->data[offset - chunk->offset] = pattern(offset);
+      }
+    }
+    if (slice.has_device_request()) {
+      std::vector<std::uint8_t> bytes(slice.size());
+      for (std::size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = pattern(slice.offset() + i);
+      }
+      auto const stream = slice.d_buffer.stream.get();
+      REQUIRE(cudaMemcpyAsync(
+                slice.d_buffer.data, bytes.data(), bytes.size(), cudaMemcpyHostToDevice, stream) ==
+              cudaSuccess);
+      REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    }
+    if (slice.on_complete) { (*slice.on_complete)(slice.h_buffer.fragments(), true); }
+    fill.request->coordinator->on_complete();
+  }
+  fill.request.reset();
+}
+
+bool holds_pattern(std::span<std::uint8_t const> bytes, std::size_t offset)
+{
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    if (bytes[i] != pattern(offset + i)) { return false; }
+  }
+  return true;
+}
+
+/// The one slice of @p fill must cover the whole span with all four chunks.
+void check_one_slice(held_request& fill, std::size_t offset, std::size_t size)
+{
+  REQUIRE(fill.request != nullptr);
+  REQUIRE(fill.request->remaining_slices() == 1);
+  auto const& slice = fill.request->front();
+  CHECK(slice.is_fragmented());
+  CHECK(slice.offset() == offset);
+  CHECK(slice.size() == size);
+  CHECK(slice.h_buffer.fragments().size() == 4);
+}
+}  // namespace
+
+TEST_CASE("a host read of several cold chunks fills them with one backend slice",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  advise_range(*fixture.datasource, span_offset, span_size);
+  REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
+  std::vector<std::uint8_t> destination(span_size);
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  auto read = launched(
+    fixture.datasource->host_read_async(span_offset, destination.size(), destination.data()));
+  fill.request = fixture.context->backend().wait_take(2s);
+  check_one_slice(fill, span_offset, span_size);
+  complete_with_pattern(fill);
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  CHECK(holds_pattern(destination, span_offset));
+
+  // The chunks are cached: a second read needs no backend work.
+  std::vector<std::uint8_t> again(span_size);
+  auto cached =
+    launched(fixture.datasource->host_read_async(span_offset, again.size(), again.data()));
+  REQUIRE(cached.wait_for(2s) == std::future_status::ready);
+  CHECK(cached.get() == again.size());
+  CHECK(fixture.context->backend().pending_count() == 0);
+  CHECK(holds_pattern(again, span_offset));
+}
+
+TEST_CASE("a merged host fill completed one backend read at a time copies only finished chunks",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  advise_range(*fixture.datasource, span_offset, span_size);
+  REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
+  std::vector<std::uint8_t> destination(span_size, 0);
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  auto read = launched(
+    fixture.datasource->host_read_async(span_offset, destination.size(), destination.data()));
+  fill.request = fixture.context->backend().wait_take(2s);
+  check_one_slice(fill, span_offset, span_size);
+
+  // Complete the slice as a reactor that split it into two reads does: each completion names only
+  // the chunks its read filled. The last two chunks hold bytes no read has written yet.
+  auto slice        = fill.request->take_front();
+  auto const chunks = slice.h_buffer.fragments();
+  REQUIRE(chunks.size() == 4);
+  auto const fill_chunks = [&](std::size_t begin, std::size_t end) {
+    for (auto i = begin; i < end; ++i) {
+      auto* chunk = chunks[i];
+      auto const piece =
+        cucascade::io::intersect(cucascade::io::range{slice.offset(), slice.size()},
+                                 cucascade::io::range{chunk->offset, controlled_chunk_bytes});
+      for (auto offset = piece.offset; offset < piece.end(); ++offset) {
+        chunk->data[offset - chunk->offset] = pattern(offset);
+      }
+    }
+  };
+  for (auto i = 2; i < 4; ++i) {
+    std::fill_n(chunks[i]->data, controlled_chunk_bytes, std::uint8_t{0xee});
+  }
+  fill.request->coordinator->add_tasks(1);
+  fill_chunks(0, 2);
+  (*slice.on_complete)(chunks.subspan(0, 2), true);
+  fill.request->coordinator->on_complete();
+
+  // Only the finished chunks are copied and cached; the read is still waiting.
+  CHECK(read.wait_for(50ms) == std::future_status::timeout);
+  auto const split = chunks[2]->offset - span_offset;
+  CHECK(holds_pattern(std::span{destination}.first(split), span_offset));
+  CHECK(std::ranges::all_of(std::span{destination}.subspan(split),
+                            [](auto byte) { return byte == 0; }));
+  for (auto i = 0; i < 4; ++i) {
+    CHECK((chunks[i]->state.load().state() == cucascade::io::cache::chunk_state::cached) ==
+          (i < 2));
+  }
+
+  fill_chunks(2, 4);
+  (*slice.on_complete)(chunks.subspan(2, 2), true);
+  fill.request->coordinator->on_complete();
+  fill.request.reset();
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  CHECK(holds_pattern(destination, span_offset));
+}
+
+TEST_CASE("a multi-range host read does not merge fills across its ranges",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  // Each range completes into its own part of the caller's buffer, so two ranges that meet in the
+  // object keep their own slices. Here they land in the buffer in the opposite order.
+  arbitration_fixture fixture;
+  advise_range(*fixture.datasource, 0, 2 * controlled_chunk_bytes);
+  REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
+  std::vector<std::uint8_t> destination(2 * controlled_chunk_bytes);
+  std::array<cucascade::io::slice, 2> const ranges{
+    cucascade::io::slice{0, controlled_chunk_bytes, destination.data() + controlled_chunk_bytes},
+    cucascade::io::slice{controlled_chunk_bytes, controlled_chunk_bytes, destination.data()}};
+  held_request first;
+  held_request second;
+  read_cleanup cleanup{*fixture.context, {&first, &second}};
+  auto read     = launched(fixture.datasource->host_read_ranges_async(ranges));
+  first.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(first.request != nullptr);
+  second.request = fixture.context->backend().wait_take(100ms);
+  auto const slices =
+    first.request->remaining_slices() + (second.request ? second.request->remaining_slices() : 0);
+  CHECK(slices == 2);
+  complete_with_pattern(first);
+  if (second.request) { complete_with_pattern(second); }
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  auto const bytes = std::span<std::uint8_t const>{destination};
+  CHECK(holds_pattern(bytes.first(controlled_chunk_bytes), controlled_chunk_bytes));
+  CHECK(holds_pattern(bytes.last(controlled_chunk_bytes), 0));
+}
+
+TEST_CASE("a device read of several cold chunks fills them with one backend slice",
+          "[cache][read-arbitration][fill-merge][gpu_execution]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  advise_range(*fixture.datasource, span_offset, span_size);
+  REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
+  rmm::cuda_stream stream;
+  rmm::device_buffer destination(span_size, stream);
+  stream_cleanup drain{stream};
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  auto read    = launched(fixture.datasource->device_read_async(
+    span_offset, span_size, static_cast<std::uint8_t*>(destination.data()), stream));
+  fill.request = fixture.context->backend().wait_take(2s);
+  check_one_slice(fill, span_offset, span_size);
+  CHECK(fill.request->front().has_device_request());
+  complete_with_pattern(fill);
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == span_size);
+  std::vector<std::uint8_t> host(span_size);
+  REQUIRE(cudaMemcpyAsync(
+            host.data(), destination.data(), host.size(), cudaMemcpyDeviceToHost, stream.value()) ==
+          cudaSuccess);
+  stream.synchronize();
+  CHECK(holds_pattern(host, span_offset));
+}
+
+TEST_CASE("a prefetch of several chunks fills them with one backend slice",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  advise_range(*fixture.datasource, span_offset, span_size);
+  REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  fixture.prefetch(fill);
+  REQUIRE(fill.request->remaining_slices() == 1);
+  CHECK(fill.request->front().h_buffer.fragments().size() == 4);
+  complete_with_pattern(fill);
+
+  std::vector<std::uint8_t> destination(span_size);
+  auto read = launched(
+    fixture.datasource->host_read_async(span_offset, destination.size(), destination.data()));
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  CHECK(fixture.context->backend().pending_count() == 0);
+  CHECK(holds_pattern(destination, span_offset));
+}
+
+TEST_CASE("a host read of several uncached chunks it does not fill is one backend slice",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  std::vector<std::uint8_t> destination(span_size);
+  held_request miss;
+  read_cleanup cleanup{*fixture.context, {&miss, nullptr}};
+  auto read = launched(
+    fixture.datasource->host_read_async(span_offset, destination.size(), destination.data()));
+  miss.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(miss.request != nullptr);
+  REQUIRE(miss.request->remaining_slices() == 1);
+  auto slice = miss.request->take_front();
+  REQUIRE(slice.is_contiguous());
+  CHECK(slice.offset() == span_offset);
+  CHECK(slice.size() == span_size);
+  auto* const dst = std::get<std::uint8_t*>(slice.h_buffer.buffer);
+  CHECK(dst == destination.data());
+  for (std::size_t i = 0; i < slice.size(); ++i) {
+    dst[i] = pattern(slice.offset() + i);
+  }
+  miss.request->coordinator->on_complete();
+  miss.request.reset();
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  CHECK(holds_pattern(destination, span_offset));
+}
+
+TEST_CASE("a device read of several uncached chunks it does not fill is one backend slice",
+          "[cache][read-arbitration][fill-merge][gpu_execution]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  rmm::cuda_stream stream;
+  rmm::device_buffer destination(span_size, stream);
+  stream_cleanup drain{stream};
+  held_request miss;
+  read_cleanup cleanup{*fixture.context, {&miss, nullptr}};
+  auto read    = launched(fixture.datasource->device_read_async(
+    span_offset, span_size, static_cast<std::uint8_t*>(destination.data()), stream));
+  miss.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(miss.request != nullptr);
+  REQUIRE(miss.request->remaining_slices() == 1);
+  auto slice = miss.request->take_front();
+  CHECK(slice.needs_staging());
+  CHECK(slice.offset() == span_offset);
+  CHECK(slice.size() == span_size);
+  REQUIRE(slice.d_buffer.data == static_cast<std::uint8_t*>(destination.data()));
+  // A miss fills no chunk: the backend writes the bytes to the device and completes.
+  std::vector<std::uint8_t> bytes(slice.size());
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = pattern(slice.offset() + i);
+  }
+  REQUIRE(cudaMemcpyAsync(slice.d_buffer.data,
+                          bytes.data(),
+                          bytes.size(),
+                          cudaMemcpyHostToDevice,
+                          slice.d_buffer.stream.get()) == cudaSuccess);
+  REQUIRE(cudaStreamSynchronize(slice.d_buffer.stream.get()) == cudaSuccess);
+  miss.request->coordinator->on_complete();
+  miss.request.reset();
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == span_size);
+  std::vector<std::uint8_t> host(span_size);
+  REQUIRE(cudaMemcpyAsync(
+            host.data(), destination.data(), host.size(), cudaMemcpyDeviceToHost, stream.value()) ==
+          cudaSuccess);
+  stream.synchronize();
+  CHECK(holds_pattern(host, span_offset));
+}
+
+TEST_CASE("the fill slices of one read share one completion",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  // Twenty cold chunks: more than one merged fill slice (16 MiB) holds, so the read is two slices.
+  constexpr std::size_t whole = 20 * controlled_chunk_bytes;
+  auto scan                   = fixture.open("controlled://long", whole);
+  advise_range(*scan, 0, whole);
+  REQUIRE(scan->prepare_prefetch(false) == prepare_result::prepared);
+  std::vector<std::uint8_t> destination(whole);
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  auto read    = launched(scan->host_read_async(0, destination.size(), destination.data()));
+  fill.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(fill.request != nullptr);
+  auto const& slices = fill.request->slices;
+  REQUIRE(slices.size() == 2);
+  REQUIRE(slices[0].is_fragmented());
+  REQUIRE(slices[0].on_complete != nullptr);
+  CHECK(slices[1].on_complete == slices[0].on_complete);
+  complete_with_pattern(fill);
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  CHECK(holds_pattern(destination, 0));
+}
+
+TEST_CASE("a failed merged fill fails the read and leaves every chunk to load again",
+          "[cache][read-arbitration][fill-merge]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  advise_range(*fixture.datasource, span_offset, span_size);
+  REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
+  std::vector<std::uint8_t> destination(span_size);
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  auto failed = launched(
+    fixture.datasource->host_read_async(span_offset, destination.size(), destination.data()));
+  fill.request = fixture.context->backend().wait_take(2s);
+  check_one_slice(fill, span_offset, span_size);
+  fill.cancel();
+  REQUIRE(failed.wait_for(2s) == std::future_status::ready);
+  CHECK_THROWS_WITH(failed.get(), "test cleanup");
+
+  auto retried = launched(
+    fixture.datasource->host_read_async(span_offset, destination.size(), destination.data()));
+  fill.request = fixture.context->backend().wait_take(2s);
+  check_one_slice(fill, span_offset, span_size);
+  complete_with_pattern(fill);
+  REQUIRE(retried.wait_for(2s) == std::future_status::ready);
+  CHECK(retried.get() == destination.size());
+  CHECK(holds_pattern(destination, span_offset));
+}
+
+namespace {
+
+/// Columns "a", "b" and "c", one cache chunk each, in a three-chunk object.
+std::shared_ptr<cucascade::io::column_admission> three_column_policy(std::string const& path)
+{
+  auto policy = std::make_shared<cucascade::io::column_admission>(
+    cucascade::io::column_admission_config{.budget_bytes    = 2 * controlled_chunk_bytes,
+                                           .chunk_bytes     = controlled_chunk_bytes,
+                                           .min_chunk_bytes = 1});
+  std::vector<std::string> const columns{"a", "b", "c"};
+  std::array<std::uint32_t, 3> const column_of_chunk{0, 1, 2};
+  std::array<std::uint64_t, 3> const offsets{0, controlled_chunk_bytes, 2 * controlled_chunk_bytes};
+  std::array<std::uint64_t, 3> const sizes{
+    controlled_chunk_bytes, controlled_chunk_bytes, controlled_chunk_bytes};
+  policy->register_layout(path, "t", columns, column_of_chunk, offsets, sizes);
+  return policy;
+}
+
+}  // namespace
+
+TEST_CASE("an advised read fills only the admitted ranges and not the gap between them",
+          "[cache][read-arbitration][advising_reader]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  // A backend that would bridge a gap of a whole chunk for an ordinary prefetch.
+  cucascade::test::controlled_reactor_config backend;
+  backend.merge_gap = 2 * controlled_chunk_bytes;
+  cucascade::test::cache_test_fixture fixture(allocation_cache_config(), backend);
+  std::string const path = "controlled://columns";
+  auto object = cucascade::test::held_object(path, "\"one\"", 3 * controlled_chunk_bytes);
+  auto policy = three_column_policy(path);
+  // Admit a and c on their own, so that b, read next to them, ranks too low to fit the budget.
+  for (std::uint64_t column : {0UL, 2UL}) {
+    REQUIRE_FALSE(
+      policy
+        ->advise(
+          path, column * controlled_chunk_bytes, controlled_chunk_bytes, 3 * controlled_chunk_bytes)
+        .ranges.empty());
+  }
+
+  // Read all three columns: a and c are advised, b is refused. With the gap bridged, b would be
+  // filled into a cache chunk too; without, it is read straight into the caller's buffer.
+  cucascade::io::advising_reader reader(fixture.context, object, policy);
+  std::vector<std::uint8_t> destination(3 * controlled_chunk_bytes);
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  auto read    = launched(reader.host_read_async(0, destination.size(), destination.data()));
+  fill.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(fill.request != nullptr);
+  auto const& slices = fill.request->slices;
+  REQUIRE(slices.size() == 3);
+  CHECK(slices[0].is_fragmented());
+  CHECK(slices[1].is_contiguous());
+  CHECK(slices[2].is_fragmented());
+  for (auto& slice : fill.request->slices) {
+    if (slice.is_contiguous()) {
+      auto* const dst = std::get<std::uint8_t*>(slice.h_buffer.buffer);
+      for (std::size_t i = 0; i < slice.size(); ++i) {
+        dst[i] = pattern(slice.offset() + i);
+      }
+      slice.on_complete.reset();
+    }
+  }
+  for (auto& slice : fill.request->slices) {
+    if (slice.is_fragmented()) {
+      for (auto* chunk : slice.h_buffer.fragments()) {
+        for (std::size_t i = 0; i < controlled_chunk_bytes; ++i) {
+          chunk->data[i] = pattern(chunk->offset + i);
+        }
+      }
+      (*slice.on_complete)(slice.h_buffer.fragments(), true);
+    }
+    fill.request->coordinator->on_complete();
+  }
+  fill.request.reset();
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  CHECK(holds_pattern(destination, 0));
+}
+
+TEST_CASE("a read of cached chunks through an advising reader adds no request",
+          "[cache][read-arbitration][advising_reader]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  std::string const path = "controlled://columns";
+  auto object = cucascade::test::held_object(path, "\"one\"", 3 * controlled_chunk_bytes);
+  auto policy = three_column_policy(path);
+  std::vector<std::uint8_t> bytes(controlled_chunk_bytes);
+  // Kept for the whole test: the backend shuts down with it, and a read sent to a shut-down
+  // backend fails at once instead of waiting, so the checks below could not see it.
+  held_request fill;
+  read_cleanup cleanup{*fixture.context, {&fill, nullptr}};
+  {
+    cucascade::io::advising_reader reader(fixture.context, object, policy);
+    auto read    = launched(reader.host_read_async(0, bytes.size(), bytes.data()));
+    fill.request = fixture.context->backend().wait_take(2s);
+    complete_with_pattern(fill);
+    REQUIRE(read.wait_for(2s) == std::future_status::ready);
+    CHECK(read.get() == bytes.size());
+  }
+  auto& cache = *fixture.context->cache();
+  REQUIRE(eventually([&] { return cache.eviction_batch_size_for_testing() == 1; }));
+  for (int i = 0; i < 4; ++i) {
+    cucascade::io::advising_reader reader(fixture.context, object, policy);
+    auto read = launched(reader.host_read_async(0, bytes.size(), bytes.data()));
+    REQUIRE(read.wait_for(2s) == std::future_status::ready);
+    CHECK(read.get() == bytes.size());
+    CHECK(fixture.context->backend().pending_count() == 0);
+  }
+  CHECK(holds_pattern(bytes, 0));
+  // Nudge the evictor so it takes in anything queued, then check nothing was.
+  cache.evict(0);
+  CHECK_FALSE(eventually([&] { return cache.eviction_batch_size_for_testing() > 1; }));
+}
+
+namespace {
+
+/// Complete every slice of @p held with the pattern: a miss into the caller's buffer, or a fill of
+/// cache chunks.
+void complete_slices(held_request& held)
+{
+  REQUIRE(held.request != nullptr);
+  for (auto& slice : held.request->slices) {
+    if (slice.is_contiguous()) {
+      auto* const dst = std::get<std::uint8_t*>(slice.h_buffer.buffer);
+      for (std::size_t i = 0; i < slice.size(); ++i) {
+        dst[i] = pattern(slice.offset() + i);
+      }
+    } else if (slice.is_fragmented()) {
+      for (auto* chunk : slice.h_buffer.fragments()) {
+        for (std::size_t i = 0; i < controlled_chunk_bytes; ++i) {
+          chunk->data[i] = pattern(chunk->offset + i);
+        }
+      }
+      (*slice.on_complete)(slice.h_buffer.fragments(), true);
+    }
+    held.request->coordinator->on_complete();
+  }
+  held.request.reset();
+}
+
+/// Read one cache chunk of column @p column through @p reader, completing whatever it sends.
+void read_column(cucascade::test::cache_test_fixture& fixture,
+                 cucascade::io::advising_reader& reader,
+                 held_request& held,
+                 std::uint64_t column)
+{
+  std::vector<std::uint8_t> bytes(controlled_chunk_bytes);
+  auto read =
+    launched(reader.host_read_async(column * controlled_chunk_bytes, bytes.size(), bytes.data()));
+  held.request = fixture.context->backend().wait_take(2s);
+  if (held.request) { complete_slices(held); }
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == bytes.size());
+  CHECK(holds_pattern(bytes, column * controlled_chunk_bytes));
+}
+
+std::uint8_t priority_of(cucascade::io::cache::fs_cache& cache,
+                         cucascade::io::io_object const& object,
+                         std::uint64_t column)
+{
+  auto const chunks = cucascade::io::cache::fs_cache_test_access::materialised_chunks(
+    cache, object, column * controlled_chunk_bytes, controlled_chunk_bytes);
+  REQUIRE(chunks.size() == 1);
+  return chunks[0]->eviction_priority.load();
+}
+
+}  // namespace
+
+TEST_CASE(
+  "refresh_if_cached raises a priority only when every chunk is cached, and lowering clears it",
+  "[cache][read-arbitration][advising_reader]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  using cucascade::io::cache::fs_cache_test_access;
+  arbitration_fixture fixture;
+  std::string const path = "controlled://columns";
+  auto object = cucascade::test::held_object(path, "\"one\"", 3 * controlled_chunk_bytes);
+  auto policy = three_column_policy(path);
+  held_request held;
+  read_cleanup cleanup{*fixture.context, {&held, nullptr}};
+  cucascade::io::advising_reader reader(fixture.context, object, policy);
+  read_column(fixture, reader, held, 0);  // a is admitted and cached at its priority
+  auto& cache = *fixture.context->cache();
+  REQUIRE(priority_of(cache, *object, 0) > 0);
+
+  std::array<cucascade::io::byte_range, 1> const a{
+    cucascade::io::byte_range(0, controlled_chunk_bytes)};
+  cache.lower_eviction_priority(object->identity_cache_key(), a);
+  CHECK(priority_of(cache, *object, 0) == 0);
+  CHECK(fs_cache_test_access::refresh_if_cached(cache, *object, a, 7));
+  CHECK(priority_of(cache, *object, 0) == 7);
+  // b has never been read, so a range over a and b is not all cached and raises nothing.
+  std::array<cucascade::io::byte_range, 1> const a_and_b{
+    cucascade::io::byte_range(0, 2 * controlled_chunk_bytes)};
+  CHECK_FALSE(fs_cache_test_access::refresh_if_cached(cache, *object, a_and_b, 9));
+  CHECK(priority_of(cache, *object, 0) == 7);
+}
+
+TEST_CASE("a column's replacement lowers the priority of the chunks it released",
+          "[cache][read-arbitration][advising_reader]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  std::string const path = "controlled://columns";
+  auto object = cucascade::test::held_object(path, "\"one\"", 3 * controlled_chunk_bytes);
+  auto policy = three_column_policy(path);  // a budget of two of the three columns
+  auto& cache = *fixture.context->cache();
+  std::vector<std::string> released_paths;
+  cucascade::io::advising_reader reader(
+    fixture.context,
+    object,
+    policy,
+    cucascade::io::reader_hooks{
+      .on_object_changed = {},
+      .on_released       = [&](std::string const& released,
+                         std::span<cucascade::io::byte_range const> ranges) {
+        released_paths.push_back(released);
+        cache.lower_eviction_priority(object->identity_cache_key(), ranges);
+      }});
+  held_request held;
+  read_cleanup cleanup{*fixture.context, {&held, nullptr}};
+  read_column(fixture, reader, held, 0);  // a admitted
+  read_column(fixture, reader, held, 2);  // c admitted: the budget is full
+  REQUIRE(priority_of(cache, *object, 0) > 0);
+  read_column(fixture, reader, held, 1);  // b, rank 1: refused
+  CHECK(released_paths.empty());
+  read_column(fixture, reader, held, 1);  // b, rank 2: replaces a, ranked lowest with c
+  REQUIRE(released_paths == std::vector<std::string>{path});
+  CHECK(priority_of(cache, *object, 0) == 0);
+  CHECK(priority_of(cache, *object, 1) > 0);
 }

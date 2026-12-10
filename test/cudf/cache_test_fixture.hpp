@@ -168,6 +168,14 @@ struct fs_cache_test_access {
     return cache.initiate_prefetching_request(obj, ranges, gpu_id);
   }
 
+  static bool refresh_if_cached(fs_cache& cache,
+                                io_object const& obj,
+                                std::span<const fs_cache::byte_range> ranges,
+                                std::uint8_t eviction_priority)
+  {
+    return cache.refresh_if_cached(obj, ranges, eviction_priority);
+  }
+
   static prepare_result prepare(fs_cache& cache,
                                 cache_handle& handle,
                                 bool wait_for_eviction = false)

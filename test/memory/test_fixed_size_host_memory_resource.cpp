@@ -122,9 +122,11 @@ class counting_host_resource {
 std::unique_ptr<memory_reservation_manager> make_counting_host_memory(
   std::shared_ptr<counting_host_resource::state> state,
   std::size_t capacity,
-  std::size_t initial_pools)
+  std::size_t initial_pools,
+  bool share_host_pool = true)
 {
   host_memory_space_config config;
+  config.share_host_pool            = share_host_pool;
   config.numa_id                    = 0;
   config.memory_capacity            = capacity;
   config.reservation_limit_fraction = 1.0;
@@ -139,7 +141,31 @@ std::unique_ptr<memory_reservation_manager> make_counting_host_memory(
   return std::make_unique<memory_reservation_manager>(std::move(configs));
 }
 
+fixed_size_host_memory_resource* host_pool_of(memory_reservation_manager& memory)
+{
+  return memory.get_memory_space(Tier::HOST, 0)
+    ->get_memory_resource_as<fixed_size_host_memory_resource>();
+}
+
 }  // namespace
+
+TEST_CASE("Only a shared host pool can be borrowed through the registry", "[fixed_size_host]")
+{
+  auto state  = std::make_shared<counting_host_resource::state>();
+  auto shared = make_counting_host_memory(state, pool_size * block_size, 1);
+  REQUIRE(find_host_pool(0) == host_pool_of(*shared));
+
+  // A private pool created later must not replace the shared one as the newest pool.
+  auto priv = make_counting_host_memory(state, pool_size * block_size, 1, false);
+  REQUIRE(find_host_pool(0) == host_pool_of(*shared));
+
+  // Destroying the shared space leaves nothing to borrow, even with the private pool alive: neither
+  // the private pool nor the destroyed shared one.
+  auto* const shared_pool = host_pool_of(*shared);
+  shared.reset();
+  REQUIRE(find_host_pool(0) != host_pool_of(*priv));
+  REQUIRE(find_host_pool(0) != shared_pool);
+}
 
 TEST_CASE("Initial pools are all pinned and usable", "[fixed_size_host]")
 {
