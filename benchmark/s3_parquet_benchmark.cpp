@@ -30,6 +30,8 @@
 // (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
 // AWS_DEFAULT_REGION, AWS_ENDPOINT_URL).
 
+#include "parquet_metadata_compat.hpp"
+
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/rest/authorizer.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
@@ -405,8 +407,9 @@ int main(int argc, char** argv)
     }
 
     cudf::io::parquet::experimental::hybrid_scan_reader scanner{
-      cudf::host_span<uint8_t const>{footer_buf.data(), footer_buf.size()}, scan_opts};
-    auto file_metadata = scanner.parquet_metadata();
+      {footer_buf.data(), footer_buf.size()}, scan_opts};
+    auto const metadata_holder = scanner.parquet_metadata();
+    auto const& file_metadata  = cucascade::bench::file_metadata(metadata_holder);
 
     std::vector<cudf::size_type> selected_row_groups;
     if (num_rows == 0) {
@@ -447,7 +450,7 @@ int main(int argc, char** argv)
     total_row_groups += selected_row_groups.size();
     total_ranges += coalesced.size();
 
-    metadatas.push_back(std::move(file_metadata));
+    metadatas.push_back(file_metadata);
   }
 
   std::cout << "Hybrid scan: " << total_row_groups << " row group(s), " << total_ranges
