@@ -19,6 +19,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 __global__ void gpu_memory_work_kernel(uint32_t* data, size_t num_elements, uint64_t* result)
@@ -89,6 +91,15 @@ __global__ void copy_peer_bytes_kernel(unsigned char* destination,
   }
 }
 
+__global__ void increment_bytes_kernel(unsigned char* data, std::size_t bytes)
+{
+  auto const stride = static_cast<std::size_t>(blockDim.x) * gridDim.x;
+  for (auto index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; index < bytes;
+       index += stride) {
+    data[index] = static_cast<unsigned char>(data[index] + 1);
+  }
+}
+
 // Use the intrinsic nanosecond timer (%globaltimer) for the timeout; clock64() varies across SMs as
 // it counts SM clock cycles.
 __device__ unsigned long long global_timer_ns()
@@ -114,6 +125,18 @@ cudaError_t spin_until_released(int const* release,
                                 cudaStream_t stream)
 {
   spin_until_released_kernel<<<1, 1, 0, stream>>>(release, timeout_ns);
+  return cudaGetLastError();
+}
+
+cudaError_t increment_bytes(void* data, std::size_t bytes, cudaStream_t stream)
+{
+  constexpr unsigned int block_size = 256;
+  constexpr std::size_t max_blocks  = 1024;
+  auto const blocks =
+    static_cast<unsigned int>(std::min(max_blocks, (bytes + block_size - 1) / block_size));
+  if (blocks == 0) { return cudaSuccess; }
+  increment_bytes_kernel<<<blocks, block_size, 0, stream>>>(static_cast<unsigned char*>(data),
+                                                            bytes);
   return cudaGetLastError();
 }
 
