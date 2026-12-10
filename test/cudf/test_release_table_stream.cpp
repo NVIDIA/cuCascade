@@ -34,9 +34,7 @@
 #include <cudf/column/column_stream.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
-#include <cudf/version_config.hpp>
 
-#include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
@@ -44,7 +42,6 @@
 #include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/cuda_async_view_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/version_config.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
@@ -68,9 +65,6 @@
 #include <string_view>
 #include <thread>
 #include <vector>
-
-#define RMM_NEW_CALLBACK_MEMORY_RESOURCE \
-  (RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12))
 
 using namespace cucascade;
 
@@ -180,21 +174,13 @@ void expect_column_buffers_bound_to(std::unique_ptr<cudf::column> col,
 {
   auto contents = col->release();
   if (contents.data && contents.data->size() > 0) {
-#if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 10)
     auto actual_stream = contents.data->stream().get();
-#else
-    auto actual_stream = contents.data->stream().value();
-#endif
     CAPTURE(actual_stream, expected.get());
     CHECK(actual_stream == expected.get());
     ++buffers_checked;
   }
   if (contents.null_mask && contents.null_mask->size() > 0) {
-#if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 10)
     auto actual_stream = contents.null_mask->stream().get();
-#else
-    auto actual_stream = contents.null_mask->stream().value();
-#endif
     CAPTURE(actual_stream, expected.get());
     CHECK(actual_stream == expected.get());
     ++buffers_checked;
@@ -362,7 +348,7 @@ constexpr std::string_view injected_allocation_failure{"injected allocation fail
 class failing_allocation_scope {
  public:
   explicit failing_allocation_scope(int failing_allocation)
-    : _previous{rmm::mr::set_current_device_resource(adapt_compat_memory_resource(
+    : _previous{rmm::mr::set_current_device_resource(rmm::mr::callback_memory_resource{
         [this, failing_allocation](
           ::cuda::stream_ref stream, std::size_t bytes, std::size_t, void*) -> void* {
           if (++_allocations == failing_allocation) {
@@ -374,7 +360,7 @@ class failing_allocation_scope {
         },
         [](::cuda::stream_ref stream, void* ptr, std::size_t, std::size_t, void*) {
           CUCASCADE_ASSERT_CUDA_SUCCESS(cudaFreeAsync(ptr, stream.get()));
-        }))}
+        }})}
   {
   }
 
@@ -386,31 +372,6 @@ class failing_allocation_scope {
  private:
   int _allocations{0};
   ::cuda::mr::any_resource<::cuda::mr::device_accessible> _previous;
-
-  /**
-   * @brief Helper function to create RMM callback memory resource.
-   *
-   * `rmm::mr::callback_memory_resource` changed its API in 26.12 to add an `alignment`
-   * argument. We don't need it, but we need to adapt to the new API.
-   *
-   * TODO: drop this once the minimum supported RMM version is 26.12.
-   */
-  template <typename AllocateF, typename DeallocateF>
-  rmm::mr::callback_memory_resource adapt_compat_memory_resource(AllocateF allocate,
-                                                                 DeallocateF deallocate)
-  {
-#if RMM_NEW_CALLBACK_MEMORY_RESOURCE
-    return rmm::mr::callback_memory_resource{allocate, deallocate};
-#else
-    return rmm::mr::callback_memory_resource{
-      [allocate](std::size_t bytes, ::cuda::stream_ref stream, void* data) -> void* {
-        return allocate(stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT, data);
-      },
-      [deallocate](void* ptr, std::size_t bytes, ::cuda::stream_ref stream, void* data) {
-        deallocate(stream, ptr, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT, data);
-      }};
-#endif
-  }
 };
 
 /// Pinned so the D2H readback enqueues asynchronously instead of staging synchronously.

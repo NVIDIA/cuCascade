@@ -103,11 +103,12 @@ mask_type no_mask() { return cudf::create_null_mask(0, cudf::mask_state::UNALLOC
 mask_type mask_from_host(cudf::size_type rows, std::vector<std::uint8_t> const& host)
 {
   auto mask = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED, shared_stream());
-  CUCASCADE_CUDA_TRY(cudaMemcpyAsync(mask.data(),
-                                     host.data(),
-                                     std::min(host.size(), mask.size()),
-                                     cudaMemcpyHostToDevice,
-                                     shared_stream().get()));
+  CUCASCADE_CUDA_TRY(
+    cudaMemcpyAsync(mask.data(),
+                    host.data(),
+                    std::min(host.size(), cudf_compat::get_null_mask_size_bytes(mask)),
+                    cudaMemcpyHostToDevice,
+                    shared_stream().get()));
   shared_stream().sync();
   return mask;
 }

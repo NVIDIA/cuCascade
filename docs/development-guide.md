@@ -45,14 +45,14 @@ Building, testing, benchmarking, and contributing to cuCascade.
 |-------------|---------|
 | OS | Linux (x86_64 or aarch64) |
 | C++ Compiler | C++20 compatible |
-| CMake | 4.0+ |
+| CMake | 4.0+ (4.3+ with RAPIDS 27.02 or newer) |
 | Ninja | Any |
 | sccache | Any (the CMake presets use it as compiler launcher) |
 | CUDA Toolkit | 12.9+ (CUDA 12 and 13 are both built in CI) |
 | NVIDIA GPU | Compute capability 7.5+ |
 | NVIDIA Driver | Compatible with the CUDA Toolkit |
 | RMM | Required by the core library (installed with libcudf) |
-| libcudf | Nightly or stable RAPIDS release (see `pixi.toml`); only for `CUCASCADE_BUILD_CUDF` |
+| libcudf | 26.12+ (Pixi provides the stable and nightly RAPIDS releases, see `pixi.toml`); only for `CUCASCADE_BUILD_CUDF` |
 | liburing, OpenSSL, pkg-config | Required by `CUCASCADE_BUILD_IO` (ON by default) |
 
 The easiest way to get all dependencies is via [Pixi](https://pixi.sh/), which manages the full environment.
@@ -242,6 +242,8 @@ Defined in `pixi.toml`; select one with `pixi run -e <env> <task>`:
 | `cuda-13-stable` | 13 | Stable (`rapidsai` channel) |
 | `cuda-12-stable` | 12.9 | Stable |
 | `s3-bench` | 13 | Nightly, plus `aws-sdk-cpp` for the S3 benchmarks |
+
+The CUDA 13 nightly environments (`default`, `cuda-13-nightly`, `s3-bench`) use GCC 15, because the nightly CUDA 13 RAPIDS packages need its libstdc++. The CUDA 12 environments stay on GCC 14, since CUDA 12.9's `nvcc` does not support GCC 15.
 
 The `build` and `test` tasks always use `build/release`. CMake caches the compilers and package locations of the environment that first configured a build directory, so run `pixi run clean` (or use a separate build directory) when switching environments.
 

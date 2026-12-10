@@ -15,13 +15,6 @@
  * limitations under the License.
  */
 
-// TODO(cudf 26.10): cudf 26.10's `cudf/ast/expressions.hpp`, included by `cudf/io/parquet.hpp`,
-// uses std::variant without including <variant>, so it must be included before any cudf header.
-// Remove once cudf 26.10 is no longer supported.
-// clang-format off
-#include <variant>
-// clang-format on
-
 #include "utils/cudf_test_utils.hpp"
 
 #include <cucascade/cuda/stream.hpp>
