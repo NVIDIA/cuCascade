@@ -1743,6 +1743,21 @@ std::size_t fs_cache::releasable_bytes(std::optional<int> numa_node) const noexc
   return _pool ? (numa_node ? _pool->releasable_bytes(*numa_node) : _pool->releasable_bytes()) : 0;
 }
 
+staging_lease fs_cache::lease_staging(std::optional<int> gpu_id) const
+{
+  if (!_armed || !_pool) { return {}; }
+  // The same choice a prefetch request makes for its chunks.
+  int numa = -1;
+  if (gpu_id && _topology_index) { numa = _topology_index->numa_node_of(*gpu_id); }
+  if (numa < 0) { numa = current_numa_node(); }
+  return staging_lease{_pool, _pool->arena_numa_for(numa)};
+}
+
+std::size_t fs_cache::reserved_staging_bytes() const noexcept
+{
+  return _pool ? _pool->reserved_staging_bytes() : 0;
+}
+
 void fs_cache::evict(std::size_t bytes_to_free)
 {
   // Nothing to free, nothing holding memory, or a cache on its way down -- in

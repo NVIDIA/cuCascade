@@ -440,6 +440,22 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   std::size_t get_active_reservation_count() const noexcept;
 
   /**
+   * @brief Shrink a reservation of this resource to @p bytes (rounded up to whole blocks).
+   *
+   * Unlike reservation::shrink_to_fit(), the new size is the caller's choice: it may leave
+   * unused room in the reservation, or be smaller than what is allocated under it.  Bytes
+   * allocated past the new end stay allocated and become ordinary charged bytes, exactly as if
+   * they had been allocated past the end of the reservation to begin with.  A size at or above
+   * the current one changes nothing.  Never throws on accounting; allocation-free.
+   *
+   * @param res A live reservation of this resource
+   * @param bytes The size to shrink to
+   * @return The reservation's size afterwards
+   * @throws std::invalid_argument if @p res is not a reservation of a host resource
+   */
+  std::size_t shrink_reservation_to(reservation& res, std::size_t bytes);
+
+  /**
    * @brief Allocate multiple blocks to satisfy a large allocation request.
    *
    * This method allocates the minimum number of blocks needed to satisfy the requested size.

@@ -37,9 +37,11 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -95,6 +97,18 @@ enum class scan_stage { none, initialized, queued, preparing, reading, disposed 
 // (preparation, spills, downgrade) instead of reporting it as used.  The floor
 // is what pressure may not take: @c releasable_bytes counts only what a space
 // holds above it, and @c should_start_evicting never fires at or below it.
+//
+// Staging reservations.  A consumer that needs its prefetch memory to be there
+// under HOST pressure can claim it ahead of time: @c reserve_staging grows the
+// arena's HOST reservation, which no other consumer of the space can then take,
+// and @c release_staging gives it back (see @ref staging_lease for the RAII
+// form).  Every chunk of an arena is allocated under that arena's one
+// reservation, whoever staged it, so the claims of all consumers add up to a
+// single size and a chunk needs no record of whose claim it sits in.  With
+// nothing reserved the reservation is empty and chunks are charged exactly as
+// described above.  Reserved bytes are charged to the HOST space while they are
+// reserved, used or not, and chunks inside the reservation are not releasable:
+// returning them frees room in the reservation, not in the space.
 
 class buffer_pool {
  public:
@@ -137,9 +151,30 @@ class buffer_pool {
 
   [[nodiscard]] size_t total_allocated_chunks() const noexcept { return _n_allocated_chunks; }
 
-  /// Relaxed snapshot of held bytes above each arena's prefetching floor.
+  /// Relaxed snapshot of what returning chunks would give back to the HOST
+  /// space(s) without dipping into the floor: held bytes above each arena's
+  /// prefetching floor and above its staging reservation.
   [[nodiscard]] std::size_t releasable_bytes(int numa) const noexcept;
   [[nodiscard]] std::size_t releasable_bytes() const noexcept;
+
+  /// Claim up to @p bytes more HOST memory for the staging chunks of @p numa's
+  /// arena, rounded up to whole chunks.  A space that cannot cover all of it
+  /// grants what it can.
+  /// @return bytes granted, a multiple of the chunk size; 0 for an unknown @p numa.
+  [[nodiscard]] std::size_t reserve_staging(int numa, std::size_t bytes);
+
+  /// Give back @p bytes of what @c reserve_staging granted on @p numa (at most
+  /// what is reserved there).  Chunks then left past the end of the reservation
+  /// stay where they are and are charged like any other.  Allocation-free.
+  void release_staging(int numa, std::size_t bytes) noexcept;
+
+  /// Bytes currently claimed with @c reserve_staging, on one arena or on all.
+  [[nodiscard]] std::size_t reserved_staging_bytes(int numa) const noexcept;
+  [[nodiscard]] std::size_t reserved_staging_bytes() const noexcept;
+
+  /// NUMA id of the arena an allocation preferring @p numa tries first: that
+  /// node's own arena, or the first arena when the node has none.
+  [[nodiscard]] int arena_numa_for(int numa) const noexcept;
 
   /// Bytes, summed over every arena, the cache keeps against memory pressure.
   [[nodiscard]] size_t prefetching_floor_bytes() const noexcept;
@@ -162,6 +197,11 @@ class buffer_pool {
   struct host_arena {
     int numa_id;
     cucascade::memory::fixed_size_host_memory_resource* mr;
+    /// The one reservation every chunk of this arena is allocated and returned
+    /// under.  Created empty with the pool and never replaced: a chunk returned
+    /// under a different reservation than it was allocated under would corrupt
+    /// both counts.  Its size is the arena's entry in @c _arena_reserved.
+    std::unique_ptr<cucascade::memory::reservation> reservation;
   };
 
   size_t _chunk_bytes{1};
@@ -171,7 +211,84 @@ class buffer_pool {
   std::vector<host_arena> _host_arenas;
   std::unique_ptr<std::atomic<std::size_t>[]> _arena_chunks;
   std::vector<std::size_t> _arena_floor;
+  /// Bytes claimed with @c reserve_staging per arena.  Written under
+  /// @c _staging_mutex, read relaxed.
+  std::unique_ptr<std::atomic<std::size_t>[]> _arena_reserved;
+  /// Serialises changes to the staging reservations; allocation and return do
+  /// not take it.
+  std::mutex _staging_mutex;
   std::atomic<size_t> _n_allocated_chunks{0};
+};
+
+/// A claim on HOST memory for staging chunks, released on destruction: the RAII
+/// form of @c buffer_pool::reserve_staging / @c release_staging for one arena.
+///
+/// Holds the pool, not the cache, so it may outlive the @c fs_cache it came
+/// from; like the pool it must not outlive the memory manager.  Not thread-safe:
+/// one owner at a time.  A default-constructed lease claims nothing and every
+/// operation on it is a no-op.
+class staging_lease {
+ public:
+  staging_lease() noexcept = default;
+  staging_lease(std::shared_ptr<buffer_pool> pool, int numa) noexcept
+    : _pool(std::move(pool)), _numa(numa)
+  {
+  }
+  ~staging_lease() { release(); }
+
+  staging_lease(staging_lease const&)            = delete;
+  staging_lease& operator=(staging_lease const&) = delete;
+  staging_lease(staging_lease&& other) noexcept
+    : _pool(std::move(other._pool)), _numa(other._numa), _bytes(std::exchange(other._bytes, 0))
+  {
+  }
+  staging_lease& operator=(staging_lease&& other) noexcept
+  {
+    if (this != &other) {
+      release();
+      _pool  = std::move(other._pool);
+      _numa  = other._numa;
+      _bytes = std::exchange(other._bytes, 0);
+    }
+    return *this;
+  }
+
+  /// Whether the lease is bound to a pool (it may still hold zero bytes).
+  [[nodiscard]] explicit operator bool() const noexcept { return _pool != nullptr; }
+  /// Bytes this lease holds claimed.
+  [[nodiscard]] std::size_t bytes() const noexcept { return _bytes; }
+  /// NUMA id of the arena the claim is on.
+  [[nodiscard]] int numa() const noexcept { return _numa; }
+
+  /// Claim up to @p bytes more; see @c buffer_pool::reserve_staging.
+  /// @return bytes granted
+  std::size_t grow_by(std::size_t bytes)
+  {
+    if (!_pool || bytes == 0) { return 0; }
+    auto const granted = _pool->reserve_staging(_numa, bytes);
+    _bytes += granted;
+    return granted;
+  }
+
+  /// Shrink the claim to @p bytes, rounded up to whole chunks; a larger value
+  /// changes nothing.
+  void shrink_to(std::size_t bytes) noexcept
+  {
+    if (!_pool) { return; }
+    auto const chunk = _pool->chunk_size();
+    auto const keep  = bytes > _bytes ? _bytes : (bytes + chunk - 1) / chunk * chunk;
+    if (keep >= _bytes) { return; }
+    _pool->release_staging(_numa, _bytes - keep);
+    _bytes = keep;
+  }
+
+  /// Give the whole claim back.
+  void release() noexcept { shrink_to(0); }
+
+ private:
+  std::shared_ptr<buffer_pool> _pool;
+  int _numa{-1};
+  std::size_t _bytes{0};
 };
 
 // ---------------------------------------------------------------------------

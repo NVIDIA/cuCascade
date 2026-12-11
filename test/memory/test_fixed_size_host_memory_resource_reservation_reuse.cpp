@@ -28,6 +28,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
 
 using namespace cucascade::memory;
 
@@ -115,4 +116,65 @@ TEST_CASE("Growing an allocation after its reservation was released takes nothin
   REQUIRE(allocation->size() == blocks_before);
   REQUIRE(mr->get_free_blocks() == free_before);
   REQUIRE(mr->get_total_allocated_bytes() == allocated_before);
+}
+
+// A reservation can be shrunk to a size of the caller's choosing: above what is allocated under it
+// (unused room stays reserved) or below it (the allocations past the new end stay allocated and are
+// charged like any others).
+TEST_CASE("A reservation shrinks to a chosen size around its allocations",
+          "[fixed_size_host][reservation]")
+{
+  auto manager = make_manager();
+  auto* space  = manager->get_memory_space(Tier::HOST, 0);
+  REQUIRE(space != nullptr);
+  auto* mr = space->get_memory_resource_of<Tier::HOST>();
+  REQUIRE(mr != nullptr);
+
+  auto const block = mr->get_block_size();
+  auto const base  = mr->get_total_allocated_bytes();
+  auto charged     = [&] { return mr->get_total_allocated_bytes() - base; };
+
+  auto r = reservation::create(*space, mr->reserve(8 * block));
+  REQUIRE(r);
+  REQUIRE(charged() == 8 * block);
+  auto allocation = mr->allocate_multiple_blocks(2 * block, r.get());
+  REQUIRE(charged() == 8 * block);
+
+  // Above what is allocated: the rest of the room stays reserved.
+  CHECK(mr->shrink_reservation_to(*r, 5 * block) == 5 * block);
+  CHECK(r->size() == 5 * block);
+  CHECK(charged() == 5 * block);
+  // Not a shrink: nothing changes.
+  CHECK(mr->shrink_reservation_to(*r, 9 * block) == 5 * block);
+  CHECK(charged() == 5 * block);
+
+  // Below what is allocated: one block is now past the end and stays charged.
+  CHECK(mr->shrink_reservation_to(*r, block) == block);
+  CHECK(r->size() == block);
+  CHECK(charged() == 2 * block);
+  // Its return is credited; the block inside only frees room in the reservation.
+  allocation.reset();
+  CHECK(charged() == block);
+
+  // The reservation is still a working one: it grows, takes allocations, and rounds up.
+  CHECK(r->grow_by(2 * block));
+  CHECK(charged() == 3 * block);
+  auto again = mr->allocate_multiple_blocks(3 * block, r.get());
+  CHECK(charged() == 3 * block);
+  CHECK(mr->shrink_reservation_to(*r, 1) == block);
+  CHECK(charged() == 3 * block);
+  CHECK(mr->shrink_reservation_to(*r, 0) == 0);
+  CHECK(charged() == 3 * block);
+  again.reset();
+  CHECK(charged() == 0);
+
+  r.reset();
+  CHECK(mr->get_total_allocated_bytes() == base);
+
+  // A reservation of another resource is refused.
+  auto* gpu = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(gpu != nullptr);
+  auto gpu_reservation = gpu->make_reservation_or_null(1 << 20);
+  REQUIRE(gpu_reservation);
+  CHECK_THROWS_AS(mr->shrink_reservation_to(*gpu_reservation, 0), std::invalid_argument);
 }

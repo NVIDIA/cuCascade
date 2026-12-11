@@ -489,12 +489,33 @@ class fs_cache {
   /// rather than a value to compute an exact target from.
   [[nodiscard]] std::size_t claimed_bytes() const noexcept;
 
-  /// Bytes the cache holds above each HOST space's prefetching floor: what memory
-  /// pressure may take back without dipping into the floor. Optionally
-  /// restrict to one NUMA node. This is a relaxed snapshot, not a guarantee that
-  /// the chunks are currently reclaimable (readers or IO may hold them).
+  /// Bytes the cache holds above each HOST space's prefetching floor and above
+  /// its staging reservation: what memory pressure may take back without dipping
+  /// into the floor, and what returning chunks would actually give the space.
+  /// Optionally restrict to one NUMA node. This is a relaxed snapshot, not a
+  /// guarantee that the chunks are currently reclaimable (readers or IO may hold them).
   [[nodiscard]] std::size_t releasable_bytes(
     std::optional<int> numa_node = std::nullopt) const noexcept;
+
+  /// A lease on HOST memory for this cache's staging chunks, bound to the arena
+  /// that prefetch requests for @p gpu_id allocate from (the GPU's NUMA node,
+  /// else the calling thread's; the first arena when that node has none).  It
+  /// starts empty: @c staging_lease::grow_by claims memory no other consumer of
+  /// the HOST space can then take, so chunks staged on that arena keep fitting
+  /// while the space fills up, and shrinking or destroying the lease gives it
+  /// back.  The claim is charged to the HOST space while it is held, used or not.
+  ///
+  /// Claims are per arena, not per request: every chunk of the arena sits in the
+  /// same reservation, so a lease guarantees room only to the extent that the
+  /// arena's chunks are covered by leases.  With @c eviction: @c idle and every
+  /// consumer leasing what it stages, that is all of them.
+  ///
+  /// The lease may outlive the cache, not the memory manager.  An unarmed cache
+  /// returns an unbound lease, on which every operation is a no-op.
+  [[nodiscard]] staging_lease lease_staging(std::optional<int> gpu_id = std::nullopt) const;
+
+  /// Bytes currently claimed through staging leases, on every arena.
+  [[nodiscard]] std::size_t reserved_staging_bytes() const noexcept;
 
   /// Ask the evictor to free at least @p bytes_to_free bytes of staging memory.
   ///
@@ -714,8 +735,8 @@ class fs_cache {
   /// chunk that was cached/allocated at reset/destruction time would leak its
   /// block out of the underlying @c fixed_size_host_memory_resource for the
   /// rest of the process's life -- @c buffer_pool's destructor only releases
-  /// its reservation (a budget claim), not blocks the resource was never told
-  /// to free. Must run after @c drain_inflight_io() and joining the evictor,
+  /// its staging reservations (budget claims), not blocks the resource was
+  /// never told to free. Must run after @c drain_inflight_io() and joining the evictor,
   /// so nothing else can be racing chunk state. Ignores subscriber counts (no
   /// query can be concurrently executing while a cache is reset/torn down) but
   /// never reclaims a chunk with an active pin -- @c mark_evicting refuses

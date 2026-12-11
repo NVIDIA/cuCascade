@@ -1626,6 +1626,33 @@ void fixed_size_host_memory_resource::shrink_reservation_to_fit(reserved_arena& 
   }
 }
 
+std::size_t fixed_size_host_memory_resource::shrink_reservation_to(reservation& res,
+                                                                   std::size_t bytes)
+{
+  auto* slot = dynamic_cast<chunked_reserved_area*>(res._arena.get());
+  if (slot == nullptr || slot->_mr != this) {
+    throw std::invalid_argument("shrink_reservation_to needs a reservation of this host resource");
+  }
+  std::lock_guard lock(_reservations_mutex);
+  auto& tracker = *slot->_tracker;
+  std::lock_guard tracker_lock(tracker.mutex);
+  // A size past the largest block multiple cannot be below the current one.
+  auto const max_aligned = std::numeric_limits<std::size_t>::max() / _block_size * _block_size;
+  auto const target      = static_cast<int64_t>(
+    std::min(bytes > max_aligned ? max_aligned : rmm::align_up(bytes, _block_size),
+             static_cast<std::size_t>(std::numeric_limits<int64_t>::max())));
+  auto const old_size = slot->size();
+  if (target >= old_size) { return static_cast<std::size_t>(old_size); }
+  // What the reservation and the allocations under it charge together is the larger of the
+  // two: bytes allocated past the end are charged as they are allocated (see credit()).
+  auto const allocated  = std::max(int64_t{0}, tracker.allocated_bytes);
+  auto const charged    = std::max(old_size, allocated);
+  auto const charged_to = std::max(target, allocated);
+  slot->_size           = target;
+  if (charged > charged_to) { subtract_bytes(static_cast<std::size_t>(charged - charged_to)); }
+  return static_cast<std::size_t>(target);
+}
+
 void fixed_size_host_memory_resource::expand_pools_parallel(std::size_t n_pools,
                                                             std::size_t n_threads)
 {

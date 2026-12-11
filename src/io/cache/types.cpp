@@ -28,6 +28,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 
@@ -57,15 +59,22 @@ buffer_pool::buffer_pool(cucascade::memory::memory_reservation_manager& reservat
     auto const capacity = static_cast<double>(space->get_max_memory());
     auto const floor    = rmm::align_up(std::size_t(capacity * floor_fraction), _chunk_bytes);
     _numa_to_arena_index[space->get_device_id()] = _host_arenas.size();
+    // Empty until somebody reserves staging: an empty reservation charges
+    // nothing and every chunk allocated under it is charged like an unreserved
+    // one.  The manager owns its spaces mutably; the span only exposes them const.
+    auto reservation =
+      const_cast<cucascade::memory::memory_space*>(space)->make_reservation_upto(0);
     _host_arenas.push_back(
       host_arena{space->get_device_id(),
-                 space->template get_memory_resource_of<cucascade::memory::Tier::HOST>()});
+                 space->template get_memory_resource_of<cucascade::memory::Tier::HOST>(),
+                 std::move(reservation)});
     _arena_floor.push_back(floor);
     _floor_bytes += floor;
     _max_allowed_budget_for_prefetching +=
       rmm::align_down(std::size_t(capacity * eviction_threshold_fraction), _chunk_bytes);
   });
-  _arena_chunks = std::make_unique<std::atomic<std::size_t>[]>(_host_arenas.size());
+  _arena_chunks   = std::make_unique<std::atomic<std::size_t>[]>(_host_arenas.size());
+  _arena_reserved = std::make_unique<std::atomic<std::size_t>[]>(_host_arenas.size());
 }
 
 buffer_pool::~buffer_pool() = default;
@@ -80,7 +89,7 @@ std::vector<std::byte*> buffer_pool::allocate_bulk_from(size_t n, int numa_node)
     // allocate_multiple_blocks throws rmm::out_of_memory on exhaustion rather
     // than returning empty, so an OOM here simply means this arena can't serve
     // the request.
-    auto blocks = arena.mr->allocate_multiple_blocks(n * _chunk_bytes);
+    auto blocks = arena.mr->allocate_multiple_blocks(n * _chunk_bytes, arena.reservation.get());
     if (!blocks) return {};
     auto out = blocks->release_blocks();
     _arena_chunks[it->second].fetch_add(out.size(), std::memory_order_relaxed);
@@ -107,7 +116,7 @@ std::vector<std::byte*> buffer_pool::allocate_bulk(size_t n, int& numa_node)
     auto const index = (start + i) % _host_arenas.size();
     auto& arena      = _host_arenas.at(index);
     try {
-      auto blocks = arena.mr->allocate_multiple_blocks(n * _chunk_bytes);
+      auto blocks = arena.mr->allocate_multiple_blocks(n * _chunk_bytes, arena.reservation.get());
       if (!blocks) continue;
       numa_node = arena.numa_id;
       auto out  = blocks->release_blocks();
@@ -136,9 +145,10 @@ void buffer_pool::deallocate_bulk(std::span<std::byte* const> blocks, int numa) 
   if (it == _numa_to_arena_index.end()) return;  // release builds drop the blocks (see header)
   auto const index = it->second;
   auto& arena      = _host_arenas[index];
-  // Back to the MR they came from, crediting its HOST space.  Nothing on this
-  // path allocates.
-  arena.mr->return_blocks(blocks, nullptr);
+  // Back to the MR they came from, under the reservation they were allocated
+  // under: what was inside it frees room there, the rest is credited to the
+  // HOST space.  Nothing on this path allocates.
+  arena.mr->return_blocks(blocks, arena.reservation.get());
   _arena_chunks[index].fetch_sub(blocks.size(), std::memory_order_relaxed);
   _n_allocated_chunks.fetch_sub(blocks.size(), std::memory_order_relaxed);
 }
@@ -149,7 +159,72 @@ std::size_t buffer_pool::releasable_bytes(int numa) const noexcept
   if (it == _numa_to_arena_index.end()) { return 0; }
   auto const index = it->second;
   auto const held  = _arena_chunks[index].load(std::memory_order_relaxed) * _chunk_bytes;
-  return held > _arena_floor[index] ? held - _arena_floor[index] : 0;
+  // Chunks inside the staging reservation give the space nothing back either.
+  auto const kept =
+    std::max(_arena_floor[index], _arena_reserved[index].load(std::memory_order_relaxed));
+  return held > kept ? held - kept : 0;
+}
+
+std::size_t buffer_pool::reserve_staging(int numa, std::size_t bytes)
+{
+  auto const it = _numa_to_arena_index.find(numa);
+  if (it == _numa_to_arena_index.end() || bytes == 0) { return 0; }
+  auto const index = it->second;
+  auto& arena      = _host_arenas[index];
+  // Whole chunks; a request too large to round up is capped at the space's limit below anyway.
+  auto const max_chunks = std::numeric_limits<std::size_t>::max() / _chunk_bytes;
+  auto const want =
+    std::min(bytes / _chunk_bytes + (bytes % _chunk_bytes != 0), max_chunks) * _chunk_bytes;
+
+  std::lock_guard lock(_staging_mutex);
+  // Growing is all or nothing, so halve the step on a refusal: a space under
+  // pressure still grants what it has, to within one chunk.
+  std::size_t granted = 0;
+  for (auto step = want; step >= _chunk_bytes && granted < want;) {
+    step = std::min(step, want - granted);
+    if (arena.reservation->grow_by(step)) {
+      granted += step;
+    } else {
+      step = step / 2 / _chunk_bytes * _chunk_bytes;
+    }
+  }
+  _arena_reserved[index].fetch_add(granted, std::memory_order_relaxed);
+  return granted;
+}
+
+void buffer_pool::release_staging(int numa, std::size_t bytes) noexcept
+{
+  auto const it = _numa_to_arena_index.find(numa);
+  if (it == _numa_to_arena_index.end() || bytes == 0) { return; }
+  auto const index = it->second;
+  auto& arena      = _host_arenas[index];
+  std::lock_guard lock(_staging_mutex);
+  auto const reserved = _arena_reserved[index].load(std::memory_order_relaxed);
+  auto const keep     = reserved - std::min(bytes, reserved);
+  arena.mr->shrink_reservation_to(*arena.reservation, keep);
+  _arena_reserved[index].store(keep, std::memory_order_relaxed);
+}
+
+std::size_t buffer_pool::reserved_staging_bytes(int numa) const noexcept
+{
+  auto const it = _numa_to_arena_index.find(numa);
+  return it == _numa_to_arena_index.end()
+           ? 0
+           : _arena_reserved[it->second].load(std::memory_order_relaxed);
+}
+
+std::size_t buffer_pool::reserved_staging_bytes() const noexcept
+{
+  std::size_t total = 0;
+  for (std::size_t i = 0; i < _host_arenas.size(); ++i) {
+    total += _arena_reserved[i].load(std::memory_order_relaxed);
+  }
+  return total;
+}
+
+int buffer_pool::arena_numa_for(int numa) const noexcept
+{
+  return _numa_to_arena_index.contains(numa) ? numa : _host_arenas.front().numa_id;
 }
 
 std::size_t buffer_pool::releasable_bytes() const noexcept
