@@ -596,20 +596,26 @@ Performance is reported, not enforced. The baselines below were taken from a raw
 | `block_size` | `std::size_t` | *(required)* | Non-zero multiple of `options.block_alignment`. |
 | `options.blocks_per_chunk` | `std::size_t` | `128` | Non-zero; `block_size * blocks_per_chunk` must not overflow `std::size_t`. |
 | `options.block_alignment` | `std::size_t` | `4096` | Power of two at least `pinned_host_pool_memory_resource::pool_alignment` (`256`). |
+| `options.ledger` | `std::optional<host_reservation_ledger>` | `std::nullopt` | Optional ledger backed by the same `pool` (a handle backed by a different pool throws `cucascade::logic_error`). Construction checks pool identity only; pass copies of a single `host_reservation_ledger` per pool to share one budget across slabs. When `std::nullopt`, the slab performs no accounting. |
 
-`pinned_host_slab_resource` is a copyable, `noexcept`-movable value handle backed by `std::shared_ptr<impl>`. Copies share one slab (chunk table, free lists, counters, private stream, and backing pool handle) and compare equal via `operator==`; distinct slabs compare unequal even when constructed over the same `pool`. Construction validates options before touching CUDA and starts with zero chunks allocated. All operations on a live handle (`allocate_blocks`, `return_blocks`, and the block-count getters) are thread-safe.
+`pinned_host_slab_resource` is a copyable, `noexcept`-movable value handle backed by `std::shared_ptr<impl>`. Copies share one slab (chunk table, free lists, counters, private stream, optional `host_reservation_ledger` handle, and backing pool handle) and compare equal via `operator==`; distinct slabs compare unequal even when constructed over the same `pool`. Construction validates options before touching CUDA and starts with zero chunks allocated. All operations on a live handle (`allocate_blocks`, `return_blocks`, and the block-count getters) are thread-safe.
 
 ```cpp
 using namespace cucascade::memory;
 
 pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/1ull << 30};
+host_reservation_ledger ledger{pool, /*mem_limit=*/512ull << 20};
 pinned_host_slab_resource slab{
-  pool, /*block_size=*/1ull << 20, {.blocks_per_chunk = 64, .block_alignment = 4096}};
+  pool,
+  /*block_size=*/1ull << 20,
+  {.blocks_per_chunk = 64, .block_alignment = 4096, .ledger = ledger}};
 
-// RAII multi-block allocation: returns blocks automatically on scope exit.
+// RAII multi-block allocation under a reservation (reservations need not outlive allocations).
+auto arena = ledger.reserve(4 * (1ull << 20));
 {
-  auto owned = slab.allocate_blocks(3 * (1ull << 20));
+  auto owned = slab.allocate_blocks(3 * (1ull << 20), arena.get());
   std::span<std::byte> first_block = owned[0];
+  arena.reset();  // credits unused 1 MiB; 3 MiB stay counted until `owned` leaves scope
 }
 
 // Explicit block lifecycle (for example, per-slot cache eviction):
@@ -622,8 +628,9 @@ slab.return_blocks(std::span{&handles[0], 1});
 ### Blocks, Owners, and Placement
 
 - **`block_handle`:** Trivially copyable token exposing `std::byte* data() const noexcept`. Default construction produces `data() == nullptr` so fixed-size arrays can initialize or clear empty slots with `= {}`; non-null handles can only be minted by `pinned_host_slab_resource`.
-- **`allocation`:** Move-only RAII owner of zero or more `block_handle`s (`empty()`, `size()`, `size_bytes()`, `block_size()`, `blocks()`, `operator[]`, `at()`, `release_blocks()`). Every `allocation` returned by `allocate_blocks` (including `allocate_blocks(0)` and after `release_blocks()`) retains shared ownership of the slab and its backing `pool` and reports `slab.block_size()`. Default-constructed and moved-from `allocation`s hold no slab reference and report `block_size() == 0`. Destroying or move-assigning over a non-empty `allocation` returns its blocks with zero heap allocations.
-- **`allocate_blocks(total_bytes)` and `return_blocks(blocks)`:** `allocate_blocks(0)` returns immediately without locking, heap allocation, or CUDA calls. For `total_bytes > 0`, the slab computes `needed_blocks = (total_bytes - 1) / block_size() + 1` without overflow, reserves the owner's handle vector before locking, and pops free blocks from the **lowest-indexed non-full chunk** first (tracked with a 64-bit word bitmap and cached lowest slot index) so higher-indexed chunks drain toward idle. `return_blocks` returns detached handles in `O(1)` time per block with zero heap allocations (each chunk's LIFO index stack is pre-reserved to `blocks_per_chunk` before chunk commit) and accepts handles in any order or grouping. Each detached block must be returned once: returning any copy of a `block_handle` invalidates all copies of that handle, and returning a block more than once corrupts the chunk's free stack without diagnosis in any build.
+- **`allocation`:** Move-only RAII owner of zero or more `block_handle`s (`empty()`, `size()`, `size_bytes()`, `block_size()`, `blocks()`, `operator[]`, `at()`, `release_blocks()`). Every `allocation` returned by `allocate_blocks` (including `allocate_blocks(0)` and after `release_blocks()`) retains shared ownership of the slab, its backing `pool`, any configured `host_reservation_ledger`, and the shared allocation state of any `reserved_arena` passed to `allocate_blocks`, and reports `slab.block_size()`. Default-constructed and moved-from `allocation`s hold no slab reference and report `block_size() == 0`. Destroying or move-assigning over a non-empty `allocation` returns its blocks and credits any configured `host_reservation_ledger` with zero heap allocations, even if the `reserved_arena` has already been destroyed.
+- **`allocate_blocks(total_bytes, arena = nullptr)`:** `arena` is validated first (passing a non-null `arena` to a ledger-less slab, or an `arena` not created by this slab's `host_reservation_ledger`, throws `cucascade::logic_error`). With a valid `arena`, `allocate_blocks(0, arena)` returns immediately without locking, charging, heap allocation, or CUDA calls. For `total_bytes > 0`, the slab computes `needed_blocks = (total_bytes - 1) / block_size() + 1` without overflow, reserves the owner's handle vector before locking, charges `needed_blocks * block_size()` against any configured `host_reservation_ledger` (charging only overflow past `arena` when `arena != nullptr`, or all rounded bytes when `arena == nullptr`), and pops free blocks from the **lowest-indexed non-full chunk** first (tracked with a 64-bit word bitmap and cached lowest slot index) so higher-indexed chunks drain toward idle.
+- **`return_blocks(blocks, arena = nullptr)`:** `noexcept` and non-allocating. Returns detached handles in `O(1)` time per block (each chunk's LIFO index stack is pre-reserved to `blocks_per_chunk` before chunk commit) and, when `blocks` is non-empty, credits `blocks.size() * block_size()` to any configured `host_reservation_ledger` after releasing `_mutex`: pass the live `arena` while the reservation lives, or `nullptr` if unreserved or after the reservation is destroyed. Handles may be returned in any order and grouped across allocations and chunks, provided all handles in a single call on a ledger-wired slab share the same credit target `arena` (do not combine handles from two different live reservations in one call). Unlike `allocate_blocks`, `return_blocks` never throws: passing a non-null `arena` to a ledger-less slab triggers `assert` in debug builds (including on an empty span) and is ignored in release builds (recycling the blocks with no ledger to credit), while passing a wrong-ledger `arena` to a ledger-wired slab triggers `assert` in debug builds (including on an empty span) and credits all returned bytes as unreserved in release builds. Each detached block must be returned once: returning any copy of a `block_handle` invalidates all copies of that handle, and returning a block more than once corrupts the chunk's free stack without diagnosis in any build.
 - **Counters:** `block_size()` and `chunk_bytes()` (`block_size() * blocks_per_chunk`) are immutable; `free_blocks()`, `total_blocks()`, `allocated_blocks()`, and `peak_allocated_blocks()` report live block counts (`peak_allocated_blocks()` updates only when `allocate_blocks` completes).
 
 ### Pool Budget and Private Stream
@@ -637,15 +644,16 @@ slab.return_blocks(std::span{&handles[0], 1});
 
 | Where | Condition | Throws |
 |---|---|---|
-| Construction | `block_alignment < 256` or not a power of two, `block_size == 0` or not a multiple of `block_alignment`, `blocks_per_chunk == 0`, or `block_size * blocks_per_chunk` overflows `std::size_t` (checked before any CUDA call) | `cucascade::logic_error` |
+| Construction | `options.ledger` is backed by a different `pool`, `block_alignment < 256` or not a power of two, `block_size == 0` or not a multiple of `block_alignment`, `blocks_per_chunk == 0`, or `block_size * blocks_per_chunk` overflows `std::size_t` (checked before any CUDA call) | `cucascade::logic_error` |
 | Construction | Driver lookup, primary-context retention, context switch/restore, or private-stream creation fails | `cucascade::cuda_error` (`"pinned_host_slab: ..."`) |
-| `allocate_blocks` | `needed_blocks > pool.max_pool_bytes() / block_size()` (checked before vector reservation, locking, or context switch) | `rmm::out_of_memory` |
+| `allocate_blocks` | Non-null `arena` passed to a slab without `options.ledger`, or `arena` not created by this slab's `host_reservation_ledger` | `cucascade::logic_error` |
+| `allocate_blocks` | `needed_blocks > pool.max_pool_bytes() / block_size()` (checked before vector reservation, locking, or context switch) or charging `options.ledger` exceeds its capacity | `rmm::out_of_memory` |
 | `allocate_blocks` | Pool byte limit or host pinned memory exhausted during chunk growth | `rmm::out_of_memory` |
 | `allocate_blocks` | Context switch/restore or non-OOM CUDA failure during chunk growth | `rmm::bad_alloc` |
 | `allocate_blocks` | Handle-vector reservation or host chunk-slot bookkeeping runs out of heap memory | `std::bad_alloc` |
 | `allocation::at` | `index >= size()` | `std::out_of_range` |
 
-If a multi-chunk `allocate_blocks` call fails partway through growth (whether from `rmm::out_of_memory`, `rmm::bad_alloc`, or `std::bad_alloc`), every block already popped during that call is returned via the non-allocating return path before unlocking `_mutex`: chunks committed earlier in the same call remain free in the slab for later requests, while `allocated_blocks()` and `peak_allocated_blocks()` remain unchanged from before the call.
+If `allocate_blocks` fails partway through growth (whether from `rmm::out_of_memory`, `rmm::bad_alloc`, or `std::bad_alloc`), every block already popped during that call is returned via the non-allocating return path under `_mutex` and any ledger charge made for that call is credited back (posting to the ledger's `notification_channel`) after releasing `_mutex`: chunks committed earlier in the same call remain free in the slab for later requests, while `allocated_blocks()`, `peak_allocated_blocks()`, and the ledger counter remain unchanged from before the call.
 
 ---
 
@@ -696,6 +704,15 @@ There are no peak getters. `get_available_memory()` drops when a contiguous pool
 - `charge` throws `cucascade::logic_error` for an arena that is not from this ledger. `credit` is `noexcept`: such an arena asserts in debug builds and otherwise credits all the bytes, as a null arena does.
 - A reservation need not outlive the bytes charged under it. Releasing it credits only its unused part; bytes still charged stay counted until they are credited with a null arena.
 - `grow_by` over bytes already charged past the reservation charges nothing extra for them.
+
+### Slab Wiring
+
+One or more `pinned_host_slab_resource` instances over the same `pinned_host_pool_memory_resource` wire to one shared `host_reservation_ledger` via `pinned_host_slab_options::ledger` (a ledger over a different pool throws `cucascade::logic_error` at slab construction; a slab with `ledger = std::nullopt` performs no accounting). Slab construction checks pool identity only, so the embedder owns constructing a single `host_reservation_ledger` per pool and passing copies of that handle to every slab that shares its budget.
+
+- `slab.allocate_blocks(total_bytes, arena = nullptr)` rounds `total_bytes` up to whole `block_size()` multiples before charging the ledger: with `arena`, bytes inside the reservation are not charged again and only overflow past it is charged; with `nullptr`, all block-rounded bytes are charged. Charges are checked against the ledger's capacity (`pool.max_pool_bytes()`), throwing `rmm::out_of_memory` with the strong guarantee when exceeded.
+- Passing a non-ledger `reserved_arena`, an arena from another `host_reservation_ledger`, or any non-null `arena` to a ledger-less slab throws `cucascade::logic_error` in `allocate_blocks`.
+- Every `pinned_host_slab_resource::allocation` created under `arena` holds a `std::shared_ptr` to that arena's allocation state alongside its slab handle, so releasing `arena` while blocks are still out credits only the unused reservation bytes and destroying or move-assigning over `allocation` later credits the remaining block bytes automatically.
+- For blocks detached via `allocation::release_blocks()`, `slab.return_blocks(blocks, arena = nullptr)` (`noexcept`, non-allocating) takes the live `arena` while the reservation is still alive or `nullptr` once the reservation is gone (or for unreserved blocks), requiring all handles in one call to belong to that single credit target `arena`; on a ledger-wired slab, wrong-ledger arenas trigger `assert` in debug builds (including when `blocks` is empty) and credit all returned bytes as unreserved in release builds, while on a ledger-less slab a non-null `arena` triggers `assert` in debug builds and is ignored in release builds. Returning blocks through either `~allocation()` or `return_blocks` credits the ledger after releasing the slab lock and posts to the ledger's `notification_channel`.
 
 ### Notification
 
@@ -831,6 +848,7 @@ auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::
 | `include/cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp` | Shared state behind the pinned host pool handle |
 | `include/cucascade/memory/pinned_host_slab_resource.hpp` | Fixed-size block slab allocator layered on `pinned_host_pool_memory_resource` |
 | `include/cucascade/memory/host_reservation_ledger.hpp` | Admission-control accounting for block bytes over a pinned host pool |
+| `include/cucascade/memory/detail/host_reservation_ledger_decl.hpp` | CUDA-header-free `host_reservation_ledger` handle declaration included by `pinned_host_slab_resource.hpp` |
 | `include/cucascade/memory/disk_access_limiter.hpp` | Disk tier reservation tracker |
 | `include/cucascade/memory/notification_channel.hpp` | Cross-reservation signaling |
 | `include/cucascade/memory/stream_pool.hpp` | `exclusive_stream_pool` with RAII borrowing |

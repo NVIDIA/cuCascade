@@ -21,10 +21,28 @@
 #error "pinned_host_slab_resource.hpp must not transitively include CUDA driver or runtime headers"
 #endif
 
+// Verify pinned_host_slab_resource.hpp is self-contained for options, allocations, and opaque
+// reserved_arena* forwarding without pulling CUDA headers.
+namespace {
+[[maybe_unused]] void verify_slab_header_self_contained(
+  cucascade::memory::pinned_host_slab_resource& slab,
+  cucascade::memory::host_reservation_ledger const& ledger,
+  cucascade::memory::reserved_arena* arena)
+{
+  cucascade::memory::pinned_host_slab_options opts{.ledger = ledger};
+  auto owned   = slab.allocate_blocks(4096, arena);
+  auto handles = owned.release_blocks();
+  slab.return_blocks(handles, arena);
+  (void)opts;
+}
+}  // namespace
+
 #include "memory/driver_stream.hpp"
 #include "test_gpu_kernels.cuh"
 #include "utils/allocation_counter.hpp"
 #include "utils/child_test_runner.hpp"
+#include "utils/cuda_device_utils.hpp"
+#include "utils/detached_task.hpp"
 #include "utils/hardware_requirements.hpp"
 
 #include <cucascade/error.hpp>
@@ -43,8 +61,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -267,32 +288,15 @@ class current_device_guard {
   int _previous{};
 };
 
-template <typename Function>
-[[nodiscard]] Function driver_function(char const* name)
-{
-  void* function{};
-  cudaDriverEntryPointQueryResult result{};
-  if (cudaGetDriverEntryPointByVersion(name, &function, 12000, cudaEnableDefault, &result) !=
-        cudaSuccess ||
-      result != cudaDriverEntryPointSuccess || function == nullptr) {
-    throw std::runtime_error{std::string{name} + " is not available"};
-  }
-  return reinterpret_cast<Function>(function);
-}
-
-[[nodiscard]] CUcontext current_context()
-{
-  static auto const get_current = driver_function<PFN_cuCtxGetCurrent_v4000>("cuCtxGetCurrent");
-  CUcontext context{};
-  if (get_current(&context) != CUDA_SUCCESS) { throw std::runtime_error{"cuCtxGetCurrent failed"}; }
-  return context;
-}
+using cucascade::test::current_cuda_context;
 
 [[nodiscard]] bool primary_context_active(int device)
 {
-  static auto const get_device = driver_function<PFN_cuDeviceGet_v2000>("cuDeviceGet");
+  static auto const get_device =
+    cucascade::test::cuda_driver_function<PFN_cuDeviceGet_v2000>("cuDeviceGet", 2000);
   static auto const get_state =
-    driver_function<PFN_cuDevicePrimaryCtxGetState_v7000>("cuDevicePrimaryCtxGetState");
+    cucascade::test::cuda_driver_function<PFN_cuDevicePrimaryCtxGetState_v7000>(
+      "cuDevicePrimaryCtxGetState", 7000);
   CUdevice handle{};
   if (get_device(&handle, device) != CUDA_SUCCESS) {
     throw std::runtime_error{"cuDeviceGet failed"};
@@ -435,27 +439,27 @@ TEST_CASE("Slab validates constructor configuration before touching CUDA", "[pin
 
   SECTION("config validation fails on a contextless thread without setting a CUDA context")
   {
-    std::exception_ptr failure;
-    bool logic_error_thrown    = false;
-    bool context_remained_null = false;
-    std::thread{[&] {
-      try {
-        if (current_context() != nullptr) {
-          throw std::runtime_error{"fresh thread unexpectedly had a CUDA context"};
-        }
-        try {
-          (void)pinned_host_slab_resource{pool, 0};
-        } catch (cucascade::logic_error const&) {
-          logic_error_thrown = true;
-        }
-        context_remained_null = (current_context() == nullptr);
-      } catch (...) {
-        failure = std::current_exception();
+    struct probe_result {
+      bool logic_error_thrown{false};
+      bool context_remained_null{false};
+    };
+    auto probe = cucascade::test::run_detached([pool] {
+      if (current_cuda_context() != nullptr) {
+        throw std::runtime_error{"fresh thread unexpectedly had a CUDA context"};
       }
-    }}.join();
-    if (failure) { std::rethrow_exception(failure); }
-    CHECK(logic_error_thrown);
-    CHECK(context_remained_null);
+      probe_result out{};
+      try {
+        (void)pinned_host_slab_resource{pool, 0};
+      } catch (cucascade::logic_error const&) {
+        out.logic_error_thrown = true;
+      }
+      out.context_remained_null = (current_cuda_context() == nullptr);
+      return out;
+    });
+    REQUIRE(cucascade::test::becomes_ready(probe));
+    auto const result = probe.get();
+    CHECK(result.logic_error_thrown);
+    CHECK(result.context_remained_null);
   }
 
   SECTION("valid boundary configurations succeed and expose immutable geometry")
@@ -495,31 +499,30 @@ TEST_CASE("Slab constructor private-stream failures throw cuda_error with pinned
     driver_fault_tracker::reset(fail_pop_at);
     scoped_driver_api const guard{table};
 
-    case_outcome out;
-    std::exception_ptr unexpected;
-    std::thread{[&] {
-      try {
-        if (current_context() != nullptr) {
-          throw std::runtime_error{"fresh thread started with a CUDA context"};
-        }
-        try {
-          (void)pinned_host_slab_resource{pool, 4096};
-          throw std::runtime_error{"expected pinned_host_slab_resource construction to throw"};
-        } catch (cucascade::cuda_error const& err) {
-          out.message = err.what();
-        }
-        out.retained           = driver_fault_tracker::retained_contexts.load();
-        out.released           = driver_fault_tracker::released_contexts.load();
-        out.created            = driver_fault_tracker::created_streams.load();
-        out.destroyed          = driver_fault_tracker::destroyed_streams.load();
-        out.stayed_contextless = (current_context() == nullptr);
-        out.sticky_error       = cudaGetLastError();
-      } catch (...) {
-        unexpected = std::current_exception();
+    auto probe = cucascade::test::run_detached([pool] {
+      if (current_cuda_context() != nullptr) {
+        throw std::runtime_error{"fresh thread started with a CUDA context"};
       }
-    }}.join();
-    if (unexpected) { std::rethrow_exception(unexpected); }
-    return out;
+      case_outcome out{};
+      try {
+        (void)pinned_host_slab_resource{pool, 4096};
+        throw std::runtime_error{"expected pinned_host_slab_resource construction to throw"};
+      } catch (cucascade::cuda_error const& err) {
+        out.message = err.what();
+      }
+      out.retained           = driver_fault_tracker::retained_contexts.load();
+      out.released           = driver_fault_tracker::released_contexts.load();
+      out.created            = driver_fault_tracker::created_streams.load();
+      out.destroyed          = driver_fault_tracker::destroyed_streams.load();
+      out.stayed_contextless = (current_cuda_context() == nullptr);
+      out.sticky_error       = cudaGetLastError();
+      return out;
+    });
+    if (!cucascade::test::becomes_ready(probe)) {
+      std::fputs("pinned_host_slab test: failing-constructor worker timed out\n", stderr);
+      std::_Exit(EXIT_FAILURE);
+    }
+    return probe.get();
   };
 
   SECTION("cuDeviceGet failure in public slab constructor")
@@ -622,40 +625,46 @@ TEST_CASE("Chunk growth context-switch and context-restore failures roll back an
   pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
   pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4, .block_alignment = 4096}};
 
+  struct growth_probe_result {
+    std::string message;
+    bool stayed_contextless{false};
+  };
+
+  auto const run_failing_growth = [&](cucascade::memory::detail::driver_api const& table,
+                                      int fail_pop_at = 0) {
+    driver_fault_tracker::reset(fail_pop_at);
+    scoped_driver_api const guard{table};
+    auto probe = cucascade::test::run_detached([slab]() mutable {
+      if (current_cuda_context() != nullptr) {
+        throw std::runtime_error{"fresh thread started with a CUDA context"};
+      }
+      growth_probe_result out{};
+      try {
+        (void)slab.allocate_blocks(4096);
+        throw std::runtime_error{"expected allocate_blocks to throw rmm::bad_alloc"};
+      } catch (rmm::bad_alloc const& err) {
+        out.message = err.what();
+      }
+      out.stayed_contextless = (current_cuda_context() == nullptr);
+      return out;
+    });
+    if (!cucascade::test::becomes_ready(probe)) {
+      std::fputs("pinned_host_slab test: context-fault growth worker timed out\n", stderr);
+      std::_Exit(EXIT_FAILURE);
+    }
+    return probe.get();
+  };
+
   SECTION("context push failure throws rmm::bad_alloc without allocating or committing a chunk")
   {
     auto table                 = driver_fault_tracker::make_counting_table();
     table.push_current_context = [](CUcontext) -> CUresult { return CUDA_ERROR_INVALID_CONTEXT; };
-    driver_fault_tracker::reset();
+    auto const probe_out       = run_failing_growth(table);
 
-    std::string message;
-    bool stayed_contextless = false;
-    std::exception_ptr unexpected;
-    {
-      scoped_driver_api const guard{table};
-      std::thread{[&] {
-        try {
-          if (current_context() != nullptr) {
-            throw std::runtime_error{"fresh thread started with a CUDA context"};
-          }
-          try {
-            (void)slab.allocate_blocks(4096);
-            throw std::runtime_error{"expected allocate_blocks to throw rmm::bad_alloc"};
-          } catch (rmm::bad_alloc const& err) {
-            message = err.what();
-          }
-          stayed_contextless = (current_context() == nullptr);
-        } catch (...) {
-          unexpected = std::current_exception();
-        }
-      }}.join();
-    }
-    if (unexpected) { std::rethrow_exception(unexpected); }
-
-    CHECK_THAT(message,
+    CHECK_THAT(probe_out.message,
                Catch::Matchers::ContainsSubstring(
                  "pinned_host_slab: switch to the private stream's context"));
-    CHECK(stayed_contextless);
+    CHECK(probe_out.stayed_contextless);
     CHECK(pool.allocated_bytes() == 0);
     CHECK(slab.total_blocks() == 0);
     CHECK(slab.allocated_blocks() == 0);
@@ -664,37 +673,13 @@ TEST_CASE("Chunk growth context-switch and context-restore failures roll back an
 
   SECTION("context restore failure rolls back raw chunk, throws rmm::bad_alloc, and allows retry")
   {
-    auto const table = driver_fault_tracker::make_counting_table();
-    driver_fault_tracker::reset(1);
-
-    std::string message;
-    bool stayed_contextless = false;
-    std::exception_ptr unexpected;
-    {
-      scoped_driver_api const guard{table};
-      std::thread{[&] {
-        try {
-          if (current_context() != nullptr) {
-            throw std::runtime_error{"fresh thread started with a CUDA context"};
-          }
-          try {
-            (void)slab.allocate_blocks(4096);
-            throw std::runtime_error{"expected allocate_blocks to throw rmm::bad_alloc"};
-          } catch (rmm::bad_alloc const& err) {
-            message = err.what();
-          }
-          stayed_contextless = (current_context() == nullptr);
-        } catch (...) {
-          unexpected = std::current_exception();
-        }
-      }}.join();
-    }
-    if (unexpected) { std::rethrow_exception(unexpected); }
+    auto const table     = driver_fault_tracker::make_counting_table();
+    auto const probe_out = run_failing_growth(table, /*fail_pop_at=*/1);
 
     CHECK_THAT(
-      message,
+      probe_out.message,
       Catch::Matchers::ContainsSubstring("pinned_host_slab: restore the calling thread's context"));
-    CHECK(stayed_contextless);
+    CHECK(probe_out.stayed_contextless);
     CHECK(pool.allocated_bytes() == 0);
     CHECK(slab.total_blocks() == 0);
     CHECK(slab.free_blocks() == 0);
@@ -755,26 +740,20 @@ TEST_CASE(
   CHECK(slab_a == slab_a_copy);
   CHECK(slab_a != slab_b);
 
-  std::exception_ptr failure;
-  bool context_remained_null = false;
-  std::thread{[&] {
-    try {
-      if (current_context() != nullptr) {
-        throw std::runtime_error{"fresh thread unexpectedly had a CUDA context"};
-      }
-      {
-        pinned_host_slab_resource unused_slab{pool, 4096, {.blocks_per_chunk = 4}};
-        if (current_context() != nullptr) {
-          throw std::runtime_error{"slab construction polluted thread CUDA context"};
-        }
-      }
-      context_remained_null = (current_context() == nullptr);
-    } catch (...) {
-      failure = std::current_exception();
+  auto contextless_probe = cucascade::test::run_detached([pool] {
+    if (current_cuda_context() != nullptr) {
+      throw std::runtime_error{"fresh thread unexpectedly had a CUDA context"};
     }
-  }}.join();
-  if (failure) { std::rethrow_exception(failure); }
-  CHECK(context_remained_null);
+    {
+      pinned_host_slab_resource unused_slab{pool, 4096, {.blocks_per_chunk = 4}};
+      if (current_cuda_context() != nullptr) {
+        throw std::runtime_error{"slab construction polluted thread CUDA context"};
+      }
+    }
+    return current_cuda_context() == nullptr;
+  });
+  REQUIRE(cucascade::test::becomes_ready(contextless_probe));
+  CHECK(contextless_probe.get());
 }
 
 TEST_CASE("block_handle and allocation RAII lifecycle, spans, moves, and pool lifetime",
@@ -1217,35 +1196,29 @@ TEST_CASE("Block alignments, disjoint ownership, DMA round-trips, and GPU kernel
   SECTION(
     "chunk growth, return_blocks, and teardown leave a contextless thread without a CUDA context")
   {
-    std::exception_ptr failure;
-    bool stayed_contextless = false;
-    std::thread{[&] {
-      try {
-        if (current_context() != nullptr) {
-          throw std::runtime_error{"fresh thread started with a CUDA context"};
-        }
-        {
-          pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
-          if (current_context() != nullptr) {
-            throw std::runtime_error{"slab construction set a CUDA context"};
-          }
-          auto alloc = slab.allocate_blocks(5 * 4096);
-          if (current_context() != nullptr) {
-            throw std::runtime_error{"chunk growth set a CUDA context"};
-          }
-          auto handles = alloc.release_blocks();
-          slab.return_blocks(handles);
-          if (current_context() != nullptr) {
-            throw std::runtime_error{"return_blocks set a CUDA context"};
-          }
-        }
-        stayed_contextless = (current_context() == nullptr);
-      } catch (...) {
-        failure = std::current_exception();
+    auto probe = cucascade::test::run_detached([pool] {
+      if (current_cuda_context() != nullptr) {
+        throw std::runtime_error{"fresh thread started with a CUDA context"};
       }
-    }}.join();
-    if (failure) { std::rethrow_exception(failure); }
-    CHECK(stayed_contextless);
+      {
+        pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
+        if (current_cuda_context() != nullptr) {
+          throw std::runtime_error{"slab construction set a CUDA context"};
+        }
+        auto alloc = slab.allocate_blocks(5 * 4096);
+        if (current_cuda_context() != nullptr) {
+          throw std::runtime_error{"chunk growth set a CUDA context"};
+        }
+        auto handles = alloc.release_blocks();
+        slab.return_blocks(handles);
+        if (current_cuda_context() != nullptr) {
+          throw std::runtime_error{"return_blocks set a CUDA context"};
+        }
+      }
+      return current_cuda_context() == nullptr;
+    });
+    REQUIRE(cucascade::test::becomes_ready(probe));
+    CHECK(probe.get());
   }
 }
 
@@ -1256,55 +1229,54 @@ TEST_CASE("Slab on a pool narrowed to device 1 never activates device 0 or pollu
   if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_SLAB_DEVICE_1_ONLY_CHILD")) { return; }
 
   REQUIRE_FALSE(primary_context_active(0));
-  REQUIRE(current_context() == nullptr);
+  REQUIRE(current_cuda_context() == nullptr);
 
   {
     pinned_host_pool_memory_resource pool{test_numa_node, pool_limit, {.accessing_devices = {1}}};
     CHECK_FALSE(primary_context_active(0));
     CHECK(primary_context_active(1));
-    CHECK(current_context() == nullptr);
+    CHECK(current_cuda_context() == nullptr);
 
     {
       pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
       CHECK_FALSE(primary_context_active(0));
-      CHECK(current_context() == nullptr);
+      CHECK(current_cuda_context() == nullptr);
 
       auto alloc = slab.allocate_blocks(6 * 4096);
       REQUIRE(alloc.size() == 6);
       CHECK_FALSE(primary_context_active(0));
-      CHECK(current_context() == nullptr);
+      CHECK(current_cuda_context() == nullptr);
 
       // Verify GPU kernel access on device 1 from a worker thread so the main thread remains
       // completely contextless throughout the slab lifecycle.
-      std::exception_ptr worker_failure;
-      std::thread{[&] {
-        try {
-          CUCASCADE_CUDA_TRY(cudaSetDevice(1));
-          test_stream stream;
-          verify_kernel_increment(alloc, stream, 21);
-        } catch (...) {
-          worker_failure = std::current_exception();
-        }
-      }}.join();
-      if (worker_failure) { std::rethrow_exception(worker_failure); }
+      auto kernel_worker = cucascade::test::run_detached([&alloc] {
+        CUCASCADE_CUDA_TRY(cudaSetDevice(1));
+        test_stream stream;
+        verify_kernel_increment(alloc, stream, 21);
+      });
+      if (!cucascade::test::becomes_ready(kernel_worker)) {
+        std::fputs("pinned_host_slab test: device 1 kernel worker timed out\n", stderr);
+        std::_Exit(EXIT_FAILURE);
+      }
+      kernel_worker.get();
 
       CHECK_FALSE(primary_context_active(0));
-      CHECK(current_context() == nullptr);
+      CHECK(current_cuda_context() == nullptr);
 
       auto handles = alloc.release_blocks();
       slab.return_blocks(handles);
       CHECK(slab.allocated_blocks() == 0);
       CHECK_FALSE(primary_context_active(0));
-      CHECK(current_context() == nullptr);
+      CHECK(current_cuda_context() == nullptr);
     }
 
     CHECK(pool.allocated_bytes() == 0);
     CHECK_FALSE(primary_context_active(0));
-    CHECK(current_context() == nullptr);
+    CHECK(current_cuda_context() == nullptr);
   }
 
   CHECK_FALSE(primary_context_active(0));
-  CHECK(current_context() == nullptr);
+  CHECK(current_cuda_context() == nullptr);
 }
 
 TEST_CASE("Scripted counter sequence and mid-growth pool OOM rollback", "[pinned_host_slab]")
@@ -1398,37 +1370,36 @@ TEST_CASE("Pre-lock OOM fast-fail rejects over-limit and SIZE_MAX requests witho
   pinned_host_pool_memory_resource pool{test_numa_node, small_limit};
   pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4}};
 
-  std::exception_ptr failure;
-  bool over_limit_threw = false;
-  bool size_max_threw   = false;
-  bool stayed_null_ctx  = false;
-
-  std::thread{[&] {
-    try {
-      if (current_context() != nullptr) {
-        throw std::runtime_error{"fresh thread started with a CUDA context"};
-      }
-      try {
-        // 16 * 4096 + 1 rounds to 17 blocks > 65536 / 4096 (16).
-        (void)slab.allocate_blocks(small_limit + 1);
-      } catch (rmm::out_of_memory const&) {
-        over_limit_threw = true;
-      }
-      try {
-        (void)slab.allocate_blocks(std::numeric_limits<std::size_t>::max());
-      } catch (rmm::out_of_memory const&) {
-        size_max_threw = true;
-      }
-      stayed_null_ctx = (current_context() == nullptr);
-    } catch (...) {
-      failure = std::current_exception();
+  struct limit_probe_result {
+    bool over_limit_threw{false};
+    bool size_max_threw{false};
+    bool stayed_null_ctx{false};
+  };
+  auto limit_probe = cucascade::test::run_detached([slab]() mutable {
+    if (current_cuda_context() != nullptr) {
+      throw std::runtime_error{"fresh thread started with a CUDA context"};
     }
-  }}.join();
-  if (failure) { std::rethrow_exception(failure); }
+    limit_probe_result out{};
+    try {
+      // 16 * 4096 + 1 rounds to 17 blocks > 65536 / 4096 (16).
+      (void)slab.allocate_blocks(small_limit + 1);
+    } catch (rmm::out_of_memory const&) {
+      out.over_limit_threw = true;
+    }
+    try {
+      (void)slab.allocate_blocks(std::numeric_limits<std::size_t>::max());
+    } catch (rmm::out_of_memory const&) {
+      out.size_max_threw = true;
+    }
+    out.stayed_null_ctx = (current_cuda_context() == nullptr);
+    return out;
+  });
+  REQUIRE(cucascade::test::becomes_ready(limit_probe));
+  auto const limit_result = limit_probe.get();
 
-  CHECK(over_limit_threw);
-  CHECK(size_max_threw);
-  CHECK(stayed_null_ctx);
+  CHECK(limit_result.over_limit_threw);
+  CHECK(limit_result.size_max_threw);
+  CHECK(limit_result.stayed_null_ctx);
   CHECK(slab.total_blocks() == 0);
   CHECK(slab.allocated_blocks() == 0);
   CHECK(slab.peak_allocated_blocks() == 0);
@@ -1712,16 +1683,27 @@ TEST_CASE("Concurrent multi-threaded slab allocation, return_blocks, and counter
   std::atomic<bool> recorded_failure{false};
   std::exception_ptr first_failure;
 
+  auto const deadline = std::chrono::steady_clock::now() + wait_timeout;
+
+  std::vector<std::future<void>> workers;
+  workers.reserve(thread_count);
+  auto const await_workers = cucascade::utils::on_scope_exit([&]() noexcept {
+    aborted.store(true, std::memory_order_release);
+    start_gate.store(true, std::memory_order_release);
+    cucascade::test::await_detached_workers(
+      std::span{workers},
+      deadline + wait_timeout,
+      "pinned_host_slab concurrency test: a worker is stuck\n");
+  });
+
   {
-    std::vector<std::jthread> workers;
-    workers.reserve(thread_count);
     auto const release_gate = cucascade::utils::on_scope_exit([&]() noexcept {
       if (workers.size() < thread_count) { aborted.store(true, std::memory_order_release); }
       start_gate.store(true, std::memory_order_release);
     });
 
     for (std::size_t tid = 0; tid < thread_count; ++tid) {
-      workers.emplace_back([&, tid] {
+      workers.push_back(cucascade::test::run_detached([&, tid] {
         try {
           wait_until(
             [&] {
@@ -1734,6 +1716,9 @@ TEST_CASE("Concurrent multi-threaded slab allocation, return_blocks, and counter
 
           auto const tag = static_cast<std::byte>((tid + 1) * 19u);
           for (std::size_t iter = 0; iter < iterations; ++iter) {
+            if (std::chrono::steady_clock::now() > deadline) {
+              throw std::runtime_error{"concurrent slab worker exceeded deadline"};
+            }
             if ((iter % 17) == 0) {
               auto empty_alloc = slab.allocate_blocks(0);
               if (!empty_alloc.empty() || empty_alloc.block_size() != 4096) {
@@ -1779,8 +1764,15 @@ TEST_CASE("Concurrent multi-threaded slab allocation, return_blocks, and counter
             first_failure = std::current_exception();
           }
         }
-      });
+      }));
     }
+  }
+
+  cucascade::test::await_detached_workers(std::span{workers},
+                                          deadline + wait_timeout,
+                                          "pinned_host_slab concurrency test: a worker is stuck\n");
+  for (auto& worker : workers) {
+    worker.get();
   }
 
   if (first_failure) { std::rethrow_exception(first_failure); }
@@ -1789,4 +1781,33 @@ TEST_CASE("Concurrent multi-threaded slab allocation, return_blocks, and counter
   CHECK(slab.free_blocks() == slab.total_blocks());
   CHECK(slab.total_blocks() > 0);
   CHECK(slab.peak_allocated_blocks() >= 1);
+}
+
+TEST_CASE("Driver entry points resolve at their exact ABI versions", "[pinned_host_slab]")
+{
+  auto const& api = cucascade::memory::detail::loaded_driver_api("pinned_host_slab");
+  CHECK(api.get_error_name != nullptr);
+  CHECK(api.get_error_string != nullptr);
+  CHECK(api.get_device != nullptr);
+  CHECK(api.retain_primary_context != nullptr);
+  CHECK(api.release_primary_context != nullptr);
+  CHECK(api.push_current_context != nullptr);
+  CHECK(api.pop_current_context != nullptr);
+  CHECK(api.create_stream != nullptr);
+  CHECK(api.destroy_stream != nullptr);
+
+  CHECK(cucascade::test::cuda_driver_function<PFN_cuDeviceGet_v2000>("cuDeviceGet", 2000) !=
+        nullptr);
+  CHECK(cucascade::test::cuda_driver_function<PFN_cuCtxGetCurrent_v4000>("cuCtxGetCurrent", 4000) !=
+        nullptr);
+  CHECK(cucascade::test::cuda_driver_function<PFN_cuDevicePrimaryCtxGetState_v7000>(
+          "cuDevicePrimaryCtxGetState", 7000) != nullptr);
+
+  // cuDevicePrimaryCtxGetState was introduced in CUDA 7.0; querying an older ABI version must fail.
+  CHECK_THROWS_AS(cucascade::test::cuda_driver_function<PFN_cuDevicePrimaryCtxGetState_v7000>(
+                    "cuDevicePrimaryCtxGetState", 6000),
+                  std::runtime_error);
+  CHECK_THROWS_AS(
+    cucascade::test::cuda_driver_function<PFN_cuDeviceGet_v2000>("cuDefinitelyDoesNotExist", 2000),
+    std::runtime_error);
 }

@@ -16,6 +16,7 @@
  */
 
 #include "driver_stream.hpp"
+#include "host_reservation_ledger_detail.hpp"
 
 #include <cucascade/error.hpp>
 #include <cucascade/log/logging.hpp>
@@ -38,10 +39,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -62,9 +65,16 @@ struct validated_config {
   std::size_t raw_chunk_bytes;
 };
 
-[[nodiscard]] validated_config validate_arguments(std::size_t block_size,
+[[nodiscard]] validated_config validate_arguments(pinned_host_pool_memory_resource const& pool,
+                                                  std::size_t block_size,
                                                   pinned_host_slab_options const& options)
 {
+  if (options.ledger.has_value() &&
+      detail::host_reservation_ledger_access::pool(*options.ledger) != pool) {
+    CUCASCADE_FAIL(
+      "pinned_host_slab: options.ledger must be backed by the same "
+      "pinned_host_pool_memory_resource");
+  }
   if (!std::has_single_bit(options.block_alignment) || options.block_alignment < pool_alignment) {
     CUCASCADE_FAIL("pinned_host_slab: block_alignment must be a power of two >= " +
                    std::to_string(pool_alignment) + ", got " +
@@ -112,13 +122,16 @@ void emit_growth_log(std::size_t chunks_grown,
 //===--------------------------------------------------------------------------------------===//
 class pinned_host_slab_resource::impl {
  public:
-  impl(pinned_host_pool_memory_resource pool, validated_config const& config)
+  impl(pinned_host_pool_memory_resource pool,
+       std::optional<host_reservation_ledger> ledger,
+       validated_config const& config)
     : _block_size{config.block_size},
       _blocks_per_chunk{config.blocks_per_chunk},
       _block_alignment{config.block_alignment},
       _chunk_bytes{config.chunk_bytes},
       _raw_chunk_bytes{config.raw_chunk_bytes},
       _pool{std::move(pool)},
+      _ledger{std::move(ledger)},
       _private_stream{_pool.accessing_devices().front(), slab_component}
   {
   }
@@ -181,8 +194,22 @@ class pinned_host_slab_resource::impl {
     return _peak_allocated_blocks;
   }
 
-  [[nodiscard]] allocation allocate_blocks_from_self(std::shared_ptr<impl> self,
-                                                     std::size_t total_bytes)
+  [[nodiscard]] std::shared_ptr<detail::ledger_allocation_state> validate_arena(
+    reserved_arena* arena) const
+  {
+    if (!_ledger.has_value()) {
+      if (arena != nullptr) {
+        CUCASCADE_FAIL("pinned_host_slab: cannot pass a reserved_arena to a slab without a ledger");
+      }
+      return nullptr;
+    }
+    return detail::host_reservation_ledger_access::validate_arena(*_ledger, arena);
+  }
+
+  [[nodiscard]] allocation allocate_blocks_from_self(
+    std::shared_ptr<impl> self,
+    std::size_t total_bytes,
+    std::shared_ptr<detail::ledger_allocation_state> arena_state)
   {
     auto const needed_blocks = ((total_bytes - 1) / _block_size) + 1;
     if (needed_blocks > _pool.max_pool_bytes() / _block_size) {
@@ -191,17 +218,25 @@ class pinned_host_slab_resource::impl {
         std::to_string(needed_blocks) +
         " blocks) exceeds max_pool_bytes=" + std::to_string(_pool.max_pool_bytes())};
     }
+    auto const rounded_bytes = needed_blocks * _block_size;
 
     std::vector<block_handle> blocks;
     blocks.reserve(needed_blocks);
 
     std::size_t chunks_grown       = 0;
     std::size_t total_blocks_after = 0;
+    bool rollback_charge           = false;
     std::exception_ptr failure;
 
     {
       std::scoped_lock const lock{_mutex};
+      bool ledger_charged = false;
       try {
+        if (_ledger.has_value()) {
+          detail::host_reservation_ledger_access::charge_state(
+            *_ledger, rounded_bytes, arena_state.get());
+          ledger_charged = true;
+        }
         std::size_t remaining = needed_blocks;
         while (remaining > 0) {
           if (_lowest_non_full_slot == no_slot) {
@@ -229,29 +264,48 @@ class pinned_host_slab_resource::impl {
       } catch (...) {
         return_blocks_unlocked(blocks);
         total_blocks_after = _total_blocks;
-        if (chunks_grown == 0) { throw; }
-        failure = std::current_exception();
+        if (!ledger_charged && chunks_grown == 0) { throw; }
+        rollback_charge = ledger_charged;
+        failure         = std::current_exception();
       }
     }
 
     if (failure) {
+      if (rollback_charge) {
+        detail::host_reservation_ledger_access::rollback_state(
+          *_ledger, rounded_bytes, arena_state.get());
+      }
       emit_growth_log(chunks_grown, _chunk_bytes, total_blocks_after);
       std::rethrow_exception(failure);
     }
 
-    allocation result{std::move(self), _block_size, std::move(blocks)};
+    allocation result{std::move(self), std::move(arena_state), _block_size, std::move(blocks)};
     emit_growth_log(chunks_grown, _chunk_bytes, total_blocks_after);
     return result;
   }
 
-  void return_blocks_from_owner(std::span<block_handle const> blocks) noexcept
+  void return_blocks_from_owner(std::span<block_handle const> blocks,
+                                detail::ledger_allocation_state* arena_state) noexcept
   {
-    if (blocks.empty()) { return; }
-    std::scoped_lock const lock{_mutex};
-    return_blocks_unlocked(blocks);
+    return_blocks_and_credit(blocks, [this, arena_state](std::size_t bytes) noexcept {
+      detail::host_reservation_ledger_access::credit_state(*_ledger, bytes, arena_state);
+    });
+  }
+
+  void return_blocks_detached(std::span<block_handle const> blocks, reserved_arena* arena) noexcept
+  {
+    assert((_ledger.has_value()
+              ? detail::host_reservation_ledger_access::accepts_arena(*_ledger, arena)
+              : arena == nullptr) &&
+           "pinned_host_slab: arena was not reserved from this slab's ledger");
+    return_blocks_and_credit(
+      blocks, [this, arena](std::size_t bytes) noexcept { _ledger->credit(bytes, arena); });
   }
 
  private:
+  /**
+   * @brief A slot in the slab's chunk array.
+   */
   struct chunk_slot {
     void* raw_ptr{nullptr};  ///< The exact unadjusted pointer returned by @c _pool.allocate()
     std::byte* aligned_base{nullptr};  ///< The aligned base pointer of the chunk
@@ -263,10 +317,9 @@ class pinned_host_slab_resource::impl {
 
   void grow_one_chunk_unlocked()
   {
-    std::size_t slot_idx = 0;
-    while (slot_idx < _chunks.size() && _chunks[slot_idx].raw_ptr != nullptr) {
-      ++slot_idx;
-    }
+    auto const slot_idx = _lowest_empty_slot;
+    assert(slot_idx <= _chunks.size());
+    assert(slot_idx == _chunks.size() || _chunks[slot_idx].raw_ptr == nullptr);
 
     auto const word_idx = slot_idx / 64;
     if (word_idx >= _non_full_words.size()) { _non_full_words.resize(word_idx + 1, 0); }
@@ -329,6 +382,12 @@ class pinned_host_slab_resource::impl {
     slot.aligned_base = static_cast<std::byte*>(base);
     slot.free_count   = _blocks_per_chunk;
 
+    std::size_t next_empty = slot_idx + 1;
+    while (next_empty < _chunks.size() && _chunks[next_empty].raw_ptr != nullptr) {
+      ++next_empty;
+    }
+    _lowest_empty_slot = next_empty;
+
     _non_full_words[word_idx] |= (std::uint64_t{1} << (slot_idx % 64));
     _lowest_non_full_slot = std::min(_lowest_non_full_slot, slot_idx);
     _total_blocks += _blocks_per_chunk;
@@ -349,6 +408,18 @@ class pinned_host_slab_resource::impl {
       }
     }
     _lowest_non_full_slot = no_slot;
+  }
+
+  template <typename CreditFn>
+  void return_blocks_and_credit(std::span<block_handle const> blocks, CreditFn&& credit_fn) noexcept
+  {
+    static_assert(std::is_nothrow_invocable_v<CreditFn, std::size_t>);
+    if (blocks.empty()) { return; }
+    {
+      std::scoped_lock const lock{_mutex};
+      return_blocks_unlocked(blocks);
+    }
+    if (_ledger.has_value()) { std::forward<CreditFn>(credit_fn)(blocks.size() * _block_size); }
   }
 
   void return_blocks_unlocked(std::span<block_handle const> blocks) noexcept
@@ -384,9 +455,10 @@ class pinned_host_slab_resource::impl {
   std::size_t const _chunk_bytes;
   std::size_t const _raw_chunk_bytes;
 
-  /// @c _pool is declared before @c _private_stream so @c _private_stream is destroyed before @c
-  /// _pool.
+  /// @c _pool and @c _ledger are declared before @c _private_stream so @c _private_stream is
+  /// destroyed before @c _pool.
   pinned_host_pool_memory_resource _pool;
+  std::optional<host_reservation_ledger> _ledger;
   detail::private_stream const _private_stream;
 
   mutable std::mutex _mutex;
@@ -394,6 +466,7 @@ class pinned_host_slab_resource::impl {
   std::vector<std::uint64_t>
     _non_full_words;  ///< Bitmap: 1 iff the chunk is live and has free blocks
   std::size_t _lowest_non_full_slot{no_slot};  ///< Index of the lowest live chunk with free blocks
+  std::size_t _lowest_empty_slot{0};  ///< Index of the lowest empty chunk slot, or _chunks.size()
   std::size_t _total_blocks{0};
   std::size_t _free_blocks{0};
   std::size_t _allocated_blocks{0};
@@ -403,10 +476,15 @@ class pinned_host_slab_resource::impl {
 //===--------------------------------------------------------------------------------------===//
 // pinned_host_slab_resource::allocation
 //===--------------------------------------------------------------------------------------===//
-pinned_host_slab_resource::allocation::allocation(std::shared_ptr<impl> slab,
-                                                  std::size_t block_size,
-                                                  std::vector<block_handle> blocks) noexcept
-  : _slab{std::move(slab)}, _block_size{block_size}, _blocks{std::move(blocks)}
+pinned_host_slab_resource::allocation::allocation(
+  std::shared_ptr<impl> slab,
+  std::shared_ptr<detail::ledger_allocation_state> arena_state,
+  std::size_t block_size,
+  std::vector<block_handle> blocks) noexcept
+  : _slab{std::move(slab)},
+    _arena_state{std::move(arena_state)},
+    _block_size{block_size},
+    _blocks{std::move(blocks)}
 {
 }
 
@@ -414,16 +492,18 @@ pinned_host_slab_resource::allocation::~allocation() noexcept
 {
   if (!_blocks.empty()) {
     assert(_slab != nullptr);
-    _slab->return_blocks_from_owner(_blocks);
+    _slab->return_blocks_from_owner(_blocks, _arena_state.get());
   }
 }
 
 pinned_host_slab_resource::allocation::allocation(allocation&& other) noexcept
   : _slab{std::move(other._slab)},
+    _arena_state{std::move(other._arena_state)},
     _block_size{std::exchange(other._block_size, 0)},
     _blocks{std::move(other._blocks)}
 {
   other._slab.reset();
+  other._arena_state.reset();
   other._blocks.clear();
 }
 
@@ -433,12 +513,14 @@ pinned_host_slab_resource::allocation& pinned_host_slab_resource::allocation::op
   if (this != &other) {
     if (!_blocks.empty()) {
       assert(_slab != nullptr);
-      _slab->return_blocks_from_owner(_blocks);
+      _slab->return_blocks_from_owner(_blocks, _arena_state.get());
     }
-    _slab       = std::move(other._slab);
-    _block_size = std::exchange(other._block_size, 0);
-    _blocks     = std::move(other._blocks);
+    _slab        = std::move(other._slab);
+    _arena_state = std::move(other._arena_state);
+    _block_size  = std::exchange(other._block_size, 0);
+    _blocks      = std::move(other._blocks);
     other._slab.reset();
+    other._arena_state.reset();
     other._blocks.clear();
   }
   return *this;
@@ -476,25 +558,28 @@ pinned_host_slab_resource::pinned_host_slab_resource(pinned_host_pool_memory_res
                                                      pinned_host_slab_options const& options)
   : _impl{[&] {
       nvtx3::scoped_range_in<libcucascade_domain> const range{"pinned_host_slab_resource"};
-      auto const config = validate_arguments(block_size, options);
-      return std::make_shared<impl>(std::move(pool), config);
+      auto const config = validate_arguments(pool, block_size, options);
+      return std::make_shared<impl>(std::move(pool), options.ledger, config);
     }()}
 {
 }
 
 pinned_host_slab_resource::allocation pinned_host_slab_resource::allocate_blocks(
-  std::size_t total_bytes)
+  std::size_t total_bytes, reserved_arena* arena)
 {
   CUCASCADE_FUNC_RANGE();
-  if (total_bytes == 0) { return allocation{_impl, _impl->block_size(), {}}; }
-  return _impl->allocate_blocks_from_self(_impl, total_bytes);
+  auto arena_state = _impl->validate_arena(arena);
+  if (total_bytes == 0) {
+    return allocation{_impl, std::move(arena_state), _impl->block_size(), {}};
+  }
+  return _impl->allocate_blocks_from_self(_impl, total_bytes, std::move(arena_state));
 }
 
-void pinned_host_slab_resource::return_blocks(std::span<block_handle const> blocks) noexcept
+void pinned_host_slab_resource::return_blocks(std::span<block_handle const> blocks,
+                                              reserved_arena* arena) noexcept
 {
   CUCASCADE_FUNC_RANGE();
-  if (blocks.empty()) { return; }
-  _impl->return_blocks_from_owner(blocks);
+  _impl->return_blocks_detached(blocks, arena);
 }
 
 std::size_t pinned_host_slab_resource::block_size() const noexcept { return _impl->block_size(); }

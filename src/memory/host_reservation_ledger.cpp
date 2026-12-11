@@ -15,8 +15,12 @@
  * limitations under the License.
  */
 
+#include "host_reservation_ledger_detail.hpp"
+
 #include <cucascade/error.hpp>
 #include <cucascade/memory/host_reservation_ledger.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
+#include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
 
 #include <rmm/error.hpp>
 
@@ -60,14 +64,7 @@ namespace {
  */
 class host_reservation_ledger::impl : public std::enable_shared_from_this<impl> {
  public:
-  /**
-   * @brief The bytes charged under one arena, guarded by the ledger's mutex.
-   *
-   * It is shared so that block allocations made under the arena can hold it too.
-   */
-  struct allocation_state {
-    std::size_t allocated_bytes{0};
-  };
+  using allocation_state = detail::ledger_allocation_state;
 
   class arena;
 
@@ -98,9 +95,20 @@ class host_reservation_ledger::impl : public std::enable_shared_from_this<impl> 
                                           reserve_mode mode);
   void charge(std::size_t bytes, reserved_arena* arena);
   void credit(std::size_t bytes, reserved_arena* arena) noexcept;
+  [[nodiscard]] bool accepts_arena(reserved_arena* candidate) const noexcept
+  {
+    return candidate == nullptr || own_arena(candidate) != nullptr;
+  }
+  [[nodiscard]] std::shared_ptr<allocation_state> validate_arena(reserved_arena* candidate) const;
+  void charge_state(std::size_t bytes, allocation_state* state);
+  void credit_state(std::size_t bytes,
+                    allocation_state* state,
+                    bool notify_when_unchanged = true) noexcept;
   bool grow(arena& target, std::size_t additional_bytes);
   void shrink(arena& target) noexcept;
   void release(arena& target) noexcept;
+
+  [[nodiscard]] pinned_host_pool_memory_resource const& pool() const noexcept { return _pool; }
 
   [[nodiscard]] std::size_t total_reserved_bytes() const noexcept
   {
@@ -183,9 +191,11 @@ class host_reservation_ledger::impl : public std::enable_shared_from_this<impl> 
 /**
  * @brief A reservation admitted by a @c host_reservation_ledger.
  *
- * Resizing and releasing it go through the ledger. The members that read or change the reserved or
- * charged bytes require the ledger's mutex; each that changes them returns the change to the
- * ledger's counter, so the ledger never computes max(S, A) itself.
+ * Resizing and releasing go through the owning ledger under its mutex. Shared @c
+ * detail::ledger_allocation_state holds @c reserved_bytes and @c allocated_bytes and computes the
+ * @c max(S, A) deltas to the ledger's counter so slab allocations can outlive the arena, while @c
+ * arena keeps @c reserved_arena::size() synchronized with @c reserved_bytes while the reservation
+ * is live.
  */
 class host_reservation_ledger::impl::arena final : public reserved_arena {
  public:
@@ -195,9 +205,9 @@ class host_reservation_ledger::impl::arena final : public reserved_arena {
         std::unique_ptr<event_notifier> on_release) noexcept
     : reserved_arena(clamp_arena_size(bytes), std::move(on_release)),
       _ledger(std::move(ledger)),
-      _state(std::move(state)),
-      _reserved_bytes(bytes)
+      _state(std::move(state))
   {
+    _state->set_reserved_bytes(bytes);
   }
 
   arena(arena const&)            = delete;
@@ -217,76 +227,31 @@ class host_reservation_ledger::impl::arena final : public reserved_arena {
 
   [[nodiscard]] impl const* ledger() const noexcept { return _ledger.get(); }
 
-  [[nodiscard]] std::size_t reserved_bytes() const noexcept { return _reserved_bytes; }
+  [[nodiscard]] std::shared_ptr<allocation_state> const& state() const noexcept { return _state; }
 
-  [[nodiscard]] std::size_t allocated_bytes() const noexcept { return _state->allocated_bytes; }
-
-  /**
-   * @brief Returns the reserved bytes not charged, which releasing the arena takes off the counter.
-   */
-  [[nodiscard]] std::size_t unused_bytes() const noexcept
-  {
-    return counted_bytes() - _state->allocated_bytes;
-  }
-
-  /**
-   * @brief Returns how much the counter would be raised by charging @p bytes; @c
-   * _state->allocated_bytes + bytes must not overflow std::size_t.
-   */
-  [[nodiscard]] std::size_t charge_increase(std::size_t bytes) const noexcept
-  {
-    assert(bytes <= std::numeric_limits<std::size_t>::max() - _state->allocated_bytes);
-    return std::max(_reserved_bytes, _state->allocated_bytes + bytes) - counted_bytes();
-  }
-
-  void add_charge(std::size_t bytes) noexcept { _state->allocated_bytes += bytes; }
-
-  /**
-   * @brief Takes @p bytes off the charged bytes and returns how much that lowers the counter.
-   */
-  [[nodiscard]] std::size_t remove_charge(std::size_t bytes) noexcept
-  {
-    assert(bytes <= _state->allocated_bytes);
-    auto const before = counted_bytes();
-    _state->allocated_bytes -= bytes;
-    return before - counted_bytes();
-  }
-
-  /**
-   * @brief Returns how much growing the reservation to @p new_size would raise the counter.
-   *
-   * Bytes already charged past the reservation are counted, so growing over them adds nothing.
-   */
-  [[nodiscard]] std::size_t growth_increase(std::size_t new_size) const noexcept
-  {
-    return std::max(new_size, _state->allocated_bytes) - counted_bytes();
-  }
+  [[nodiscard]] std::size_t reserved_bytes() const noexcept { return _state->reserved_bytes(); }
 
   void set_reserved_bytes(std::size_t bytes) noexcept
   {
-    _reserved_bytes = bytes;
+    _state->set_reserved_bytes(bytes);
     set_size(clamp_arena_size(bytes));
   }
+
+  void clear_reserved_bytes() noexcept { _state->set_reserved_bytes(0); }
 
   /**
    * @brief Shrinks the reservation to the charged bytes and returns the bytes released.
    */
   [[nodiscard]] std::size_t shrink_to_charged() noexcept
   {
-    auto const unused = unused_bytes();
-    set_reserved_bytes(_reserved_bytes - unused);
+    auto const unused = _state->unused_bytes();
+    set_reserved_bytes(_state->reserved_bytes() - unused);
     return unused;
   }
 
  private:
-  [[nodiscard]] std::size_t counted_bytes() const noexcept
-  {
-    return std::max(_reserved_bytes, _state->allocated_bytes);
-  }
-
   std::shared_ptr<impl> _ledger;
   std::shared_ptr<allocation_state> _state;
-  std::size_t _reserved_bytes;
 };
 
 std::unique_ptr<reserved_arena> host_reservation_ledger::impl::reserve(
@@ -341,20 +306,7 @@ void host_reservation_ledger::impl::charge(std::size_t bytes, reserved_arena* re
   if (reservation != nullptr && target == nullptr) {
     CUCASCADE_FAIL("host_reservation_ledger: the arena was not reserved from this ledger");
   }
-
-  std::scoped_lock lock(_mutex);
-  if (target != nullptr && bytes > _capacity - target->allocated_bytes()) {
-    throw_out_of_memory(bytes);
-  }
-  auto const increase = target != nullptr ? target->charge_increase(bytes) : bytes;
-  if (increase > _capacity - _counted_bytes) { throw_out_of_memory(bytes); }
-
-  if ((_counted_bytes + increase > 0 || _active_reservations > 0) && _channel != nullptr &&
-      !_active_notifier.has_value()) {
-    _active_notifier.emplace(*_channel);
-  }
-  if (target != nullptr) { target->add_charge(bytes); }
-  _counted_bytes += increase;
+  charge_state(bytes, target != nullptr ? target->state().get() : nullptr);
 }
 
 void host_reservation_ledger::impl::credit(std::size_t bytes, reserved_arena* reservation) noexcept
@@ -363,8 +315,44 @@ void host_reservation_ledger::impl::credit(std::size_t bytes, reserved_arena* re
   arena* const target = own_arena(reservation);
   assert((reservation == nullptr || target != nullptr) &&
          "host_reservation_ledger: the arena was not reserved from this ledger");
-  apply_decrease([bytes, target]() noexcept {
-    return decrease{target != nullptr ? target->remove_charge(bytes) : bytes};
+  credit_state(bytes, target != nullptr ? target->state().get() : nullptr);
+}
+
+std::shared_ptr<detail::ledger_allocation_state> host_reservation_ledger::impl::validate_arena(
+  reserved_arena* candidate) const
+{
+  if (candidate == nullptr) { return nullptr; }
+  arena* const target = own_arena(candidate);
+  if (target == nullptr) {
+    CUCASCADE_FAIL("host_reservation_ledger: the arena was not reserved from this ledger");
+  }
+  return target->state();
+}
+
+void host_reservation_ledger::impl::charge_state(std::size_t bytes, allocation_state* state)
+{
+  std::scoped_lock lock(_mutex);
+  if (state != nullptr && bytes > _capacity - state->allocated_bytes()) {
+    throw_out_of_memory(bytes);
+  }
+  auto const increase = state != nullptr ? state->charge_increase(bytes) : bytes;
+  if (increase > _capacity - _counted_bytes) { throw_out_of_memory(bytes); }
+
+  if ((_counted_bytes + increase > 0 || _active_reservations > 0) && _channel != nullptr &&
+      !_active_notifier.has_value()) {
+    _active_notifier.emplace(*_channel);
+  }
+  if (state != nullptr) { state->add_charge(bytes); }
+  _counted_bytes += increase;
+}
+
+void host_reservation_ledger::impl::credit_state(std::size_t bytes,
+                                                 allocation_state* state,
+                                                 bool notify_when_unchanged) noexcept
+{
+  apply_decrease([bytes, state, notify_when_unchanged]() noexcept {
+    auto const counted = state != nullptr ? state->remove_charge(bytes) : bytes;
+    return decrease{counted, 0, 0, notify_when_unchanged || counted > 0};
   });
 }
 
@@ -375,7 +363,7 @@ bool host_reservation_ledger::impl::grow(arena& target, std::size_t additional_b
   std::scoped_lock lock(_mutex);
   if (additional_bytes > _mem_limit - target.reserved_bytes()) { return false; }
   auto const new_size = target.reserved_bytes() + additional_bytes;
-  auto const increase = target.growth_increase(new_size);
+  auto const increase = target.state()->growth_increase(new_size);
   if (_counted_bytes > _mem_limit || increase > _mem_limit - _counted_bytes) { return false; }
   target.set_reserved_bytes(new_size);
   _counted_bytes += increase;
@@ -396,8 +384,12 @@ void host_reservation_ledger::impl::release(arena& target) noexcept
 {
   CUCASCADE_FUNC_RANGE();
   // Bytes still charged under the arena stay counted until they are credited without it.
-  apply_decrease(
-    [&target]() noexcept { return decrease{target.unused_bytes(), target.reserved_bytes(), 1}; });
+  apply_decrease([&target]() noexcept {
+    auto const unused   = target.state()->unused_bytes();
+    auto const reserved = target.reserved_bytes();
+    target.clear_reserved_bytes();
+    return decrease{unused, reserved, 1};
+  });
 }
 
 std::size_t host_reservation_ledger::impl::available_memory() const
@@ -501,6 +493,55 @@ std::size_t host_reservation_ledger::get_available_memory() const
 {
   return _impl->available_memory();
 }
+
+namespace detail {
+
+pinned_host_pool_memory_resource const& host_reservation_ledger_access::pool(
+  host_reservation_ledger const& ledger) noexcept
+{
+  assert(ledger._impl != nullptr);
+  return ledger._impl->pool();
+}
+
+bool host_reservation_ledger_access::accepts_arena(host_reservation_ledger const& ledger,
+                                                   reserved_arena* arena) noexcept
+{
+  assert(ledger._impl != nullptr);
+  return ledger._impl->accepts_arena(arena);
+}
+
+std::shared_ptr<ledger_allocation_state> host_reservation_ledger_access::validate_arena(
+  host_reservation_ledger const& ledger, reserved_arena* arena)
+{
+  assert(ledger._impl != nullptr);
+  return ledger._impl->validate_arena(arena);
+}
+
+void host_reservation_ledger_access::charge_state(host_reservation_ledger& ledger,
+                                                  std::size_t bytes,
+                                                  ledger_allocation_state* state)
+{
+  assert(ledger._impl != nullptr);
+  ledger._impl->charge_state(bytes, state);
+}
+
+void host_reservation_ledger_access::credit_state(host_reservation_ledger& ledger,
+                                                  std::size_t bytes,
+                                                  ledger_allocation_state* state) noexcept
+{
+  assert(ledger._impl != nullptr);
+  ledger._impl->credit_state(bytes, state, /*notify_when_unchanged=*/true);
+}
+
+void host_reservation_ledger_access::rollback_state(host_reservation_ledger& ledger,
+                                                    std::size_t bytes,
+                                                    ledger_allocation_state* state) noexcept
+{
+  assert(ledger._impl != nullptr);
+  ledger._impl->credit_state(bytes, state, /*notify_when_unchanged=*/false);
+}
+
+}  // namespace detail
 
 }  // namespace memory
 }  // namespace cucascade

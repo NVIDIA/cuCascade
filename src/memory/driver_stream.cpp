@@ -32,6 +32,7 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace cucascade {
@@ -41,12 +42,15 @@ namespace detail {
 namespace {
 
 template <typename Function>
-[[nodiscard]] Function driver_function(std::string_view component, char const* name)
+  requires(std::is_pointer_v<Function> && std::is_function_v<std::remove_pointer_t<Function>>)
+[[nodiscard]] Function driver_function(std::string_view component,
+                                       char const* name,
+                                       unsigned int cuda_version)
 {
   void* function{};
   cudaDriverEntryPointQueryResult result{};
   if (auto const status =
-        cudaGetDriverEntryPointByVersion(name, &function, 12000, cudaEnableDefault, &result);
+        cudaGetDriverEntryPointByVersion(name, &function, cuda_version, cudaEnableDefault, &result);
       status != cudaSuccess) {
     throw_cuda_error(component, status, std::string{"lookup of driver function "} + name);
   }
@@ -119,18 +123,21 @@ struct driver_error_strings {
 driver_api const& loaded_driver_api(std::string_view component)
 {
   static driver_api const api{
-    .get_error_name   = driver_function<PFN_cuGetErrorName_v6000>(component, "cuGetErrorName"),
-    .get_error_string = driver_function<PFN_cuGetErrorString_v6000>(component, "cuGetErrorString"),
-    .get_device       = driver_function<PFN_cuDeviceGet_v2000>(component, "cuDeviceGet"),
-    .retain_primary_context =
-      driver_function<PFN_cuDevicePrimaryCtxRetain_v7000>(component, "cuDevicePrimaryCtxRetain"),
-    .release_primary_context =
-      driver_function<PFN_cuDevicePrimaryCtxRelease_v11000>(component, "cuDevicePrimaryCtxRelease"),
+    .get_error_name = driver_function<PFN_cuGetErrorName_v6000>(component, "cuGetErrorName", 6000),
+    .get_error_string =
+      driver_function<PFN_cuGetErrorString_v6000>(component, "cuGetErrorString", 6000),
+    .get_device = driver_function<PFN_cuDeviceGet_v2000>(component, "cuDeviceGet", 2000),
+    .retain_primary_context = driver_function<PFN_cuDevicePrimaryCtxRetain_v7000>(
+      component, "cuDevicePrimaryCtxRetain", 7000),
+    .release_primary_context = driver_function<PFN_cuDevicePrimaryCtxRelease_v11000>(
+      component, "cuDevicePrimaryCtxRelease", 11000),
     .push_current_context =
-      driver_function<PFN_cuCtxPushCurrent_v4000>(component, "cuCtxPushCurrent"),
-    .pop_current_context = driver_function<PFN_cuCtxPopCurrent_v4000>(component, "cuCtxPopCurrent"),
-    .create_stream       = driver_function<PFN_cuStreamCreate_v2000>(component, "cuStreamCreate"),
-    .destroy_stream = driver_function<PFN_cuStreamDestroy_v4000>(component, "cuStreamDestroy")};
+      driver_function<PFN_cuCtxPushCurrent_v4000>(component, "cuCtxPushCurrent", 4000),
+    .pop_current_context =
+      driver_function<PFN_cuCtxPopCurrent_v4000>(component, "cuCtxPopCurrent", 4000),
+    .create_stream = driver_function<PFN_cuStreamCreate_v2000>(component, "cuStreamCreate", 2000),
+    .destroy_stream =
+      driver_function<PFN_cuStreamDestroy_v4000>(component, "cuStreamDestroy", 4000)};
   return api;
 }
 
