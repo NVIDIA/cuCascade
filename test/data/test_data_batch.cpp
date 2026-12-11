@@ -568,39 +568,40 @@ void register_mock_to_mock(representation_converter_registry& registry)
     });
 }
 
+std::shared_ptr<data_batch> make_batch_with(
+  std::shared_ptr<const idata_batch_properties> properties)
+{
+  return data_batch::make(1,
+                          std::make_unique<mock_data_representation>(memory::Tier::GPU),
+                          std::make_unique<idata_batch_probe>(),
+                          std::move(properties));
+}
+
 }  // namespace
 
-TEST_CASE("data_batch has no properties until some are attached", "[data_batch][properties]")
+TEST_CASE("data_batch made without properties has none", "[data_batch][properties]")
 {
   auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
   REQUIRE(batch->get_properties() == nullptr);
   REQUIRE(batch->to_read_only().get_properties() == nullptr);
 }
 
-TEST_CASE("data_batch properties can be attached, replaced and cleared", "[data_batch][properties]")
+TEST_CASE("data_batch keeps the properties it was made with", "[data_batch][properties]")
 {
-  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
-  auto first = std::make_shared<const sorted_on_properties>(0);
-  batch->set_properties(first);
-  REQUIRE(batch->get_properties() == first);
-  REQUIRE(batch->to_read_only().get_properties() == first);
-  REQUIRE(batch->to_mutable().get_properties() == first);
-
-  auto second = std::make_shared<const sorted_on_properties>(3);
-  batch->set_properties(second);
+  auto properties = std::make_shared<const sorted_on_properties>(3);
+  auto batch      = make_batch_with(properties);
+  REQUIRE(batch->get_properties() == properties);
+  REQUIRE(batch->to_read_only().get_properties() == properties);
+  REQUIRE(batch->to_mutable().get_properties() == properties);
   auto const seen = std::dynamic_pointer_cast<const sorted_on_properties>(batch->get_properties());
   REQUIRE(seen != nullptr);
   REQUIRE(seen->column == 3);
-
-  batch->set_properties(nullptr);
-  REQUIRE(batch->get_properties() == nullptr);
 }
 
 TEST_CASE("data_batch properties are shared by clones", "[data_batch][properties]")
 {
-  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
   auto properties = std::make_shared<const sorted_on_properties>(2);
-  batch->set_properties(properties);
+  auto batch      = make_batch_with(properties);
   ::cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
 
   SECTION("clone of a read-only batch")
@@ -623,19 +624,12 @@ TEST_CASE("data_batch properties are shared by clones", "[data_batch][properties
     REQUIRE(cloned->get_properties() == properties);
     REQUIRE(cloned->to_read_only().get_current_tier() == memory::Tier::HOST);
   }
-  SECTION("a clone's properties change independently")
-  {
-    auto cloned = batch->to_read_only().clone(2, stream);
-    cloned->set_properties(nullptr);
-    REQUIRE(batch->get_properties() == properties);
-  }
 }
 
 TEST_CASE("data_batch properties survive in-place conversion", "[data_batch][properties]")
 {
-  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
   auto properties = std::make_shared<const sorted_on_properties>(1);
-  batch->set_properties(properties);
+  auto batch      = make_batch_with(properties);
   representation_converter_registry registry;
   register_mock_to_mock(registry);
   auto host_space = make_mock_memory_space(memory::Tier::HOST, 0);
