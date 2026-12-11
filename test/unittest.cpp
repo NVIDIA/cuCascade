@@ -53,13 +53,20 @@ class test_gpu_pool {
  public:
   test_gpu_pool()
   {
+    // "0" disables the pool before any CUDA call, so a child process can start without a context.
+    auto const configured_bytes = read_configured_pool_bytes();
+    if (configured_bytes == 0) { return; }
+
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) { return; }
 
     auto [free_bytes, total_bytes] = rmm::available_device_memory();
     if (total_bytes == 0) { return; }
 
-    auto max_bytes = read_pool_max_bytes(total_bytes);
+    auto const default_bytes =
+      std::min(default_max_bytes, static_cast<std::size_t>(static_cast<double>(total_bytes) * 0.9));
+    auto const max_bytes =
+      configured_bytes.has_value() ? std::min(*configured_bytes, default_bytes) : default_bytes;
     if (max_bytes == 0) { return; }
 
     auto initial_bytes = default_initial_bytes;
@@ -74,15 +81,14 @@ class test_gpu_pool {
   }
 
  private:
-  static std::size_t read_pool_max_bytes(std::size_t total_bytes)
+  static std::optional<std::size_t> read_configured_pool_bytes()
   {
-    auto default_bytes = std::min(default_max_bytes, static_cast<std::size_t>(total_bytes * 0.9));
-    const char* env    = std::getenv("CUCASCADE_TEST_GPU_POOL_BYTES");
-    if (env == nullptr || *env == '\0') { return default_bytes; }
+    const char* env = std::getenv("CUCASCADE_TEST_GPU_POOL_BYTES");
+    if (env == nullptr || *env == '\0') { return std::nullopt; }
     char* end = nullptr;
     auto val  = std::strtoull(env, &end, 10);
-    if (end == env) { return default_bytes; }
-    return std::min(static_cast<std::size_t>(val), default_bytes);
+    if (end == env) { return std::nullopt; }
+    return static_cast<std::size_t>(val);
   }
 
   static constexpr std::size_t default_initial_bytes = 2ULL * 1024 * 1024 * 1024;

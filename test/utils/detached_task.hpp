@@ -18,9 +18,12 @@
 #pragma once
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <future>
 #include <optional>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -78,6 +81,20 @@ template <typename T>
 [[nodiscard]] bool stays_blocked(std::future<T> const& future)
 {
   return future.wait_for(expect_blocked_timeout) == std::future_status::timeout;
+}
+
+/// Wait up to `deadline` for every valid worker future, exiting the test process on timeout.
+template <typename T, typename Clock, typename Duration>
+void await_detached_workers(std::span<std::future<T>> workers,
+                            std::chrono::time_point<Clock, Duration> deadline,
+                            char const* message) noexcept
+{
+  for (auto& worker : workers) {
+    if (worker.valid() && worker.wait_until(deadline) != std::future_status::ready) {
+      std::fputs(message, stderr);
+      std::_Exit(EXIT_FAILURE);
+    }
+  }
 }
 
 }  // namespace cucascade::test
