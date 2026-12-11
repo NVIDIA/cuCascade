@@ -31,6 +31,10 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     # Memory tests
     memory/test_fixed_size_host_memory_resource.cpp
     memory/test_fixed_size_host_memory_resource_reservation_reuse.cpp
+    memory/test_fixed_size_host_memory_resource_growth.cpp
+    memory/test_fixed_size_host_memory_resource_shards.cpp
+    memory/test_fixed_size_host_memory_resource_slabs.cpp
+    memory/test_fixed_size_slab_index.cpp
     memory/test_numa_affinity.cpp
     memory/test_pinned_host_mempool_resource.cpp
     memory/test_pinned_host_tcache_resource.cpp

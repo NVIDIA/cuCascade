@@ -297,6 +297,104 @@ void pinned_host_mempool_resource::deallocate_sync(void* ptr,
   deallocate(::cuda::stream_ref{cudaStreamPerThread}, ptr, bytes, alignment);
 }
 
+pinned_host_mempool_node_view::pinned_host_mempool_node_view(pinned_host_mempool_resource& resource,
+                                                             int numa_node) noexcept
+  // Aliasing constructor with an empty owner: borrows the resource.
+  : _resource(std::shared_ptr<pinned_host_mempool_resource>{}, &resource),
+    _numa_node(numa_node),
+    _pool(resource.pool_for_numa_node(numa_node))
+{
+}
+
+pinned_host_mempool_node_view::pinned_host_mempool_node_view(
+  std::shared_ptr<pinned_host_mempool_resource> resource, int numa_node)
+  : _resource(std::move(resource)), _numa_node(numa_node), _pool(nullptr)
+{
+  if (!_resource) {
+    throw std::invalid_argument("pinned_host_mempool_node_view: no pool resource given");
+  }
+  _pool = _resource->pool_for_numa_node(numa_node);
+}
+
+void* pinned_host_mempool_node_view::allocate(::cuda::stream_ref,
+                                              std::size_t bytes,
+                                              std::size_t alignment)
+{
+  if (bytes == 0) { return nullptr; }
+  if (!is_power_of_two(alignment) || alignment > pinned_host_mempool_resource::max_pool_alignment) {
+    throw std::invalid_argument("pinned_host_mempool_node_view: unsupported alignment " +
+                                std::to_string(alignment));
+  }
+  // Not on the caller's stream: the fixed-size resource passes the legacy default stream, and
+  // allocating there (then waiting for it) would wait for all earlier work on every blocking
+  // stream of the device.  The per-thread default stream waits only for the legacy stream.
+  cudaStream_t const own = cudaStreamPerThread;
+  void* ptr              = nullptr;
+  auto status            = ::cudaMallocFromPoolAsync(&ptr, bytes, _pool, own);
+  if (status == cudaSuccess) {
+    status = ::cudaStreamSynchronize(own);
+    if (status != cudaSuccess) {
+      (void)::cudaGetLastError();
+      deallocate(::cuda::stream_ref{own}, ptr, bytes, alignment);
+    }
+  }
+  if (status != cudaSuccess) {
+    (void)::cudaGetLastError();
+    auto message = "pinned_host_mempool_node_view: allocating " + std::to_string(bytes) +
+                   " bytes from the pool of NUMA node " + std::to_string(_numa_node) +
+                   " failed: " + ::cudaGetErrorString(status);
+    if (status == cudaErrorMemoryAllocation) { throw rmm::out_of_memory(message); }
+    throw rmm::bad_alloc(message);
+  }
+  // Pool blocks are at least max_pool_alignment aligned; check rather than trust.
+  if ((reinterpret_cast<std::uintptr_t>(ptr) & (alignment - 1)) != 0) {
+    deallocate(::cuda::stream_ref{own}, ptr, bytes, alignment);
+    throw rmm::bad_alloc("pinned_host_mempool_node_view: pool returned memory aligned below " +
+                         std::to_string(alignment));
+  }
+  return ptr;
+}
+
+void pinned_host_mempool_node_view::deallocate(::cuda::stream_ref,
+                                               void* ptr,
+                                               [[maybe_unused]] std::size_t bytes,
+                                               [[maybe_unused]] std::size_t alignment) noexcept
+{
+  if (ptr == nullptr) { return; }
+  // On the per-thread default stream, whatever the caller passes (see allocate): the memory must
+  // be unused by then, so the free need not be ordered after the caller's stream, and a free on
+  // the legacy default stream would act as a barrier for every blocking stream of the device.
+  if (::cudaFreeAsync(ptr, cudaStreamPerThread) != cudaSuccess) {
+    // As for the pool resource: the block stays with its pool, freed with the pool.
+    (void)::cudaGetLastError();
+  }
+}
+
+void* pinned_host_mempool_node_view::allocate_sync(std::size_t bytes, std::size_t alignment)
+{
+  return allocate(::cuda::stream_ref{cudaStreamPerThread}, bytes, alignment);
+}
+
+void pinned_host_mempool_node_view::deallocate_sync(void* ptr,
+                                                    std::size_t bytes,
+                                                    std::size_t alignment) noexcept
+{
+  deallocate(::cuda::stream_ref{cudaStreamPerThread}, ptr, bytes, alignment);
+}
+
+DeviceMemoryResourceFactoryFn make_pinned_host_mempool_node_view_factory(
+  std::shared_ptr<pinned_host_mempool_resource> pools)
+{
+  if (!pools) {
+    throw std::invalid_argument(
+      "make_pinned_host_mempool_node_view_factory: no pool resource given");
+  }
+  return [pools = std::move(pools)](int numa_node, std::size_t) {
+    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+      pinned_host_mempool_node_view{pools, numa_node}};
+  };
+}
+
 std::vector<pinned_host_mempool_resource::pool_stats> pinned_host_mempool_resource::stats() const
 {
   std::vector<pool_stats> out;

@@ -374,17 +374,51 @@ The `fixed_size_host_memory_resource` manages pinned host memory using fixed-siz
 ### Block-Based Allocation
 
 - All allocations are in fixed-size blocks (default: **1 MB**)
-- Blocks are pre-allocated in pools from a NUMA-pinned upstream allocator
-- A free list tracks available blocks
+- Blocks come from slabs ("pools"): one upstream allocation of `pool_size` blocks each, from a
+  NUMA-pinned upstream allocator
+- The slabs are divided among shards; each thread works on one shard (see the design comment at
+  the top of `src/memory/fixed_size_host_memory_resource.cpp`)
 - All allocations go through `allocate_multiple_blocks()`, which returns a RAII `multiple_blocks_allocation`; the plain `allocate()` throws `rmm::logic_error`
 
 ```
-Pool 0: [block][block][block]...[block]  (128 blocks = 128 MB)
-Pool 1: [block][block][block]...[block]  (128 blocks = 128 MB)
-Pool 2: [block][block][block]...[block]  (128 blocks = 128 MB)
-Pool 3: [block][block][block]...[block]  (128 blocks = 128 MB)
-         └── Free list ──────────────────────────────────────┘
+  thread t  ->  shard (t's index % shards): lock, its slabs, byte credit
+                  |  own slabs: leftmost slab with a free block, its lowest free blocks
+                  |  short: the pool's leftmost slab becomes the shard's
+                  |  short: another shard's completely free slab, else its free blocks
+                  |  short: growth, if no block is free anywhere
+  pool:  completely free slabs no shard owns (initial slabs start here)
+  slab:  [block][block]...[block]  (128 blocks = 128 MB), a bitmap of free blocks
 ```
+
+A thread allocates from the slabs of its shard (`thread index % shards`; the shard count is a
+constructor argument, by default the hardware threads rounded up to a power of two, at most 64 and
+at most the slabs the resource can map, rounded down to a power of two),
+so threads on different shards share no lock and no counter in the common case. A shard takes its
+leftmost free blocks first, which packs its live blocks into its first slabs. Returned blocks go
+back to the slab's owner; a slab that becomes completely free stays with its shard. The blocks of
+one allocation need not be adjacent: an allocation can span slabs and gaps inside a slab. Every
+member may be called concurrently; the destructor needs quiescence.
+
+Each shard keeps a small byte credit (up to two chunks of `max(1 block, min(32 blocks, 16 MiB))`),
+so its allocations need not update the shared byte counter. `get_total_allocated_bytes()` and
+`get_available_memory()` leave the credits out (they read every shard's credit, so they cost a few
+cache misses per call while credits are in use). Spending credit is checked against the capacity
+(allocations) or the limit (reservations) like any other charge, also when the limit is above the
+capacity. An allocation or reservation that would exceed the capacity or the limit only because of
+credits takes them all back and retries before it fails, and near the bounds credits are switched
+off until the counter falls well below them again. When
+`min(capacity, limit)` is not larger than `shards * 2` chunks, credits are never used and the
+accounting is exact as before. The peak (`get_peak_total_allocated_bytes()`) is exact with one
+thread; with several it may exceed the true peak by the other shards' credits.
+
+Costs of the sharding:
+- Each shard packs only within its own slabs: after churn, a few percent more slabs are partly
+  used than with one global leftmost order (about 6 % in a measurement with 8 threads).
+- With fewer slabs than busy shards, threads take blocks from other shards' slabs and contend on
+  those shards' locks.
+- A single thread allocating mixed sizes is slower than with the old single-list design.
+- Thread indices are never reused: after many threads have come and gone, live threads can share
+  a shard while other shards are idle.
 
 Default configuration:
 - `block_size`: 1 MB (`1 << 20`)
@@ -393,10 +427,44 @@ Default configuration:
 
 ### Pool Expansion
 
-When the free list is empty:
-1. A new pool of `pool_size` blocks is allocated from the upstream NUMA-pinned resource
-2. Blocks are added to the free list
-3. The pool pointer is tracked for cleanup
+When an allocation finds too few free blocks anywhere, it takes the ones there are and adds slabs,
+one at a time, for the rest:
+1. Under a lock that only growing and releasing threads take, it locks every shard and the pool
+   for an exact count: a slab is added only if no block is free at that moment
+2. A new slab of `pool_size` blocks is allocated from the upstream resource holding only the
+   growth lock: other threads keep allocating from and returning to the slabs already there
+3. The slab becomes the allocating thread's shard's, and the allocation takes its share of it
+
+### Releasing Slabs
+
+A completely free slab can be given back upstream: `release_free_slabs(keep_free_bytes)` moves
+the shards' completely free slabs to the pool and releases pool slabs, rightmost first, while at
+least `keep_free_bytes` of free blocks remain. An automatic policy (`set_slab_release_policy()`,
+off by default) does the same from the thread whose return frees a slab (while the policy is on,
+such a slab leaves its shard for the pool at once); if another thread is growing or releasing at
+that moment, the returning thread does not wait and that thread runs the policy before it
+finishes. By default the policy keeps one slab's worth of free blocks (`retain_free_bytes`), so
+that churn across a slab boundary does not release and regrow a slab every time. Slabs are unmapped
+under the growth lock and their memory goes upstream after it is released, so a growing thread
+never waits for an upstream deallocation.
+`get_slab_stats()` reports the mapped and free slabs, an occupancy histogram and the bytes held
+from upstream.
+
+With the policy on, a return can call the upstream's deallocate (`cudaFreeAsync`,
+`cudaHostUnregister`, `munmap`, ...): such a return must not run inside a CUDA host callback, and a
+block must not be returned while GPU work may still use it, since its slab can go upstream at once.
+
+With `pinned_host_mempool_node_view` as upstream (made per space by
+`make_pinned_host_mempool_node_view_factory()`), released slabs stay pinned in the node's CUDA
+memory pool; with the default upstream a release unpins. The view allocates and frees on the calling
+thread's per-thread default stream, whatever stream it is given, so slab growth does not wait for
+work on the device's non-blocking streams (such as the stream pool's). It does wait for work the
+growing thread itself has queued on its per-thread default stream, and, through that stream, for
+the legacy default stream, whose work in turn waits for earlier work on the device's blocking
+streams.
+
+The slab index is sized at construction for every slab the capacity can need, at most 2^20
+slabs; a capacity beyond 2^20 slabs stops growing at that many (use a larger `pool_size`).
 
 ### Multi-Block Allocations
 
@@ -411,7 +479,7 @@ for (size_t i = 0; i < alloc->size(); i++) {
     std::span<std::byte> block = alloc->at(i);
     // block.size() == 1 MB
 }
-// Blocks auto-returned to free list on destruction
+// Blocks auto-returned on destruction
 ```
 
 ---

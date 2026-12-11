@@ -207,6 +207,60 @@ All pinned allocations are capped by `--max-pinned-bytes` (default 2 GiB: the po
 report starts with self-checks (sampled latency consistent with the throughput, machine load per
 cell) and states which numbers are not comparable.
 
+## Fixed-Size Host Memory Resource Benchmarks
+
+`cucascade_fixed_size_benchmarks` (`benchmark_fixed_size_host_memory_resource.cpp`) measures
+`fixed_size_host_memory_resource` through its public API only (`allocate_multiple_blocks`, the
+RAII allocation, `release_blocks` / `return_blocks`, `reserve`, the getters), so the same source
+measures the class before and after a change of its internals. API that may be added later
+(`release_free_slabs`, a stats struct) is feature-detected at compile time and reported as "n/a"
+where it does not exist. It needs only the core library. The resource is built the way
+production builds it (`memory_space(host_memory_space_config)`), over two upstreams: U1 =
+`make_default_host_memory_resource` (`numa_region_pinned_host_memory_resource`), U2 =
+`pinned_host_mempool_resource`; and in two geometries: "small" (64 KiB blocks x 16 per slab) and
+"prod" (1 MiB x 128).
+
+```bash
+python scripts/run_fixed_size_benchmarks.py --quick              # smoke run, under a minute
+python scripts/run_fixed_size_benchmarks.py --label baseline --repeat 3
+python scripts/run_fixed_size_benchmarks.py --baseline results/fixed_size/<baseline dir>
+python scripts/run_fixed_size_benchmarks.py --report-only <dir> [--baseline <dir>]
+```
+
+The runner uses the newest `build/*/benchmark/cucascade_fixed_size_benchmarks` unless `--exe` or
+`--build-dir` is given, writes `results/fixed_size/<timestamp>[-label]/` (raw JSON, logs, CSV,
+`report.md`), refuses to start on a busy machine (`--max-load`, `--allow-busy`), and with
+`--baseline` prints before/after columns.
+
+**Memory safety.** The budget for live plus reserved pinned bytes is `--budget-gib` (default
+2). The executable reads `MemAvailable` first and refuses a budget above 8 GiB or above a
+quarter of `MemAvailable`. Every upstream sits behind a recording adaptor that throws once it
+would hold more than the budget plus one slab (a CUDA pool upstream also gets `max_pool_size`);
+only one resource exists at a time; cells whose worst-case live blocks do not fit are skipped;
+never more threads than CPUs. Validation writes one pattern word per block.
+
+Sections (`--section=` comma list, or `all`):
+
+- `throughput` (Google Benchmark, one benchmark per cell): allocate/return pairs, a random live
+  set (1..64 blocks per allocation, seeded trace), producer/consumer (raw blocks released by one
+  thread and returned by another), and pairs under a reservation / a full reserve-allocate-
+  return-release cycle; threads {1, 2, 4, 8, 16, 20}, blocks per call {1, 8, 64}. Same harness
+  as the pinned allocator benchmarks (pinned threads, barrier start, untimed throughput windows,
+  random-gap latency sampling, harness floor, machine load per cell). After the timed windows a
+  contiguity pass reports the share of multi-block allocations whose blocks are address-adjacent
+  and the share that lie in one slab.
+- `growth`: the resource starts with one slab; half the threads grow live sets so that it must
+  grow repeatedly while the other half allocate and return in a loop. Every call is timed and
+  matched against the upstream allocations the adaptor recorded (with the thread that made
+  them): stalls of threads that were not growing, the share of each growth the other threads
+  spent blocked, and the bystanders' call rate while a growth is in progress.
+- `sparsity`: seeded fill / free 50, 75, 90 % / churn traces (1 and 8 threads); at checkpoints
+  the slabs held, slabs with no live block, the minimal number of slabs for the live blocks, an
+  occupancy histogram, bytes returned upstream automatically and by an explicit release call,
+  and contiguity of the allocations made.
+- `captest`: which exception type reaches the caller when the adaptor's cap or the upstream
+  pool's own limit binds.
+
 ## Adding New Benchmarks
 
 To add new benchmarks:

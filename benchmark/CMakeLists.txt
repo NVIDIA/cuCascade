@@ -56,6 +56,26 @@ target_link_libraries(
   cucascade_pinned_allocator_benchmarks
   PRIVATE cucascade benchmark::benchmark CUDA::cudart_static ${CMAKE_DL_LIBS})
 
+# fixed_size_host_memory_resource benchmarks (throughput/latency, growth under
+# load, slab sparsity), through its public API only. Core library only. Run them
+# through scripts/run_fixed_size_benchmarks.py.
+add_executable(
+  cucascade_fixed_size_benchmarks
+  ${CMAKE_CURRENT_SOURCE_DIR}/benchmark_fixed_size_host_memory_resource.cpp)
+
+target_include_directories(cucascade_fixed_size_benchmarks
+                           PRIVATE ${benchmark_SOURCE_DIR}/include)
+
+target_compile_options(
+  cucascade_fixed_size_benchmarks
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${CUCASCADE_CXX_WARNING_FLAGS};-Wno-null-dereference>
+    ${CUCASCADE_CUDA_WARNING_FLAGS})
+
+target_link_libraries(
+  cucascade_fixed_size_benchmarks PRIVATE cucascade benchmark::benchmark
+                                          CUDA::cudart_static)
+
 # The benchmarks exercise the cudf-backed representation converters, so they
 # require the cucascade-cudf library. Skip them when it is not built.
 if(NOT CUCASCADE_BUILD_CUDF)

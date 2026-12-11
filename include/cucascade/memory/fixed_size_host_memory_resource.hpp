@@ -32,13 +32,15 @@
 
 #include <cuda/memory_resource>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace cucascade {
@@ -51,14 +53,32 @@ namespace memory {
  * @brief A host memory resource that allocates fixed-size blocks using pinned host memory as
  * upstream.
  *
- * This memory resource pre-allocates a pool of fixed-size blocks from the pinned host memory
- * resource and manages them in a free list. Allocations are limited to the configured block size.
+ * Blocks come from slabs: one upstream allocation of @c pool_size blocks each.  "Slab" and
+ * "pool" mean the same thing (the constructor and the older getters say pool, the slab API says
+ * slab).  The resource pre-allocates @c initial_pools slabs and adds one slab at a time when an
+ * allocation finds no free block.  Allocations are a whole number of blocks.
  *
- * The pool is allocated as a single large allocation from the upstream resource and then split
- * into individual blocks for efficient memory management and reduced allocation overhead.
+ * The slabs are divided among shards (see the constructor's @c shards): each thread works on
+ * the shard of its thread index, which owns some slabs and holds a small byte credit, so threads
+ * on different shards share no lock and no counter in the common case.  A shard takes its
+ * leftmost free blocks first (lowest slab first, lowest addresses inside a slab), so its live
+ * blocks pack into its first slabs.  A shard that runs dry takes a completely free slab from the
+ * pool (initial slabs start there), then a completely free slab of another shard, then single
+ * blocks of another shard's slabs; a slab is added only when no free block is left anywhere.  A
+ * thread adding a slab (an upstream call that may pin memory for a long time) does not stall
+ * other threads' allocations and returns.  The blocks of one allocation are not necessarily
+ * adjacent: an allocation may be split over several slabs and over the gaps inside a slab.  A
+ * completely free slab can be given back upstream with release_free_slabs(), or automatically
+ * (see set_slab_release_policy(); off by default).
  *
- * When the pool is exhausted, it automatically expands by allocating additional blocks from
- * the upstream resource, making it suitable for workloads with varying memory requirements.
+ * Costs of the sharding: each shard packs only within its own slabs, so after churn somewhat
+ * more slabs are partly used than with one global leftmost order; with fewer slabs than busy
+ * shards, threads take blocks from other shards' slabs and contend on those shards' locks.
+ *
+ * Thread safety: every member function may be called concurrently from any thread, including
+ * the returns made by the destructors and members of @c multiple_blocks_allocation.  The
+ * destructor needs quiescence: no other call in flight and no allocation still live that will be
+ * returned later.
  *
  * Based on the implementation from:
  * https://github.com/felipeblazing/memory_spilling/blob/main/include/fixed_size_host_memory_resource.hpp
@@ -76,13 +96,72 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   /// chunked_reserved_area::create_uid() starts at 1.
   static constexpr std::size_t no_reservation_uuid = 0;
 
+ private:
+  /// Accounting of one reservation (defined in the implementation).
+  struct reservation_tracker;
+  /// The slabs, their shards and pool, the pointer lookup and the growth lock (implementation).
+  struct slab_index;
+  /// Slabs unmapped under the growth lock whose memory goes upstream after it is unlocked.
+  struct release_batch;
+  /// Holds the growth lock; on leaving runs a deferred automatic release (implementation).
+  class growth_section;
+  /// Marks a reclaim of the shards' byte credits in progress (implementation).
+  class drain_scope;
+
+  static constexpr std::size_t cache_line_bytes = 64;
+
+ public:
+  /**
+   * @brief When to give completely free slabs back upstream without being asked.
+   *
+   * Checked when a return makes a slab completely free: while the policy is on, such a slab
+   * leaves its shard for the shared pool at once, and pool slabs are released (rightmost first)
+   * while at least @c retain_free_bytes of free blocks would remain and more than @c min_slabs
+   * slabs are mapped.  (With the policy off, a completely free slab stays with its shard.)  The
+   * returning thread does the release if no other thread is growing or releasing; it never waits
+   * for one that is, which then does the release before it finishes. With an upstream that unpins
+   * on deallocation (e.g. numa_region_pinned_host_memory_resource) a release unpins the slab and a
+   * later growth pins it again; with a CUDA memory pool upstream (pinned_host_mempool_node_view)
+   * the memory stays pinned in the pool.
+   *
+   * While the policy is on, a return (an allocation's destructor, @c trim_to, return_blocks())
+   * may call the upstream resource's deallocate (e.g. @c cudaFreeAsync, @c cudaHostUnregister,
+   * @c munmap).  So such a return must not run inside a CUDA host callback
+   * (@c cudaLaunchHostFunc), where CUDA calls are not allowed, and a block must not be returned
+   * while GPU work may still use it: its slab can be given back upstream at once.  The same
+   * holds for release_free_slabs().
+   */
+  struct slab_release_policy {
+    bool enabled{false};  ///< Off by default: slabs are kept until destruction
+    /// Free bytes to keep when releasing; unset: one slab's bytes, so that allocating and
+    /// freeing across a slab boundary does not release and regrow a slab every time.
+    std::optional<std::size_t> retain_free_bytes{};
+    std::optional<std::size_t> min_slabs{};  ///< Slabs to keep mapped; unset: the initial pools
+  };
+
+  /// A snapshot of the slabs (counts may lag concurrent operations).
+  struct slab_stats {
+    std::size_t block_size{0};        ///< Bytes per block
+    std::size_t blocks_per_slab{0};   ///< Blocks per slab (the pool size)
+    std::size_t max_slabs{0};         ///< Slabs the index has room for
+    std::size_t mapped_slabs{0};      ///< Slabs currently held from upstream
+    std::size_t fully_free_slabs{0};  ///< Mapped slabs with no live block
+    std::size_t free_blocks{0};       ///< Free blocks over all mapped slabs
+    std::size_t slabs_grown{0};       ///< Slabs taken from upstream so far (initial ones included)
+    std::size_t slabs_released{0};    ///< Slabs given back upstream so far (destructor excluded)
+    std::size_t bytes_held{0};        ///< Bytes currently held from upstream
+    /// Entry i: mapped slabs with exactly i live blocks (blocks_per_slab + 1 entries).
+    std::vector<std::size_t> occupancy_histogram;
+  };
+
   struct chunked_reserved_area : public reserved_arena {
     explicit chunked_reserved_area(fixed_size_host_memory_resource& mr,
                                    std::size_t bytes,
                                    std::unique_ptr<event_notifier> notify_on_exit)
       : reserved_arena(static_cast<int64_t>(bytes), std::move(notify_on_exit)),
         _mr(&mr),
-        _uuid(create_uid())
+        _uuid(create_uid()),
+        _tracker(mr.make_reservation_tracker(*this))
     {
     }
 
@@ -104,8 +183,13 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
       return uid_counter.fetch_add(1) + 1;
     }
 
+    friend class fixed_size_host_memory_resource;
+
     fixed_size_host_memory_resource* _mr;
     const std::size_t _uuid;
+    /// The reservation's accounting, shared with the allocations made under it so that they can
+    /// settle without looking the reservation up (and after it is gone).
+    std::shared_ptr<reservation_tracker> _tracker;
   };
 
   /**
@@ -115,7 +199,7 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
     static std::unique_ptr<multiple_blocks_allocation> empty()
     {
       return std::unique_ptr<multiple_blocks_allocation>(
-        new multiple_blocks_allocation(nullptr, no_reservation_uuid));
+        new multiple_blocks_allocation(nullptr, nullptr));
     }
 
     /**
@@ -141,14 +225,14 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
           throw std::invalid_argument("need host reservation for allocation multiple blocks");
       }
       std::unique_ptr<multiple_blocks_allocation> allocation(new multiple_blocks_allocation(
-        std::addressof(m), arena != nullptr ? arena->uuid() : no_reservation_uuid));
+        std::addressof(m), arena != nullptr ? arena->_tracker : nullptr));
       allocation->_blocks = std::move(b);  // cannot throw
       return allocation;
     }
 
     ~multiple_blocks_allocation()
     {
-      if (_mr && !_blocks.empty()) { _mr->return_allocated_chunks(_blocks, _reserved_uuid); }
+      if (_mr && !_blocks.empty()) { _mr->return_allocated_chunks(_blocks, _tracker.get()); }
     }
 
     // Disable copy to prevent double deallocation
@@ -181,13 +265,13 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
     {
       std::vector<std::byte*> blocks;
       try {
-        blocks = _mr->allocate_multiple_blocks_internal(additional_bytes, _reserved_uuid);
+        blocks = _mr->allocate_multiple_blocks_internal(additional_bytes, _tracker.get());
         _blocks.insert(_blocks.end(), blocks.begin(), blocks.end());
         return true;
       } catch (const std::exception&) {
         // A failed insert leaves _blocks unchanged: give back what this call took, with its
         // byte and reservation accounting (nothing to give back if the allocation threw).
-        if (!blocks.empty()) { _mr->return_allocated_chunks(blocks, _reserved_uuid); }
+        if (!blocks.empty()) { _mr->return_allocated_chunks(blocks, _tracker.get()); }
         return false;
       }
     }
@@ -202,24 +286,24 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
       if (needed_blocks >= _blocks.size()) return;
       // Return the tail in place, then drop it; neither step allocates.
       _mr->return_allocated_chunks(std::span<std::byte* const>(_blocks).subspan(needed_blocks),
-                                   _reserved_uuid);
+                                   _tracker.get());
       _blocks.resize(needed_blocks);
     }
 
    private:
     multiple_blocks_allocation(fixed_size_host_memory_resource* m,
-                               std::size_t reservation_uuid) noexcept
-      : _mr(m), _block_size(m ? m->get_block_size() : 0), _reserved_uuid(reservation_uuid)
+                               std::shared_ptr<reservation_tracker> tracker) noexcept
+      : _mr(m), _block_size(m ? m->get_block_size() : 0), _tracker(std::move(tracker))
     {
     }
 
     std::vector<std::byte*> _blocks;
     fixed_size_host_memory_resource* _mr;
     std::size_t _block_size;
-    // The reservation it was allocated under, by uuid (no_reservation_uuid for none).  The
-    // reservation may be released before this allocation, and its address reused by a new one: a
-    // uuid is never reused.
-    std::size_t _reserved_uuid;
+    // The accounting of the reservation it was allocated under (null for none), held directly so
+    // that settling needs no lookup.  The reservation may be released before this allocation: the
+    // tracker then says so, and the blocks go back as unreserved.
+    std::shared_ptr<reservation_tracker> _tracker;
   };
 
   using fixed_multiple_blocks_allocation = std::unique_ptr<multiple_blocks_allocation>;
@@ -236,6 +320,29 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    * @param initial_pools Number of pools to pre-allocate
    * @param initial_pool_threads Threads that allocate the initial pools. Above 1, @p upstream_mr
    *        is called concurrently, so it must be thread-safe.
+   * @param shards Number of shards; 0 picks <tt>min(bit_ceil(hardware_concurrency), 64,
+   *        bit_floor(max_slabs))</tt> (see get_max_slabs()), so a small resource does not get
+   *        more shards than slabs.  An explicit value is kept; values above 1024 are treated as
+   *        1024.  A thread uses shard <tt>thread index % shards</tt>, its index being assigned
+   *        process-wide on first use and never reused.
+   *        Each shard keeps up to two credit chunks of bytes counted as allocated but not handed
+   *        out (a chunk is <tt>max(block_size, min(32 * block_size, 16 MiB))</tt>), so that its
+   *        allocations need not touch the shared byte counter; get_total_allocated_bytes() and
+   *        get_available_memory() leave the credits out, and an allocation or reservation that
+   *        would exceed the capacity or limit only because of credits takes them back first.
+   *        Spending credit is checked against the capacity (allocations) and the limit
+   *        (reservations) like any other charge, also when @p mem_limit exceeds @p capacity.
+   *        When <tt>min(capacity, mem_limit)</tt> is not larger than <tt>shards * 2</tt> chunks,
+   *        credits are never kept and every charge is exact.
+   *
+   * The slab index is sized here, for at most
+   * <tt>initial_pools + ceil(max(capacity, mem_limit) / (block_size * pool_size)) + 1</tt> slabs,
+   * clamped to 2^20 slabs; its memory (per slab: 64 bytes of state for up to 384 blocks per slab,
+   * 4 bytes for its owner, 40 bytes for the pointer lookup and its base; per shard one bit per
+   * slab and a 64-byte reader counter of the lookup) is allocated up front.  If the clamp applies
+   * (a capacity of more than 2^20 slabs, e.g. 64 KiB blocks, one per slab and 64 GiB or more),
+   * growth stops with rmm::out_of_memory at 2^20 slabs, below the capacity: choose a larger pool
+   * size for such capacities.
    */
   explicit fixed_size_host_memory_resource(int device_id,
                                            rmm::device_async_resource_ref upstream_mr,
@@ -244,7 +351,8 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
                                            std::size_t block_size    = default_block_size,
                                            std::size_t pool_size     = default_pool_size,
                                            std::size_t initial_pools = default_initial_number_pools,
-                                           std::size_t initial_pool_threads = 1);
+                                           std::size_t initial_pool_threads = 1,
+                                           std::size_t shards               = 0);
 
   // Disable copy and move
   fixed_size_host_memory_resource(const fixed_size_host_memory_resource&)            = delete;
@@ -257,10 +365,12 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    */
   ~fixed_size_host_memory_resource();
 
-  [[nodiscard]] std::size_t get_total_allocated_bytes() const noexcept
-  {
-    return _allocated_bytes.load();
-  }
+  /**
+   * @brief Bytes charged: live allocations beyond their reservations, plus the reservations.
+   *
+   * The shards' byte credits are not included.  Exact when no call is in flight.
+   */
+  [[nodiscard]] std::size_t get_total_allocated_bytes() const noexcept;
 
   /**
    * @brief return the total available memory in the memory resource
@@ -365,9 +475,54 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
 
   /**
    * @brief Gets the peak total allocated bytes across all streams.
+   *
+   * Exact while one thread uses the resource; with several, it may exceed the true peak by at
+   * most the byte credits other shards held at the time (see the constructor's @c shards).
+   *
    * @return The peak total allocated bytes
    */
   std::size_t get_peak_total_allocated_bytes() const;
+
+  /**
+   * @brief Give completely free slabs back upstream, rightmost first.
+   *
+   * Releases a slab only while at least @p keep_free_bytes of free blocks remain afterwards.
+   * Ignores the policy's @c min_slabs.  Waits for a concurrent growth or release to finish, but
+   * never for allocations or returns, which keep running.  The memory goes upstream after the
+   * growth lock is released, so growth by other threads does not wait for the upstream's
+   * deallocation.  Blocks must not be returned while GPU work may still use them, since their
+   * slab can go upstream here (see slab_release_policy).
+   *
+   * @param keep_free_bytes Free bytes to keep
+   * @return The bytes this call gave back upstream.  With the automatic policy on, a policy run
+   *         deferred to this call (it holds the growth lock) may release more, not counted here.
+   */
+  std::size_t release_free_slabs(std::size_t keep_free_bytes = 0);
+
+  /**
+   * @brief Set the automatic slab release policy (any thread, any time).
+   *
+   * Turning the policy on runs it once immediately, unless another thread is growing or releasing
+   * (which then runs it): completely free slabs may go back upstream synchronously, calling the
+   * upstream's deallocate (see slab_release_policy).  So, like a return with the policy on, it
+   * must not be called inside a CUDA host callback.
+   */
+  void set_slab_release_policy(slab_release_policy const& policy) noexcept;
+
+  /// The automatic slab release policy, with @c retain_free_bytes and @c min_slabs resolved.
+  [[nodiscard]] slab_release_policy get_slab_release_policy() const noexcept;
+
+  /// A snapshot of the slabs (allocates the histogram).
+  [[nodiscard]] slab_stats get_slab_stats() const;
+
+  /// Blocks per slab (the pool size).
+  [[nodiscard]] std::size_t get_blocks_per_slab() const noexcept { return _pool_size; }
+
+  /// Most slabs the resource can map at once (fixed at construction from capacity and limit).
+  [[nodiscard]] std::size_t get_max_slabs() const noexcept;
+
+  /// Number of shards (fixed at construction).
+  [[nodiscard]] std::size_t get_shard_count() const noexcept;
 
   void* allocate(::cuda::stream_ref stream,
                  std::size_t bytes,
@@ -419,12 +574,8 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   std::size_t do_reserve_upto(std::size_t bytes, std::size_t mem_limit);
 
  private:
-  /**
-   * @brief Expand the pool by allocating more blocks from upstream.
-   *
-   * Allocates a new chunk of blocks and adds them to the free list.
-   */
-  void expand_pool();
+  /// Create the accounting of a new reservation (called by its constructor).
+  std::shared_ptr<reservation_tracker> make_reservation_tracker(chunked_reserved_area& arena);
 
   /**
    * @brief Allocate @p n_pools pools from upstream on up to @p n_threads threads, for the
@@ -435,21 +586,6 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    * every pool allocated so far and rethrows.
    */
   void expand_pools_parallel(std::size_t n_pools, std::size_t n_threads);
-
-  /**
-   * @brief Make room in the bookkeeping for @p n_new_pools more pools.
-   *
-   * Called before their upstream memory is taken, so a failure here leaves nothing behind and
-   * add_pool() cannot fail afterwards.  Keeps the @c _free_blocks capacity invariant.
-   *
-   * @throws std::bad_alloc if the bookkeeping vectors cannot grow
-   * @throws std::length_error if the new capacity exceeds their maximum size
-   */
-  void reserve_for_pools(std::size_t n_new_pools);
-
-  /// Add one upstream allocation of @c _block_size * @c _pool_size bytes to the free list.
-  /// The room for it was made by reserve_for_pools().
-  void add_pool(void* large_allocation) noexcept;
 
   /**
    * @brief registers reservation with the memory resource
@@ -463,19 +599,95 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    */
   void release_reservation(chunked_reserved_area* res);
 
+  // Byte accounting (design comment, 6).  "Locked" members need the named shard's lock held.
+
+  /// The calling thread's shard.
+  [[nodiscard]] std::size_t own_shard() const noexcept;
+  /// Whether credits are being reclaimed or kept off (read under a shard lock).
+  [[nodiscard]] bool draining() const noexcept;
+  /// Sum of the shards' byte credits (lock-free).
+  [[nodiscard]] std::size_t credit_held() const noexcept;
+  /// Raise the peak to @p counter - @p own_credit (shard @p sid locked).
+  void note_peak(std::size_t sid, std::size_t counter, std::size_t own_credit) noexcept;
+  /// Subtract @p bytes from the counter; clears the sticky drain flag when far enough below
+  /// the bounds.  @return The counter after
+  std::size_t subtract_bytes(std::size_t bytes) noexcept;
+  /// Move every shard's credit back to the counter (no shard lock held).
+  void drain_credits() noexcept;
+
+  /// Charge @p bytes against the capacity through shard @p sid's credit (locked).
+  /// @return false if the capacity does not allow it (nothing changed)
+  bool charge_locked(std::size_t sid, std::size_t bytes) noexcept;
+  /// After charge_locked() failed and @p sid's lock was dropped: reclaim every credit and
+  /// charge again.  Returns with the lock held, or throws rmm::out_of_memory without it.
+  void charge_after_drain(std::size_t sid, std::size_t bytes);
+  /// Charge @p bytes (not an allocation's blocks: the part of a reserved one beyond its
+  /// reservation) through the calling thread's shard.  @throws rmm::out_of_memory
+  void charge_bytes(std::size_t bytes);
+  /// Charge an allocation of @p bytes (whole blocks) under @p tracker.
+  void charge(reservation_tracker& tracker, std::size_t bytes);
+  /// Reserve @p bytes against @p limit, using shard @p sid's credit first (locked).
+  bool reserve_locked(std::size_t sid, std::size_t bytes, std::size_t limit) noexcept;
+  /// Reserve up to @p bytes against @p limit, using shard @p sid's credit first (locked).
+  std::size_t reserve_upto_locked(std::size_t sid, std::size_t bytes, std::size_t limit) noexcept;
+  /// Credit @p bytes to shard @p sid (locked).
+  void credit_locked(std::size_t sid, std::size_t bytes) noexcept;
+  /// Credit @p bytes through the calling thread's shard.
+  void credit_bytes(std::size_t bytes) noexcept;
+  /// Credit @p bytes (whole blocks) given back under @p tracker (null: unreserved).
+  void credit(reservation_tracker* tracker, std::size_t bytes) noexcept;
+
+  // Blocks (design comment, 3 to 5).
+
+  /// Take @p n blocks for shard @p sid into @p out (which has room for them), growing if the
+  /// free ones are too few.  Entered with @p sid's lock held; leaves without it.  On a throw,
+  /// @p out holds the blocks taken so far.
+  void take_blocks(std::size_t sid, std::size_t n, std::vector<std::byte*>& out);
+  /// Take up to @p n blocks for shard @p sid: its own slabs, the pool, then other shards (no lock
+  /// held).  @return The number taken
+  std::size_t search_blocks(std::size_t sid, std::size_t n, std::vector<std::byte*>& out) noexcept;
+  /// Take up to @p n blocks from other shards for shard @p sid (no lock held).
+  std::size_t steal_blocks(std::size_t sid, std::size_t n, std::vector<std::byte*>& out) noexcept;
+  /// Take @p n blocks under the growth lock, adding slabs while none is free (no lock held).
+  void grow_blocks(std::size_t sid, std::size_t n, std::vector<std::byte*>& out);
+  /// Put @p blocks back, and credit @p bytes_to_credit to the shard of the last of them.
+  /// @return Whether a slab went to the pool for the automatic release policy.
+  bool give_back_blocks(std::span<std::byte* const> blocks, std::size_t bytes_to_credit) noexcept;
+
+  /// Apply the automatic release policy now if no growth or release is running, else leave it to
+  /// the thread that holds the growth lock (never waits).
+  void maybe_release_slabs() noexcept;
+
+  /// Hand the shards' completely free slabs to the pool, then unmap pool slabs, rightmost first,
+  /// while at least @p keep_free_bytes of free blocks remain and more than @p min_slabs slabs are
+  /// mapped; their memory goes into @p batch.  The growth lock is held.
+  /// @return Whether it stopped because @p batch is full (more slabs may be releasable)
+  bool release_slabs_locked(std::size_t keep_free_bytes,
+                            std::size_t min_slabs,
+                            release_batch& batch) noexcept;
+
+  /// release_slabs_locked() with the automatic policy's parameters, if the policy is on.
+  bool release_by_policy_locked(release_batch& batch) noexcept;
+
+  /// Give the memory of the slabs in @p batch back upstream and empty it (no lock held).
+  void deallocate_released(release_batch& batch) noexcept;
+
+  /// Leave a growth section: run a deferred automatic release, unlock, deallocate @p batch.
+  void leave_growth_section(std::unique_lock<std::mutex>& lock, release_batch& batch) noexcept;
+
   /**
-   * @brief Put allocated blocks back on the free list and credit their bytes.
+   * @brief Put allocated blocks back and credit their bytes.
    *
-   * Bytes still inside @p res stay charged to it; only the excess is credited back.
-   * Allocation-free: the free list already has room for every block (see @c _free_blocks).
+   * Bytes still inside the reservation stay charged to it; only the excess is credited back.
+   * Allocation-free; takes the owning shards' locks and the reservation's own lock, never the
+   * growth lock.
    *
    * @param chunks blocks allocated from this resource
-   * @param reservation_uuid uuid of the reservation they were allocated under, or
-   * no_reservation_uuid. A reservation released since then is no longer registered: the blocks go
-   * back as unreserved.
+   * @param tracker the accounting of the reservation they were allocated under, or null.  A
+   * reservation released since then (or one of another resource) credits everything back.
    */
   void return_allocated_chunks(std::span<std::byte* const> chunks,
-                               std::size_t reservation_uuid) noexcept;
+                               reservation_tracker* tracker) noexcept;
 
   /**
    * @brief Allocate multiple blocks to satisfy a large allocation request.
@@ -485,42 +697,58 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    * return_allocated_chunks() under the same reservation.
    *
    * @param total_bytes Total size in bytes to allocate across multiple blocks
-   * @param reservation_uuid uuid of the reservation to allocate from, or no_reservation_uuid
+   * @param tracker the accounting of the reservation to allocate from, or null
    * @return The allocated blocks
    * @throws rmm::out_of_memory if the request does not fit in the resource's capacity or the
    *         pool cannot supply the blocks
-   * @throws std::runtime_error if @p reservation_uuid is not a live reservation
+   * @throws std::runtime_error if @p tracker is not a live reservation of this resource
    * @throws std::bad_alloc if the bookkeeping cannot grow.  Whatever the upstream resource
    *         throws when a pool expansion fails propagates unchanged (e.g. rmm::bad_alloc).
    *         On any throw the blocks and accounting this call took are given back.
    */
   [[nodiscard]] std::vector<std::byte*> allocate_multiple_blocks_internal(
-    std::size_t total_bytes, std::size_t reservation_uuid);
+    std::size_t total_bytes, reservation_tracker* tracker);
 
+  /// allocate_multiple_blocks_internal() without its NVTX range (the callers have one).
+  [[nodiscard]] std::vector<std::byte*> allocate_blocks(std::size_t total_bytes,
+                                                        reservation_tracker* tracker);
+
+  // Read on every call, written only by the constructor.
   memory_space_id _space_id;
   std::size_t _memory_limit;
   std::size_t _memory_capacity;
   std::size_t _block_size;                      ///< Size of each block
   std::size_t _pool_size;                       ///< Number of blocks in pool
+  std::size_t _initial_pools;                   ///< Pools allocated by the constructor
   rmm::device_async_resource_ref _upstream_mr;  ///< Upstream memory resource
-  std::vector<void*> _allocated_blocks;         ///< All allocated blocks
-  /// Currently free blocks.  Invariant: `capacity() >= _allocated_blocks.size() * _pool_size`,
-  /// room for every block the resource owns, so returning blocks never allocates.
-  /// reserve_for_pools() keeps it before a pool's upstream memory is taken.
-  std::vector<void*> _free_blocks;
-  mutable std::mutex _mutex;
-  utils::atomic_bounded_counter<size_t> _allocated_bytes{0};
-  utils::atomic_peak_tracker<size_t> _peak_allocated_bytes{0};
+  std::unique_ptr<slab_index> _slabs;           ///< Slabs, shards, pool, growth lock
 
-  struct allocation_tracker {
-    explicit allocation_tracker(chunked_reserved_area* a) : arena(a) {}
+  /// Bytes charged plus the shards' credits.  Written when a shard's credit runs out or
+  /// overflows, and by reservations: alone on its cache line, so that those writes do not evict
+  /// the fields above from other threads' caches.
+  alignas(cache_line_bytes) utils::atomic_bounded_counter<size_t> _allocated_bytes{0};
+  /// Written only when the peak rises; off the counter's line.
+  alignas(cache_line_bytes) utils::atomic_peak_tracker<size_t> _peak_allocated_bytes{0};
+  /// Bit 0: credits are kept off (sticky until the counter falls well below the bounds, or for
+  /// good when the bounds leave no room for credits); above it, twice the number of credit
+  /// reclaims in progress.  Non-zero: no shard takes or keeps credit (design comment, 6).
+  alignas(cache_line_bytes) std::atomic<std::size_t> _drain_state{0};
 
-    chunked_reserved_area* const arena;  ///< alive while it is registered
-    std::atomic<int64_t> allocated_bytes{0};
-  };
+  // Automatic slab release policy (see slab_release_policy).  Off the lines above.
+  alignas(cache_line_bytes) std::atomic<bool> _release_enabled{false};
+  std::atomic<std::size_t> _release_retain_bytes{0};
+  std::atomic<std::size_t> _release_min_slabs{0};
+  /// Set by a return whose automatic release may not have run; cleared by a growth lock holder
+  /// that runs the policy (see the design comment, 8).  Off the line above, which every return
+  /// reads.
+  alignas(cache_line_bytes) std::atomic<bool> _release_pending{false};
+
+  /// Guards _active_reservations and the reservations' sizes (taken by reserve, release, grow,
+  /// shrink and the reservation getters; never by allocation or return).
+  mutable std::mutex _reservations_mutex;
   /// Live reservations by uuid.  Not by address: a released reservation's address can be reused by
   /// a new one.
-  std::unordered_map<std::size_t, allocation_tracker> _active_reservations;
+  std::unordered_map<std::size_t, std::shared_ptr<reservation_tracker>> _active_reservations;
 };
 
 using fixed_multiple_blocks_allocation =

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cucascade/cuda/stream.hpp>
+#include <cucascade/memory/common.hpp>
 #include <cucascade/memory/thread_numa.hpp>
 
 #include <cuda/memory_resource>
@@ -25,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <new>
 #include <string>
 #include <utility>
@@ -233,6 +235,121 @@ class pinned_host_mempool_resource {
 static_assert(::cuda::mr::resource_with<pinned_host_mempool_resource,
                                         ::cuda::mr::device_accessible,
                                         ::cuda::mr::host_accessible>);
+
+/**
+ * @brief The pool of one NUMA node of a @ref pinned_host_mempool_resource, as a resource.
+ *
+ * Allocates from @ref pinned_host_mempool_resource::pool_for_numa_node (the fallback pool if
+ * the node has none), whatever node the calling thread runs on, and never takes the
+ * @c malloc path: every allocation is pinned pool memory.  Meant as the upstream of a HOST
+ * space's @ref fixed_size_host_memory_resource, whose slabs then come from the space's own node
+ * and go back to the pool (which keeps them pinned) when the resource releases them.
+ *
+ * Differences from the pool resource itself, all for host consumers like that one:
+ * - The stream argument is ignored: @ref allocate and @ref deallocate use the calling thread's
+ *   per-thread default stream (@c cudaStreamPerThread).  The fixed-size resource passes the
+ *   legacy default stream, and an allocation or free on that stream would wait for (or act as a
+ *   barrier to) all work on every blocking stream of the device; the per-thread stream does not
+ *   wait for other streams' work, only for the legacy default stream's.
+ * - @ref allocate waits for that per-thread stream before returning, so the memory is ready for
+ *   host access on return (a pool allocation is otherwise only ready in stream order).
+ * - @ref deallocate does not order the free after any stream's work: the memory must be unused
+ *   by GPU work when it is deallocated (as for a synchronous resource).
+ * - An exhausted pool (@c cudaErrorMemoryAllocation, e.g. at @c max_pool_size) throws
+ *   @c rmm::out_of_memory, which callers of the fixed-size resource handle, instead of
+ *   @ref pinned_host_pool_exhausted.
+ *
+ * The view is cheap to copy; it shares or borrows the pool resource, which must outlive every
+ * allocation.
+ */
+class pinned_host_mempool_node_view {
+ public:
+  /// Borrow @p resource: it must outlive the view and all of its copies.
+  pinned_host_mempool_node_view(pinned_host_mempool_resource& resource, int numa_node) noexcept;
+
+  /// Share @p resource: the view and its copies keep it alive.
+  /// @throws std::invalid_argument if @p resource is null
+  pinned_host_mempool_node_view(std::shared_ptr<pinned_host_mempool_resource> resource,
+                                int numa_node);
+
+  /**
+   * @brief Allocate @p bytes from the node's pool on the calling thread's per-thread default
+   * stream and wait for that stream; the @p stream argument is ignored.
+   *
+   * The wait also covers work the calling thread queued earlier on its per-thread default stream,
+   * and, through that stream, the legacy default stream, whose work in turn waits for earlier work
+   * on the device's blocking streams; work on non-blocking streams is not waited for.
+   *
+   * @return nullptr when @p bytes is 0.
+   * @throws std::invalid_argument if @p alignment is not a power of two or exceeds
+   *         @ref pinned_host_mempool_resource::max_pool_alignment.
+   * @throws rmm::out_of_memory if the pool cannot supply the bytes.
+   * @throws rmm::bad_alloc on any other CUDA failure.
+   */
+  void* allocate(::cuda::stream_ref stream,
+                 std::size_t bytes,
+                 std::size_t alignment = alignof(std::max_align_t));
+
+  /// Free @p ptr back to its pool on the calling thread's per-thread default stream; the
+  /// @p stream argument is ignored, and no GPU work may still use the memory.
+  void deallocate(::cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment = alignof(std::max_align_t)) noexcept;
+
+  /// Allocate on the calling thread's per-thread default stream and wait for it.
+  void* allocate_sync(std::size_t bytes, std::size_t alignment = alignof(std::max_align_t));
+
+  /// Free memory that no stream is using any more.
+  void deallocate_sync(void* ptr,
+                       std::size_t bytes,
+                       std::size_t alignment = alignof(std::max_align_t)) noexcept;
+
+  /// The NUMA node this view allocates for, as given.
+  [[nodiscard]] int numa_node() const noexcept { return _numa_node; }
+
+  /// The pool allocations come from.
+  [[nodiscard]] cudaMemPool_t pool() const noexcept { return _pool; }
+
+  [[nodiscard]] bool operator==(pinned_host_mempool_node_view const& other) const noexcept
+  {
+    return _pool == other._pool;
+  }
+
+  friend void get_property(pinned_host_mempool_node_view const&,
+                           ::cuda::mr::device_accessible) noexcept
+  {
+  }
+  friend void get_property(pinned_host_mempool_node_view const&,
+                           ::cuda::mr::host_accessible) noexcept
+  {
+  }
+
+ private:
+  std::shared_ptr<pinned_host_mempool_resource> _resource;  ///< Owning or not
+  int _numa_node;
+  cudaMemPool_t _pool;
+};
+
+static_assert(::cuda::mr::resource_with<pinned_host_mempool_node_view,
+                                        ::cuda::mr::device_accessible,
+                                        ::cuda::mr::host_accessible>);
+
+/**
+ * @brief A host memory resource factory serving each HOST space from its node's pool of
+ * @p pools.
+ *
+ * For @c host_memory_space_config::mr_factory_fn or
+ * @c reservation_manager_configurator::set_host_memory_resource_factory: called with a space's
+ * NUMA node, it returns a @ref pinned_host_mempool_node_view of that node's pool (the fallback
+ * pool for a node without one, e.g. -1).  The views share @p pools, so it lives as long as any
+ * space made from it.  Not the default: spaces without a factory keep using
+ * @c make_default_host_memory_resource.
+ *
+ * @throws std::invalid_argument if @p pools is null
+ */
+[[nodiscard]] DeviceMemoryResourceFactoryFn make_pinned_host_mempool_node_view_factory(
+  std::shared_ptr<pinned_host_mempool_resource> pools);
 
 }  // namespace memory
 }  // namespace cucascade
