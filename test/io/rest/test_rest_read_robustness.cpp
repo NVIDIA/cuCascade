@@ -166,18 +166,6 @@ std::size_t range_first(std::string const& range)
   return std::stoull(range.substr(6, range.find('-', 6) - 6));
 }
 
-/// The worker drops a finished operation (and the pinned staging it holds) just after settling
-/// its credit, so a future can resolve a moment before its blocks are back: wait for them.
-std::size_t available_after_release(cucascade::memory::fixed_size_host_memory_resource const& mr,
-                                    std::size_t expected)
-{
-  auto const deadline = std::chrono::steady_clock::now() + 5s;
-  while (mr.get_available_memory() != expected && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(1ms);
-  }
-  return mr.get_available_memory();
-}
-
 bool has_cuda_device()
 {
   int count = 0;
@@ -457,141 +445,150 @@ TEST_CASE("rest data GET: a numeric Retry-After replaces the computed backoff",
   CHECK(elapsed < max_elapsed);
 }
 
-TEST_CASE("rest device reads park on exhausted pinned staging until this reactor returns it",
-          "[rest][e2e][staging][gpu]")
+TEST_CASE("rest device reads neither wait nor fail for pinned staging", "[rest][e2e][staging][gpu]")
 {
   if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
-  // Staging is taken per GET.  While GETs (or parked copies) of this reactor hold blocks, an
-  // exhausted pool parks the next GET until one of them returns its blocks; only when the reactor
-  // holds nothing (no block can come back from it) does a read fail with out_of_memory.
-  constexpr std::size_t block_size = 1UL << 20;
-  SECTION("segments that fit, a pool smaller than the demand in flight: the read completes")
+  // A worker keeps a staging floor per connection, taken when it starts.  A staged GET is given
+  // staging with its connection: all it asked for while the host resource has it, else at least
+  // the floor, and then it fetches what fits and the rest of its range follows as further GETs.
+  constexpr std::size_t mib = 1UL << 20;
+  SECTION("the host resource is exhausted: the read completes in floor-sized GETs")
   {
-    constexpr std::size_t capacity = 2UL << 20;  // two blocks for an 8 MiB read in 1 MiB GETs
+    constexpr std::size_t capacity = 8 * mib;
     cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
     cucascade::memory::fixed_size_host_memory_resource mr{
-      0, upstream, capacity, capacity, block_size, 4, 1};
-    auto payload = rest_test_payload(8UL << 20);
+      0, upstream, capacity, capacity, mib, 4, 1};
+    auto payload = rest_test_payload(8 * mib);
     range_fault_policy fault{};
-    fault.response_delay = 50ms;  // GETs are still in flight when the next one wants staging
+    fault.response_delay = 20ms;  // GETs overlap, so every connection wants staging at once
     loopback_range_server server(payload, fault);
-    auto cfg              = rest_contract_config();
-    cfg.max_connections   = 4;
-    cfg.min_segment_bytes = 1UL << 20;
-    cfg.max_segment_bytes = 1UL << 20;
-    auto fx               = make_ioctx(server, cfg, &mr);
-    rest_shutdown_guard cleanup{*fx.ioctx};
-    auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
-    rmm::cuda_stream stream;
-    rmm::device_buffer destination(payload.size(), stream);
-    auto read = fx.ioctx->device_read_async_io(*object,
-                                               0,
-                                               payload.size(),
-                                               static_cast<std::uint8_t*>(destination.data()),
-                                               ::cuda::stream_ref{stream.value()});
-    REQUIRE(std::move(read).get(30s) == payload.size());
-    require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
-                             payload);
-    auto const stats = fx.ioctx->reactor_stats();
-    CHECK(stats.staging_waits > 0);
-    CHECK(stats.failures == 0);
-    CHECK(server.get_count() == 8);
-    CHECK(available_after_release(mr, capacity) == capacity);
+    auto fx = make_ioctx(server, rest_contract_config(), &mr);  // four connections
+    {
+      rest_shutdown_guard cleanup{*fx.ioctx};
+      // The floor (1 MiB per connection) is held from the start...
+      REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
+                return s.staging_held_bytes == 4 * mib;
+              }).staging_held_bytes == 4 * mib);
+      // ...and another consumer takes everything else.
+      auto hog = mr.allocate_multiple_blocks(mr.get_available_memory());
+      REQUIRE(mr.get_available_memory() == 0);
+
+      auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
+      rmm::cuda_stream stream;
+      rmm::device_buffer destination(payload.size(), stream);
+      auto read = fx.ioctx->device_read_async_io(*object,
+                                                 0,
+                                                 payload.size(),
+                                                 static_cast<std::uint8_t*>(destination.data()),
+                                                 ::cuda::stream_ref{stream.value()});
+      REQUIRE(std::move(read).get(30s) == payload.size());
+      require_rest_bytes_equal(
+        rest_device_bytes(destination.data(), payload.size(), stream.value()), payload);
+      auto const stats =
+        wait_for_stats(*fx.ioctx, [](transport_stats const& s) { return s.gets >= 8; });
+      CHECK(stats.failures == 0);
+      CHECK(stats.gets == 8);  // two 4 MiB segments, each fetched 1 MiB at a time
+      CHECK(stats.staging_splits == 6);
+      CHECK(stats.staging_refill_failures >= 1);
+      CHECK(stats.staging_held_bytes == 4 * mib);
+      CHECK(server.get_count() == 8);
+    }
+    // The floor goes back with the worker.
+    CHECK(mr.get_available_memory() == capacity);
   }
-  SECTION("a park keeps the backlog queued and drains once the parked copy returns its block")
+  SECTION("a vectored read behind a held copy keeps going on the other connections")
   {
-    constexpr std::size_t capacity = 1UL << 20;  // one block
+    constexpr std::size_t capacity = 4 * mib;  // the floor of four connections and nothing more
     cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
     cucascade::memory::fixed_size_host_memory_resource mr{
-      0, upstream, capacity, capacity, block_size, 4, 1};
-    auto payload = rest_test_payload(16UL << 20);
+      0, upstream, capacity, capacity, mib, 4, 1};
+    auto payload = rest_test_payload(16 * mib);
     loopback_range_server server(payload);
-    auto cfg              = rest_contract_config();
-    cfg.min_segment_bytes = 1UL << 20;
-    cfg.max_segment_bytes = 1UL << 20;
-    auto fx               = make_ioctx(server, cfg, &mr);
-    rest_shutdown_guard cleanup{*fx.ioctx};
-    auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
-    rmm::cuda_stream stream;
-    rmm::device_buffer destination(payload.size(), stream);
-    // The first read's copy parks behind a held stream and keeps the only block.
-    auto* const hold = new std::chrono::milliseconds{1000ms};
-    REQUIRE(cudaLaunchHostFunc(
-              stream.value(),
-              [](void* arg) {
-                std::unique_ptr<std::chrono::milliseconds> const t{
-                  static_cast<std::chrono::milliseconds*>(arg)};
-                std::this_thread::sleep_for(*t);
-              },
-              hold) == cudaSuccess);
-    auto first = fx.ioctx->device_read_async_io(*object,
-                                                0,
-                                                1UL << 20,
-                                                static_cast<std::uint8_t*>(destination.data()),
-                                                ::cuda::stream_ref{stream.value()});
-    REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
-              return s.h2d_copies >= 1;
-            }).h2d_copies == 1);
-    std::vector<slice> slices;
-    for (std::size_t i = 0; i < 16; ++i) {
-      slices.push_back(
-        slice{i << 20, 1UL << 20, static_cast<std::uint8_t*>(destination.data()) + (i << 20)});
+    auto fx = make_ioctx(server, rest_contract_config(), &mr);
+    {
+      rest_shutdown_guard cleanup{*fx.ioctx};
+      auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
+      rmm::cuda_stream stream;
+      rmm::cuda_stream held;
+      rmm::device_buffer destination(payload.size(), stream);
+      auto* const dst = static_cast<std::uint8_t*>(destination.data());
+      // The first read's copy waits behind a held stream and keeps its staging and connection.
+      auto* const hold = new std::chrono::milliseconds{1000ms};
+      REQUIRE(cudaLaunchHostFunc(
+                held.value(),
+                [](void* arg) {
+                  std::unique_ptr<std::chrono::milliseconds> const t{
+                    static_cast<std::chrono::milliseconds*>(arg)};
+                  std::this_thread::sleep_for(*t);
+                },
+                hold) == cudaSuccess);
+      auto first =
+        fx.ioctx->device_read_async_io(*object, 0, mib, dst, ::cuda::stream_ref{held.value()});
+      REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
+                return s.h2d_copies >= 1;
+              }).h2d_copies == 1);
+      std::vector<slice> slices;
+      for (std::size_t i = 1; i < 16; ++i) {
+        slices.push_back(slice{i * mib, mib, dst + i * mib});
+      }
+      auto const started = std::chrono::steady_clock::now();
+      auto rest =
+        fx.ioctx->device_readv_async_io(*object, slices, ::cuda::stream_ref{stream.value()});
+      // Nothing of it waits for the held copy's staging.
+      REQUIRE(std::move(rest).get(30s) == 15 * mib);
+      CHECK(std::chrono::steady_clock::now() - started < 900ms);
+      REQUIRE(std::move(first).get(30s) == mib);
+      REQUIRE(cudaStreamSynchronize(held.value()) == cudaSuccess);
+      require_rest_bytes_equal(
+        rest_device_bytes(destination.data(), payload.size(), stream.value()), payload);
+      CHECK(fx.ioctx->reactor_stats().failures == 0);
     }
-    auto rest =
-      fx.ioctx->device_readv_async_io(*object, slices, ::cuda::stream_ref{stream.value()});
-    std::this_thread::sleep_for(300ms);  // the first slice parks; the rest must stay queued
-    CHECK(fx.ioctx->queued(0) >= (8UL << 20));
-    REQUIRE(std::move(first).get(30s) == (1UL << 20));
-    REQUIRE(std::move(rest).get(30s) == payload.size());
-    require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
-                             payload);
-    auto const stats = fx.ioctx->reactor_stats();
-    CHECK(stats.staging_waits >= 1);
-    CHECK(stats.failures == 0);
+    CHECK(mr.get_available_memory() == capacity);
   }
-  SECTION("a GET larger than the whole pool fails when the reactor holds no staging")
+  SECTION("a read larger than the whole host resource completes")
   {
-    constexpr std::size_t capacity = 1UL << 20;
+    // 1 MiB in 256 KiB blocks: the floor of one connection.  The worker runs on that one.
+    constexpr std::size_t capacity = mib;
     cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
     cucascade::memory::fixed_size_host_memory_resource mr{
       0, upstream, capacity, capacity, 256UL << 10, 4, 1};
-    auto payload = rest_test_payload(4UL << 20);
+    auto payload = rest_test_payload(4 * mib);
     loopback_range_server server(payload);
     auto fx = make_ioctx(server, rest_contract_config(), &mr);
-    rest_shutdown_guard cleanup{*fx.ioctx};
-    auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
-    rmm::cuda_stream stream;
-    rmm::device_buffer destination(payload.size(), stream);
-    auto too_big = fx.ioctx->device_read_async_io(*object,
-                                                  0,
-                                                  payload.size(),
-                                                  static_cast<std::uint8_t*>(destination.data()),
-                                                  ::cuda::stream_ref{stream.value()});
-    CHECK_THROWS_AS(std::move(too_big).get(10s), rmm::out_of_memory);
-    CHECK(server.get_count() == 0);
-    CHECK(available_after_release(mr, capacity) == capacity);
-    // The reactor stays usable: a read that fits is staged and lands.
-    constexpr std::size_t fits = 512UL << 10;
-    auto ok                    = fx.ioctx->device_read_async_io(*object,
-                                             8192,
-                                             fits,
-                                             static_cast<std::uint8_t*>(destination.data()),
-                                             ::cuda::stream_ref{stream.value()});
-    REQUIRE(std::move(ok).get(10s) == fits);
-    require_rest_bytes_equal(rest_device_bytes(destination.data(), fits, stream.value()),
-                             {payload.data() + 8192, fits});
+    {
+      rest_shutdown_guard cleanup{*fx.ioctx};
+      auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
+      rmm::cuda_stream stream;
+      rmm::device_buffer destination(payload.size(), stream);
+      auto read = fx.ioctx->device_read_async_io(*object,
+                                                 0,
+                                                 payload.size(),
+                                                 static_cast<std::uint8_t*>(destination.data()),
+                                                 ::cuda::stream_ref{stream.value()});
+      REQUIRE(std::move(read).get(30s) == payload.size());
+      require_rest_bytes_equal(
+        rest_device_bytes(destination.data(), payload.size(), stream.value()), payload);
+      auto const stats =
+        wait_for_stats(*fx.ioctx, [](transport_stats const& s) { return s.gets >= 4; });
+      CHECK(stats.failures == 0);
+      CHECK(stats.gets == 4);
+      CHECK(stats.staging_splits == 3);
+      CHECK(stats.max_inflight == 1);
+      CHECK(server.get_count() == 4);
+    }
+    CHECK(mr.get_available_memory() == capacity);
   }
 }
 
-TEST_CASE("rest device reads: a parked read does not strand a staged retry behind it",
+TEST_CASE("rest device reads: a retry gives its staging back for the backoff",
           "[rest][e2e][staging][gpu]")
 {
   if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
-  // Two 1 MiB staging blocks.  R holds one through a delayed 503 (Retry-After: 0, so its retry is
-  // ready in the pass that sees it), C holds the other in a parked copy, and W (one 2 MiB GET)
-  // parks on both.  C's copy ends unobserved (a long copy poll interval) before R's 503 arrives,
-  // so one pass both returns C's block and makes R ready: W, re-queued ahead of R, parks again on
-  // the block R holds.  R must still start; nothing else is left to wake the worker.
+  // Two connections over two 1 MiB blocks: their floor and nothing more.  R's GET answers 503
+  // after a second, C's copy waits 300 ms behind a held stream, and W wants two blocks.  The
+  // copy may not leave its connection (hold_slot_during_copy is off, but nothing could cover
+  // that connection's floor again), so W starts when the copy lands, on one block, and fetches
+  // its second MiB as a further GET.  R's retry takes its staging again when it runs.
   constexpr std::size_t block_size = 1UL << 20;
   constexpr std::size_t capacity   = 2 * block_size;
   cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
@@ -607,60 +604,107 @@ TEST_CASE("rest device reads: a parked read does not strand a staged retry behin
   cfg.max_retry_attempts      = 3;
   cfg.honor_retry_after       = true;
   cfg.hold_slot_during_copy   = false;
-  cfg.copy_poll_interval      = 2s;
   cfg.stall_speed_limit_bytes = 0;
   cfg.min_segment_bytes       = block_size;
   cfg.max_segment_bytes       = 2 * block_size;
   auto fx                     = make_ioctx(server, cfg, &mr);
-  rest_shutdown_guard cleanup{*fx.ioctx};
-  auto retry = fx.ioctx->open_io_object("s3://staging-bucket/retry.bin", payload.size());
-  auto copy  = fx.ioctx->open_io_object("s3://staging-bucket/copy.bin", payload.size());
-  auto wide  = fx.ioctx->open_io_object("s3://staging-bucket/wide.bin", payload.size());
-  rmm::cuda_stream stream;
-  rmm::cuda_stream held;
-  rmm::device_buffer destination(payload.size(), stream);
-  auto* const dst = static_cast<std::uint8_t*>(destination.data());
+  {
+    rest_shutdown_guard cleanup{*fx.ioctx};
+    auto retry = fx.ioctx->open_io_object("s3://staging-bucket/retry.bin", payload.size());
+    auto copy  = fx.ioctx->open_io_object("s3://staging-bucket/copy.bin", payload.size());
+    auto wide  = fx.ioctx->open_io_object("s3://staging-bucket/wide.bin", payload.size());
+    rmm::cuda_stream stream;
+    rmm::cuda_stream held;
+    rmm::device_buffer destination(payload.size(), stream);
+    auto* const dst = static_cast<std::uint8_t*>(destination.data());
 
-  auto r =
-    fx.ioctx->device_read_async_io(*retry, 0, block_size, dst, ::cuda::stream_ref{stream.value()});
-  auto const deadline = std::chrono::steady_clock::now() + 5s;
-  while (server.get_count("retry.bin") == 0 && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(1ms);
+    auto r = fx.ioctx->device_read_async_io(
+      *retry, 0, block_size, dst, ::cuda::stream_ref{stream.value()});
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    while (server.get_count("retry.bin") == 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(server.get_count("retry.bin") == 1);
+
+    auto* const hold = new std::chrono::milliseconds{300ms};
+    REQUIRE(cudaLaunchHostFunc(
+              held.value(),
+              [](void* arg) {
+                std::unique_ptr<std::chrono::milliseconds> const t{
+                  static_cast<std::chrono::milliseconds*>(arg)};
+                std::this_thread::sleep_for(*t);
+              },
+              hold) == cudaSuccess);
+    auto c = fx.ioctx->device_read_async_io(
+      *copy, block_size, block_size, dst + block_size, ::cuda::stream_ref{held.value()});
+    REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
+              return s.h2d_copies >= 1;
+            }).h2d_copies == 1);
+
+    auto w = fx.ioctx->device_read_async_io(*wide,
+                                            2 * block_size,
+                                            2 * block_size,
+                                            dst + 2 * block_size,
+                                            ::cuda::stream_ref{stream.value()});
+
+    CHECK(std::move(r).get(20s) == block_size);
+    CHECK(std::move(c).get(20s) == block_size);
+    CHECK(std::move(w).get(20s) == 2 * block_size);
+    REQUIRE(cudaStreamSynchronize(held.value()) == cudaSuccess);
+    require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
+                             payload);
+    CHECK(server.get_count("retry.bin") == 2);
+    CHECK(server.get_count("wide.bin") == 2);
+    auto const stats = fx.ioctx->reactor_stats();
+    CHECK(stats.failures == 0);
+    CHECK(stats.staging_splits == 1);
   }
-  REQUIRE(server.get_count("retry.bin") == 1);
+  CHECK(mr.get_available_memory() == capacity);
+}
 
-  auto* const hold = new std::chrono::milliseconds{300ms};
-  REQUIRE(cudaLaunchHostFunc(
-            held.value(),
-            [](void* arg) {
-              std::unique_ptr<std::chrono::milliseconds> const t{
-                static_cast<std::chrono::milliseconds*>(arg)};
-              std::this_thread::sleep_for(*t);
-            },
-            hold) == cudaSuccess);
-  auto c = fx.ioctx->device_read_async_io(
-    *copy, block_size, block_size, dst + block_size, ::cuda::stream_ref{held.value()});
-  REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
-            return s.h2d_copies >= 1;
-          }).h2d_copies == 1);
-
-  auto w = fx.ioctx->device_read_async_io(*wide,
-                                          2 * block_size,
-                                          2 * block_size,
-                                          dst + 2 * block_size,
-                                          ::cuda::stream_ref{stream.value()});
-  REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
-            return s.staging_waits >= 1;
-          }).staging_waits >= 1);
-
-  CHECK(std::move(r).get(20s) == block_size);
-  CHECK(std::move(c).get(20s) == block_size);
-  CHECK(std::move(w).get(20s) == 2 * block_size);
-  require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
-                           payload);
-  CHECK(server.get_count("retry.bin") == 2);
-  CHECK(fx.ioctx->reactor_stats().failures == 0);
-  CHECK(available_after_release(mr, capacity) == capacity);
+TEST_CASE("rest reactors return pinned staging when idle and on request",
+          "[rest][e2e][staging][gpu]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+  constexpr std::size_t mib      = 1UL << 20;
+  constexpr std::size_t capacity = 128 * mib;
+  cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
+  cucascade::memory::fixed_size_host_memory_resource mr{
+    0, upstream, capacity, capacity, mib, 16, 1};
+  auto payload = rest_test_payload(32 * mib);
+  loopback_range_server server(payload);
+  auto fx = make_ioctx(server, rest_contract_config(), &mr);  // four connections
+  {
+    rest_shutdown_guard cleanup{*fx.ioctx};
+    auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
+    rmm::cuda_stream stream;
+    rmm::device_buffer destination(payload.size(), stream);
+    auto read = fx.ioctx->device_read_async_io(*object,
+                                               0,
+                                               payload.size(),
+                                               static_cast<std::uint8_t*>(destination.data()),
+                                               ::cuda::stream_ref{stream.value()});
+    REQUIRE(std::move(read).get(30s) == payload.size());
+    require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
+                             payload);
+    // Plenty of memory: whole segments, no shortened GET.  What the worker grew above
+    // min_segment_bytes per connection goes back once it has idled...
+    auto stats = wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
+      return s.gets >= 1 && s.staging_held_bytes == 16 * mib;
+    });
+    CHECK(stats.staging_held_bytes == 16 * mib);
+    CHECK(stats.staging_splits == 0);
+    CHECK(stats.staging_refills >= 1);
+    CHECK(stats.failures == 0);
+    CHECK(mr.get_available_memory() == capacity - 16 * mib);
+    // ...and the rest, down to the floor, when the host asks for it.
+    fx.ioctx->trim_staging();
+    stats = wait_for_stats(
+      *fx.ioctx, [](transport_stats const& s) { return s.staging_held_bytes == 4 * mib; });
+    CHECK(stats.staging_held_bytes == 4 * mib);
+    CHECK(mr.get_available_memory() == capacity - 4 * mib);
+  }
+  CHECK(mr.get_available_memory() == capacity);
 }
 
 TEST_CASE("rest demand reads alternate with a stream of metadata calls on one connection",
@@ -1025,7 +1069,9 @@ TEST_CASE("rest device reads land on every GPU", "[rest][e2e][gpu][multi_gpu][mu
     REQUIRE(cudaStreamDestroy(streams[i]) == cudaSuccess);
   }
   REQUIRE(cudaSetDevice(previous) == cudaSuccess);
-  CHECK(available_after_release(mr, capacity) == capacity);
+  // The workers keep their staging until they stop; then all of it is back.
+  fx.ioctx->shutdown();
+  CHECK(mr.get_available_memory() == capacity);
 }
 
 namespace {

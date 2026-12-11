@@ -145,6 +145,20 @@ struct config {
   std::size_t min_segment_bytes{4UL << 20};
   std::size_t max_segment_bytes{16UL << 20};
 
+  // -- pinned staging of device reads ------------------------------------------
+
+  /// Pinned staging each reactor keeps per connection, taken from the host resource when the
+  /// worker starts and never returned (rounded up to whole blocks; @c max_connections of them
+  /// per reactor).  A staged GET that gets a connection always gets this much, so staging can
+  /// neither stall a reactor nor fail a request.  Above it a reactor grows its staging on demand
+  /// to @c min_segment_bytes per connection, which it keeps, and to at most
+  /// @c max_segment_bytes per connection.  What it holds above @c min_segment_bytes goes back
+  /// when the host resource refuses staging to another reactor of the pool (what it has free),
+  /// when it has not needed that much for about a second, when it idles, or on
+  /// @c rest_ioctx::trim_staging.  A GET given less staging than
+  /// its segment fetches what fits and the rest of the range follows as a further GET.
+  std::size_t staging_floor_bytes{1UL << 20};
+
   // -- transport ---------------------------------------------------------------
 
   /// Bytes per receive: header / scratch buffer of a connection and the cap of one direct

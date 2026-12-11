@@ -52,6 +52,7 @@ void config::validate() const
   if (max_segment_bytes < min_segment_bytes) {
     invalid("max_segment_bytes", "must be >= min_segment_bytes");
   }
+  if (staging_floor_bytes == 0) { invalid("staging_floor_bytes", "must be > 0"); }
   if (receive_buffer_bytes < 16 * kib || receive_buffer_bytes > 4 * mib) {
     invalid("receive_buffer_bytes", "must be in [16 KiB, 4 MiB]");
   }

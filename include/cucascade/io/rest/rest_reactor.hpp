@@ -287,9 +287,12 @@ struct transport_stats {
   std::uint64_t stale_retries{0};     ///< free retries after a pooled connection died
   std::uint64_t failures{0};          ///< operations that failed terminally
   std::uint64_t h2d_copies{0};        ///< staged host-to-device copies
-  std::uint64_t staging_waits{0};     ///< operations parked until staging blocks returned
-  std::uint64_t passes{0};            ///< worker loop iterations
-  std::uint64_t waits{0};             ///< blocking waits
+  std::uint64_t staging_splits{0};    ///< staged GETs shortened to the staging they were given
+  std::uint64_t staging_refills{0};   ///< times the staging arenas grew from the host resource
+  std::uint64_t staging_refill_failures{0};  ///< growth requests the host resource refused
+  std::uint64_t staging_held_bytes{0};       ///< pinned staging the arenas hold right now
+  std::uint64_t passes{0};                   ///< worker loop iterations
+  std::uint64_t waits{0};                    ///< blocking waits
   std::uint64_t max_inflight{0};
   std::uint64_t established{0};  ///< connected connections right now
   std::uint64_t responses_2xx{0};
@@ -336,9 +339,11 @@ struct transport_stats {
  * Owns one worker thread driving one io_uring HTTP/1.1 transport (up to
  * @c config::max_connections keep-alive connections; kTLS when the kernel accepts the keys,
  * the user-space TLS record layer otherwise), a two-tier MPSC request queue (demand before
- * prefetch), a control-plane queue (HEAD, footer probe, LIST, warm-up), dynamic CuCascade
- * staging for device reads, and a retry heap.  Physical GETs are sized from the backlog
- * (adaptive segment planner).  Models the reactor concept consumed by
+ * prefetch), a control-plane queue (HEAD, footer probe, LIST, warm-up), a private arena of
+ * pinned staging for device reads (a floor per connection, kept from start, so a staged GET
+ * never waits or fails for staging; see @c config::staging_floor_bytes), and a retry heap.
+ * Physical GETs are sized from the backlog (adaptive segment planner) and shortened to the
+ * staging they are given.  Models the reactor concept consumed by
  * @c templated_ioctx.  Every attempt is authorized afresh through the context's
  * @c request_authorizer.  Blocking control-plane calls run on the worker's connections while
  * it runs, else on a private transport on a short-lived helper thread (never the caller's).
@@ -389,10 +394,20 @@ class rest_reactor {
     /// the TLS provider.  Built on first call; thread-safe.
     [[nodiscard]] detail::shared_services& services() const;
 
+    /// Counts the times a reactor sharing this context was refused pinned staging by the host
+    /// resource (internal).  The reactors watch it: when one is refused, the others return the
+    /// staging they have free above @c min_segment_bytes per connection, so memory one reactor
+    /// is not using reaches the one that is short.
+    [[nodiscard]] std::atomic<std::uint64_t>& staging_pressure() const noexcept
+    {
+      return _staging_pressure;
+    }
+
    private:
     config _config;
     std::shared_ptr<request_authorizer> _authorizer;
     cucascade::memory::fixed_size_host_memory_resource* _host_mr{nullptr};
+    mutable std::atomic<std::uint64_t> _staging_pressure{0};
     mutable std::mutex _services_mutex;
     mutable std::shared_ptr<detail::shared_services> _services;
   };
@@ -486,6 +501,11 @@ class rest_reactor {
   /// responses are discarded and failures are logged at debug only; a second call before the
   /// first is serviced replaces the target.  Rate limiting is @c rest_ioctx::warmup's job.
   void warmup(std::string bucket);
+
+  /// Ask the worker to give its pinned staging back to the host resource, down to the floor it
+  /// keeps per connection (@c config::staging_floor_bytes), and to hold off growing it again
+  /// for a moment.  Thread-safe and non-blocking; staging in use goes back as its GETs finish.
+  void trim_staging() noexcept;
 
   /// Blocking HEAD to discover an object's size and ETag.  Used by the ioctx to
   /// build an @c rest_io_object.  @p bucket / @p key identify the object.  Bounded by

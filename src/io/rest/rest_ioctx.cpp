@@ -614,6 +614,13 @@ void rest_ioctx::warmup(std::string_view bucket_url) noexcept
   }
 }
 
+void rest_ioctx::trim_staging() noexcept
+{
+  for (auto& reactor : _reactors) {
+    if (reactor) { reactor->trim_staging(); }
+  }
+}
+
 std::shared_ptr<io_object> rest_ioctx::create_footer_probe_object(std::string path)
 {
   auto parsed = cucascade::io::parse(path);

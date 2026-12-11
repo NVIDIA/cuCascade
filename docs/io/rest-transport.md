@@ -128,13 +128,33 @@ for a whole-object range ("server ignored Range" otherwise, final); short reads,
 failures and HTTP 408/429/500/502/503/504 retry with exponential backoff and jitter or a numeric
 Retry-After, up to `max_retry_attempts`; 403 re-signs up to `max_auth_retry_attempts` attempts;
 412 or a different ETag on a conditional read is `object_changed_error`. Device destinations
-stage through the context's host memory resource in fixed-size blocks, copied per block on the
+stage through pinned blocks of the context's host memory resource, copied per block on the
 slice's stream (`cudaStreamLegacy` when the handle is null) with the destination device
-current; the slot is held until the copy lands (`hold_slot_during_copy`). Staging exhaustion
-parks the operation while operations of the reactor still hold blocks (GETs in flight, retries,
-parked copies), and fails it with `rmm::out_of_memory` otherwise. Later operations that need
-staging queue behind a parked one (FIFO) and no fresh read is expanded meanwhile, but ready work
-that already holds its staging (a retry) keeps starting. Control-plane jobs go ahead of fresh
+current; the slot is held until the copy lands (`hold_slot_during_copy`).
+
+Staging comes from a per-worker `staging_arena` (`src/io/rest/staging_arena.hpp`), a cache of
+whole blocks in front of the host resource that only its worker touches (no lock, no atomic and
+no heap allocation to take or return a lease). Per connection it keeps a floor
+(`staging_floor_bytes`, 1 MiB), taken when the worker starts and never returned; grows on demand
+to `min_segment_bytes`, which it keeps; and holds at most `max_segment_bytes`, returning what is
+above `min_segment_bytes` when another reactor is short (below), when it has not needed that
+much over the last two 500 ms windows, when the worker has been idle for 200 ms, or on
+`rest_ioctx::trim_staging()` (which goes down to the floor). Arenas do not hand blocks to each
+other; they share through the host resource. A reactor whose growth is refused bumps a counter
+in the shared `reactor_context`, and every other reactor of the pool, at its next lease or loop
+pass, returns the blocks it has free above `min_segment_bytes` (not those in use, and it keeps
+growing when it needs to), so memory one reactor is not using reaches the one that is short. A GET is given
+its staging together with its connection, so it always gets at least the floor. When it gets
+less than its segment it fetches what fits and the rest of its range is queued as the next GET
+(`staging_splits`): staging never stalls a reactor and never fails a request. While the host
+resource is short a worker stops asking it (backoff, 2 to 64 ms) and shares what it holds
+evenly between its connections. A retried GET returns its staging for the backoff and takes it
+again when it runs. With `hold_slot_during_copy` off, a copy leaves its connection only when
+the arena can cover that connection's floor again. A host resource that cannot cover the floor
+of every connection at start runs the worker on the connections it covers (an error is logged);
+one that cannot cover a single connection keeps the worker from starting.
+
+Control-plane jobs go ahead of fresh
 reads, but while reads wait they hold at most half of the connections and take at most that many
 free slots in a row (on one connection the two alternate). Work queued during a loop pass (a
 retry due now, a control job, a request that arrived meanwhile) starts in the same pass; the

@@ -177,6 +177,13 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   /// for back-to-back queries and self-correcting for spaced-out ones.
   void warmup(std::string_view bucket_url) noexcept override;
 
+  /// Give the reactors' pinned staging back to the host resource, down to the floor each keeps
+  /// per connection (@c config::staging_floor_bytes).  For a host that needs the memory
+  /// elsewhere: the reactors also return what they hold above @c min_segment_bytes per
+  /// connection on their own, when the resource refuses them more or when they idle.
+  /// Thread-safe and non-blocking; staging in use goes back as its GETs finish.
+  void trim_staging() noexcept;
+
   // -- Writes: not yet implemented ------------------------------------------
   //
   // REST writes (S3 PUT / multipart upload) are not implemented yet.  Every

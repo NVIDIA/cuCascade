@@ -76,6 +76,28 @@ target_link_libraries(
   cucascade_fixed_size_benchmarks PRIVATE cucascade benchmark::benchmark
                                           CUDA::cudart_static)
 
+# Staging of the REST reactors' device reads: the per-worker staging_arena
+# against per-GET allocation from fixed_size_host_memory_resource. It includes a
+# src-private header of the io library; no GPU and no cudf.
+if(CUCASCADE_BUILD_IO)
+  add_executable(cucascade_staging_arena_benchmarks
+                 ${CMAKE_CURRENT_SOURCE_DIR}/benchmark_rest_staging_arena.cpp)
+
+  target_include_directories(
+    cucascade_staging_arena_benchmarks PRIVATE ${benchmark_SOURCE_DIR}/include
+                                               ${PROJECT_SOURCE_DIR}/src)
+
+  target_compile_options(
+    cucascade_staging_arena_benchmarks
+    PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:${CUCASCADE_CXX_WARNING_FLAGS};-Wno-null-dereference>
+      ${CUCASCADE_CUDA_WARNING_FLAGS})
+
+  target_link_libraries(
+    cucascade_staging_arena_benchmarks
+    PRIVATE cucascade_io benchmark::benchmark CUDA::cudart_static)
+endif()
+
 # The benchmarks exercise the cudf-backed representation converters, so they
 # require the cucascade-cudf library. Skip them when it is not built.
 if(NOT CUCASCADE_BUILD_CUDF)

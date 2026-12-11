@@ -261,6 +261,25 @@ Sections (`--section=` comma list, or `all`):
 - `captest`: which exception type reaches the caller when the adaptor's cap or the upstream
   pool's own limit binds.
 
+## REST Staging Arena Benchmark
+
+`cucascade_staging_arena_benchmarks` (`benchmark_rest_staging_arena.cpp`, built with
+`CUCASCADE_BUILD_IO`; no GPU, no cudf) compares the two ways a REST reactor can stage a device
+read: the per-worker `staging_arena` (`src/io/rest/staging_arena.hpp`) and one
+`fixed_size_host_memory_resource::allocate_multiple_blocks` call per GET. Each benchmark thread
+stands for one worker with 64 connections; per iteration it frees the staging of its oldest GET
+and takes staging for a new one. `blocks` is the GET size in blocks (4 and 16), `memory` the
+regime: 0 = capacity twice the demand, 1 = half the demand, 2 = another consumer holds
+everything. `failed` (direct) is the share of calls that got no staging; `short` and `granted`
+(arena) are the share of leases smaller than asked and the mean blocks per lease. The blocks
+are untouched malloc memory, so only the allocators' own work is measured. With several
+threads, read the CPU column: it is the cost of one call on its thread.
+
+```bash
+./build/release/benchmark/cucascade_staging_arena_benchmarks
+./build/release/benchmark/cucascade_staging_arena_benchmarks --benchmark_filter='memory:2'
+```
+
 ## Adding New Benchmarks
 
 To add new benchmarks:

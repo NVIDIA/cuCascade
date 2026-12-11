@@ -31,6 +31,7 @@
 #include "io/rest/reactor_placement.hpp"
 #include "io/rest/reactor_test_hooks.hpp"
 #include "io/rest/shared_services.hpp"
+#include "io/rest/staging_arena.hpp"
 
 #include <cucascade/cuda/event.hpp>
 #include <cucascade/error.hpp>
@@ -80,6 +81,9 @@
 namespace cucascade::io::rest {
 
 using clock_type = std::chrono::steady_clock;
+
+/// How long a worker stays idle before its staging arena returns what it holds above its keep.
+constexpr std::chrono::milliseconds staging_idle_trim_delay{200};
 
 namespace testing {
 namespace {
@@ -469,7 +473,10 @@ void transport_stats::merge(transport_stats const& o) noexcept
   CUCASCADE_REST_SUM(stale_retries)
   CUCASCADE_REST_SUM(failures)
   CUCASCADE_REST_SUM(h2d_copies)
-  CUCASCADE_REST_SUM(staging_waits)
+  CUCASCADE_REST_SUM(staging_splits)
+  CUCASCADE_REST_SUM(staging_refills)
+  CUCASCADE_REST_SUM(staging_refill_failures)
+  CUCASCADE_REST_SUM(staging_held_bytes)
   CUCASCADE_REST_SUM(passes)
   CUCASCADE_REST_SUM(waits)
   CUCASCADE_REST_SUM(established)
@@ -585,6 +592,8 @@ struct rest_reactor::intake {
   std::atomic<bool> warm_requested{false};
   /// A caller canceled control jobs that may be in flight: the worker aborts their exchanges.
   std::atomic<bool> abort_requested{false};
+  /// A caller asked for the pinned staging back (rest_reactor::trim_staging).
+  std::atomic<bool> trim_requested{false};
   std::mutex warm_mtx;
   std::string warm_bucket;
 
@@ -662,7 +671,10 @@ struct rest_reactor::intake {
   X(stale_retries) \
   X(failures) \
   X(h2d_copies) \
-  X(staging_waits) \
+  X(staging_splits) \
+  X(staging_refills) \
+  X(staging_refill_failures) \
+  X(staging_held_bytes) \
   X(passes) \
   X(waits) \
   X(max_inflight) \
@@ -748,6 +760,9 @@ class reactor_worker {
     bool stale_retried{false};
     bool fresh{false};  ///< the free stale-connection retry: run on a fresh connection
     std::size_t logical_bytes{0};
+    /// Pinned staging of a staged read, held only while the GET occupies a connection or its
+    /// device copy is pending: a retry gives it back for the backoff and takes it again.
+    detail::staging_lease lease;
 
     [[nodiscard]] bool is_device() const noexcept
     {
@@ -775,38 +790,6 @@ class reactor_worker {
   };
   static bool retry_later(retry_entry const& a, retry_entry const& b) { return a.due > b.due; }
 
-  /// This reactor's staging holders: every live staging allocation of one of its operations
-  /// (in flight, waiting for a retry, or parked behind its H2D copy).  The count decides whether
-  /// staging exhaustion parks (a holder will return blocks) or fails (none will); `released`
-  /// tells the loop to re-queue the parked operations.
-  struct staging_tracker {
-    std::size_t holders{0};
-    bool released{false};
-  };
-
-  /// Owns one operation's staging allocation and reports its release to the tracker.
-  struct staging_lease {
-    using allocation_type =
-      cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation;
-    std::unique_ptr<allocation_type> allocation;
-    std::shared_ptr<staging_tracker> tracker;
-    staging_lease(std::unique_ptr<allocation_type> a, std::shared_ptr<staging_tracker> t)
-      : allocation(std::move(a)), tracker(std::move(t))
-    {
-      ++tracker->holders;
-    }
-    ~staging_lease()
-    {
-      allocation.reset();
-      --tracker->holders;
-      tracker->released = true;
-    }
-    staging_lease(staging_lease const&)            = delete;
-    staging_lease& operator=(staging_lease const&) = delete;
-    staging_lease(staging_lease&&)                 = delete;
-    staging_lease& operator=(staging_lease&&)      = delete;
-  };
-
   struct parked_copy {
     std::size_t slot{SIZE_MAX};  ///< held slot, SIZE_MAX when released at once
     std::unique_ptr<cuda::cuda_event> event;
@@ -821,7 +804,6 @@ class reactor_worker {
   [[nodiscard]] int pick_slot() const;
   [[nodiscard]] int pick_empty_slot() const;
   [[nodiscard]] std::size_t control_slots() const noexcept;
-  void requeue_staging_waiters();
   [[nodiscard]] std::size_t free_slots() const;
   void release_slot(std::size_t index) noexcept;
 
@@ -854,7 +836,6 @@ class reactor_worker {
   // Ownership hand-offs: each one either queues the work or, when the queue cannot grow, fails
   // it with that error; none can drop an operation whose caller is waiting.
   void push_ready(work w, bool front) noexcept;
-  void park_staging(std::unique_ptr<data_op>& op) noexcept;
   void schedule_retry(work& w, clock_type::duration delay);
   void retry_data(std::unique_ptr<data_op> op,
                   http::response_meta const& meta,
@@ -862,8 +843,10 @@ class reactor_worker {
                   std::string const& reason) noexcept;
   void arm_retry_timer();
   void collect_due_retries();
-  enum class staging : std::uint8_t { ok, park, failed };
-  staging allocate_staging(data_op& op) noexcept;
+  [[nodiscard]] bool stage(data_op& op) noexcept;
+  void split_tail(data_op& head, std::size_t head_bytes);
+  static void unstage(data_op& op) noexcept;
+  void service_staging();
   std::unique_ptr<cuda::cuda_event> take_event();
   void recycle_event(std::unique_ptr<cuda::cuda_event> event) noexcept;
 
@@ -881,14 +864,15 @@ class reactor_worker {
   config const& _cfg;
   bool _uring_wait{false};
   std::unique_ptr<net::uring_transport> _transport;
+  /// Declared before every queue that owns operations: their leases go back to it first.
+  std::unique_ptr<detail::staging_arena> _arena;
+  std::optional<clock_type::time_point> _idle_since;
   file_descriptor _epoll_fd;
   file_descriptor _retry_timer;
   std::vector<slot_state> _slots;
   std::vector<retry_entry> _retry_heap;
   std::deque<work> _ready;
   std::deque<std::unique_ptr<data_op>> _pending;
-  std::deque<std::unique_ptr<data_op>> _staging_wait;
-  std::shared_ptr<staging_tracker> _staging{std::make_shared<staging_tracker>()};
   std::unique_ptr<grouped_io_request> _active;
   std::vector<parked_copy> _copying;
   std::vector<std::unique_ptr<cuda::cuda_event>> _events;
@@ -909,7 +893,30 @@ reactor_worker::reactor_worker(rest_reactor& r, rest_reactor::intake& in, bool p
     transport_options(), net::transport_services{&_r._ctx->services().dns(), [ctx = _r._ctx] {
                                                    return ctx->services().tls();
                                                  }});
-  _slots.resize(_cfg.max_connections);
+  std::size_t connections = _cfg.max_connections;
+  if (auto* host = _r._ctx->host_memory_resource(); !_private && host != nullptr) {
+    // The staging floor of every connection, taken now and kept: no staged GET that gets a
+    // connection can then be left without staging.  A resource too short for all of them runs
+    // the worker on the connections it covers (and on none: the worker cannot start).
+    detail::staging_arena_options options;
+    options.slots       = _cfg.max_connections;
+    options.floor_bytes = _cfg.staging_floor_bytes;
+    options.soft_bytes  = _cfg.min_segment_bytes;
+    options.max_bytes   = _cfg.max_segment_bytes;
+    options.pressure    = &_r._ctx->staging_pressure();
+    _arena              = std::make_unique<detail::staging_arena>(*host, options);
+    connections         = _arena->slots();
+    if (connections < _cfg.max_connections) {
+      CUCASCADE_LOG_ERROR(
+        "rest_reactor {}: the host resource covers the {}-byte staging floor of only {} of {} "
+        "connections; running on those",
+        _r._tname,
+        _cfg.staging_floor_bytes,
+        connections,
+        _cfg.max_connections);
+    }
+  }
+  _slots.resize(connections);
   _retry_heap.reserve(_cfg.max_connections);
   _copying.reserve(_cfg.max_connections);
   if (_uring_wait) {
@@ -1011,18 +1018,6 @@ std::size_t reactor_worker::control_slots() const noexcept
 {
   return static_cast<std::size_t>(
     std::count_if(_slots.begin(), _slots.end(), [](auto const& s) { return s.ctl != nullptr; }));
-}
-
-void reactor_worker::requeue_staging_waiters()
-{
-  // Staging came back: parked operations retry their allocation first, in their order.
-  if (!_staging->released) { return; }
-  _staging->released = false;
-  while (!_staging_wait.empty()) {
-    work w{std::move(_staging_wait.back()), nullptr};
-    _staging_wait.pop_back();
-    push_ready(std::move(w), /*front=*/true);
-  }
 }
 
 std::size_t reactor_worker::free_slots() const
@@ -1183,15 +1178,12 @@ reactor_worker::work reactor_worker::next_work(std::size_t free_connections)
     _ready.pop_front();
     return w;
   }
-  // While operations are parked on staging, no fresh data is expanded: the backlog stays queued
-  // (and counted in queued_bytes()) until staging returns.
-  bool const fresh_allowed = _staging_wait.empty();
   // Control-plane jobs (blocking callers) go first, but while data is waiting they may hold at
   // most half of the connections and take at most that many free slots in a row, so neither a
   // footer batch nor a stream of metadata calls can starve demand reads (on a one-connection
   // worker the two alternate).
   bool const data_waiting =
-    fresh_allowed && (!_pending.empty() || _active != nullptr || _in.requests.size_approx() != 0);
+    !_pending.empty() || _active != nullptr || _in.requests.size_approx() != 0;
   if (!data_waiting) { _control_streak = 0; }
   std::size_t const control_cap =
     data_waiting ? std::max<std::size_t>(1, _slots.size() / 2) : _slots.size();
@@ -1203,12 +1195,10 @@ reactor_worker::work reactor_worker::next_work(std::size_t free_connections)
       }
     }
   }
-  if (fresh_allowed) {
-    w.data = next_fresh(free_connections);
-    if (w.data != nullptr) {
-      _control_streak = 0;
-      return w;
-    }
+  w.data = next_fresh(free_connections);
+  if (w.data != nullptr) {
+    _control_streak = 0;
+    return w;
   }
   while (_in.take_control(w.ctl)) {
     if (w.ctl != nullptr) { return w; }
@@ -1220,12 +1210,6 @@ reactor_worker::work reactor_worker::next_work(std::size_t free_connections)
 
 void reactor_worker::submit()
 {
-  requeue_staging_waiters();
-  // Once an operation parks on staging, every later one that still needs staging parks behind
-  // it without trying (FIFO: a large read is not overtaken forever by smaller ones), but ready
-  // work that already holds its staging (a retry) or needs none keeps starting: it may be what
-  // returns the blocks the parked operation waits for.
-  bool parked = !_staging_wait.empty();
   for (;;) {
     int slot = pick_slot();
     if (slot < 0) { break; }
@@ -1246,76 +1230,127 @@ void reactor_worker::submit()
       fail_data(op, std::make_error_code(std::errc::operation_canceled));
       continue;
     }
-    if (op->needs_staging && op->op->staging_owner == nullptr) {
-      auto const staged = parked ? staging::park : allocate_staging(*op);
-      if (staged == staging::park) {
-        // Pinned staging is exhausted while operations of this reactor still hold blocks: park
-        // until one returns them.  No fresh data is expanded meanwhile (next_work), so the
-        // backlog stays queued.
-        park_staging(op);
-        parked = true;
-        continue;
-      }
-      if (staged == staging::failed) {
-        op.reset();
-        continue;
-      }
+    // Staging is taken with the connection, so it is always there (the arena keeps a floor per
+    // connection); a lease smaller than the GET shortens it and queues the rest (stage).
+    if (op->needs_staging && !op->lease && !stage(*op)) {
+      op.reset();
+      continue;
     }
     start_data(index, std::move(op));
   }
   if (!_uring_wait) { _transport->flush(); }
 }
 
-reactor_worker::staging reactor_worker::allocate_staging(data_op& request) noexcept
+bool reactor_worker::stage(data_op& request) noexcept
 {
-  auto* resource = _r._ctx->host_memory_resource();
   try {
-    if (resource == nullptr) {
+    if (_arena == nullptr) {
       throw std::runtime_error("rest_reactor: staged device read requires host memory resource");
     }
-    auto allocation = resource->allocate_multiple_blocks(request.op->io_rng.size);
-    if (allocation == nullptr || allocation->size_bytes() < request.op->io_rng.size) {
-      throw std::runtime_error("rest_reactor: failed to allocate complete staging range");
+    auto& op   = *request.op;
+    auto lease = _arena->acquire(op.io_rng.size);
+    if (!lease) {
+      // Only with more staged GETs than connections, which submit() never starts.  It stays an
+      // rmm::out_of_memory, which the engine retries (a runtime_error is fatal there).
+      throw rmm::out_of_memory("rest_reactor: no pinned staging for " + request.object.bucket +
+                               "/" + request.object.key);
     }
-    request.op->iovecs.clear();
-    auto remaining = request.op->io_rng.size;
-    for (auto* block : allocation->get_blocks()) {
+    auto const blocks     = lease.blocks();
+    auto const block_size = _arena->block_size();
+    auto const granted    = std::min(op.io_rng.size, lease.size_bytes());
+    op.iovecs.clear();
+    op.iovecs.reserve(blocks.size());
+    // The last step that can fail: past it the operation is this GET, whole or shortened.
+    if (granted < op.io_rng.size) {
+      split_tail(request, granted);
+      ++_s.staging_splits;
+    }
+    auto remaining = op.io_rng.size;
+    for (auto* block : blocks) {
       if (remaining == 0) { break; }
-      auto const bytes = std::min(allocation->block_size(), remaining);
-      request.op->iovecs.push_back(iovec{block, bytes});
+      auto const bytes = std::min(block_size, remaining);
+      op.iovecs.push_back(iovec{block, bytes});
       remaining -= bytes;
     }
-    if (remaining != 0) {
-      throw std::runtime_error("rest_reactor: staging blocks do not cover physical operation");
-    }
-    using allocation_type =
-      cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation;
-    request.op->staging_owner = std::make_shared<staging_lease>(
-      std::unique_ptr<allocation_type>(allocation.release()), _staging);
-    return staging::ok;
-  } catch (rmm::out_of_memory const& e) {
-    // Operations of this reactor hold staging (GETs in flight, retries, parked copies): one of
-    // them will return blocks, so wait.
-    if (_staging->holders > 0) { return staging::park; }
-    // Nothing of this reactor will free a block: fail rather than wait.  It stays an
-    // rmm::out_of_memory, which the engine retries (a runtime_error is fatal there).
-    std::exception_ptr error;
-    try {
-      auto const what = "rest_reactor: pinned staging exhausted for " + request.object.bucket +
-                        "/" + request.object.key + " (" + std::to_string(request.op->io_rng.size) +
-                        " bytes): " + e.what();
-      CUCASCADE_LOG_ERROR("{}", what);
-      error = std::make_exception_ptr(rmm::out_of_memory(what.c_str()));
-    } catch (...) {
-      error = std::current_exception();
-    }
-    request.op->finish_error(error);
-    ++_s.failures;
-    return staging::failed;
+    request.lease = std::move(lease);
+    return true;
   } catch (...) {
     request.op->finish_error(std::current_exception());
     ++_s.failures;
-    return staging::failed;
+    return false;
+  }
+}
+
+/// Shorten @p head to its first @p head_bytes and queue the rest of its range as the next GET
+/// to start.  All or nothing: on a throw @p head and the queues are as they were.
+void reactor_worker::split_tail(data_op& head, std::size_t head_bytes)
+{
+  auto& op = *head.op;
+  range const head_rng{op.io_rng.offset, head_bytes};
+  range const tail_rng{op.io_rng.offset + head_bytes, op.io_rng.size - head_bytes};
+  // A staged read always has a device destination (expand_active).
+  auto const head_logical = intersect(op.device_copy->req_rng, head_rng).size;
+
+  auto tail_op               = std::make_unique<io_op_request>();
+  tail_op->obj               = op.obj;
+  tail_op->kind              = op.kind;
+  tail_op->io_rng            = tail_rng;
+  tail_op->coordinator       = op.coordinator;
+  tail_op->on_complete       = op.on_complete;
+  tail_op->completion_chunks = op.completion_chunks;
+  tail_op->device_copy       = std::make_unique<device_cpy_request>(*op.device_copy);
+  auto tail                  = std::make_unique<data_op>();
+  tail->object               = head.object;
+  tail->needs_staging        = true;
+  tail->logical_bytes        = head.logical_bytes - std::min(head.logical_bytes, head_logical);
+  tail->op                   = std::move(tail_op);
+  auto const tail_logical    = tail->logical_bytes;
+
+  // Front of the fresh queue: the rest of a range goes out before anything planned after it.
+  _pending.push_front(std::move(tail));
+  // Its credit, while the head still holds its own (the count cannot be zero).
+  op.coordinator->add_tasks(1);
+  _r._queued_bytes.fetch_add(tail_logical, std::memory_order_relaxed);
+  op.io_rng          = head_rng;
+  head.logical_bytes = head_logical;
+}
+
+void reactor_worker::unstage(data_op& op) noexcept
+{
+  if (!op.lease) { return; }
+  op.lease.reset();
+  op.op->iovecs.clear();
+}
+
+void reactor_worker::service_staging()
+{
+  if (_arena == nullptr) { return; }
+  // A trim asked for from outside (rest_reactor::trim_staging): down to the floor.
+  if (_in.trim_requested.exchange(false, std::memory_order_acq_rel)) {
+    _arena->trim(/*to_floor=*/true);
+  }
+  // Another reactor of the pool was refused staging: give back what this one has free above
+  // its keep, now that submit() has started what it could (each lease looks too; this covers a
+  // worker that takes none for a while).
+  _arena->heed();
+  if (!_arena->above_retained()) {
+    _idle_since.reset();
+    return;
+  }
+  // What it has not needed lately goes back while it works...
+  auto const now = clock_type::now();
+  _arena->decay(now);
+  // ...and all it holds above its keep once the worker has been idle a while (not at once: a
+  // scan's GETs come in bursts, and each gap would return and re-take it).
+  if (!_arena->above_retained() || !idle()) {
+    _idle_since.reset();
+    return;
+  }
+  if (!_idle_since) {
+    _idle_since = now;
+  } else if (now - *_idle_since >= staging_idle_trim_delay) {
+    _arena->settle();
+    _idle_since.reset();
   }
 }
 
@@ -1453,7 +1488,7 @@ void reactor_worker::maybe_warm()
 bool reactor_worker::idle() const noexcept
 {
   if (_inflight != 0 || !_copying.empty() || !_ready.empty() || !_pending.empty() ||
-      _active != nullptr || !_retry_heap.empty() || !_staging_wait.empty()) {
+      _active != nullptr || !_retry_heap.empty()) {
     return false;
   }
   return std::all_of(_slots.begin(), _slots.end(), [](auto const& s) { return s.free(); });
@@ -1567,16 +1602,6 @@ void reactor_worker::push_ready(work w, bool front) noexcept
   }
 }
 
-void reactor_worker::park_staging(std::unique_ptr<data_op>& op) noexcept
-{
-  ++_s.staging_waits;
-  try {
-    _staging_wait.push_back(std::move(op));
-  } catch (...) {
-    fail_data(op, std::current_exception());
-  }
-}
-
 /// Throws (a failed heap growth) with @p w untouched, so the caller can still fail it.
 void reactor_worker::schedule_retry(work& w, clock_type::duration delay)
 {
@@ -1596,7 +1621,9 @@ void reactor_worker::retry_data(std::unique_ptr<data_op> op,
   // (the diagnostic text, the backoff, the heap growth) fails it instead of dropping it.
   work w{std::move(op), nullptr};
   try {
-    auto& d          = *w.data;
+    auto& d = *w.data;
+    // The staging goes back for the backoff: the retry fetches the whole range again.
+    unstage(d);
     auto& attempt    = is_auth ? d.auth_attempt : d.attempt;
     auto const limit = is_auth ? _cfg.max_auth_retry_attempts : _cfg.max_retry_attempts;
     if (attempt + 1 >= limit) {
@@ -1644,6 +1671,7 @@ bool reactor_worker::finish_data(std::size_t index, net::exchange_result& r)
     request.stale_retried = true;
     request.fresh         = true;
     ++_s.stale_retries;
+    unstage(request);  // it leaves the connection; submit() stages it again
     push_ready(work{std::move(slot.data), nullptr}, /*front=*/true);
     return false;
   }
@@ -1820,7 +1848,10 @@ bool reactor_worker::start_copy(std::size_t index)
     return false;
   }
   ++_s.h2d_copies;
-  bool const hold = _cfg.hold_slot_during_copy;
+  // Without the hold the staging outlives its connection, which the arena allows only while it
+  // can cover that connection's floor again; else the slot stays with the copy after all.
+  bool const hold =
+    _cfg.hold_slot_during_copy || (op.lease && (_arena == nullptr || !_arena->detach(op.lease)));
   // Capacity reserved above and parked_copy moves without throwing: this cannot fail.
   _copying.push_back(parked_copy{hold ? index : SIZE_MAX, std::move(event), std::move(slot.data)});
   slot.held = hold;
@@ -1846,7 +1877,6 @@ void reactor_worker::poll_copies()
     it->op.reset();  // returns the staging blocks
     it = _copying.erase(it);
   }
-  // Released staging re-queues the parked operations (requeue_staging_waiters).
 }
 
 void reactor_worker::arm_retry_timer()
@@ -1885,9 +1915,8 @@ void reactor_worker::collect_due_retries()
 
 bool reactor_worker::runnable() const
 {
-  // Parked operations whose staging came back after this pass's submit() re-queued the earlier
-  // ones (a release inside submit itself), or ready work with a free slot to run on.
-  return (_staging->released && !_staging_wait.empty()) || (!_ready.empty() && pick_slot() >= 0);
+  // Ready work with a free slot to run on.
+  return !_ready.empty() && pick_slot() >= 0;
 }
 
 void reactor_worker::wait()
@@ -1916,6 +1945,15 @@ void reactor_worker::wait()
                                               _retry_heap.front().due - clock_type::now())
                                               .count());
     timeout_us     = timeout_us < 0 ? due : std::min(timeout_us, due);
+  }
+  if (_idle_since) {
+    // An idle worker wakes once more to return what its staging arena holds above its keep.
+    auto const due =
+      std::max<std::int64_t>(0,
+                             std::chrono::duration_cast<std::chrono::microseconds>(
+                               *_idle_since + staging_idle_trim_delay - clock_type::now())
+                               .count());
+    timeout_us = timeout_us < 0 ? due : std::min(timeout_us, due);
   }
   if (runnable()) { timeout_us = 0; }
   ++_s.waits;
@@ -1968,6 +2006,13 @@ void reactor_worker::publish_stats() noexcept
   s.net_errors             = t.errors;
   s.control_records        = t.control_records;
 
+  if (_arena != nullptr) {
+    auto const staging        = _arena->stats();
+    s.staging_refills         = staging.refills;
+    s.staging_refill_failures = staging.refill_failures;
+    s.staging_held_bytes      = staging.held * _arena->block_size();
+  }
+
   s.mtu_rejects   = t.mtu_rejects;
   s.mtu_fallbacks = t.mtu_fallbacks;
   s.mss_min       = t.mss_min;
@@ -1981,6 +2026,7 @@ void reactor_worker::run(std::stop_token const& stop)
   try {
     maybe_warm();
     submit();
+    service_staging();
     while (!stop.stop_requested()) {
       ++_s.passes;
       publish_stats();
@@ -1993,6 +2039,7 @@ void reactor_worker::run(std::stop_token const& stop)
       maybe_warm();
       maybe_upkeep();
       submit();
+      service_staging();
     }
   } catch (...) {
     failure = std::current_exception();
@@ -2052,10 +2099,6 @@ void reactor_worker::drain(std::exception_ptr failure) noexcept
     fail_work(w, error, control_error);
   }
   _ready.clear();
-  for (auto& op : _staging_wait) {
-    fail_data(op, error);
-  }
-  _staging_wait.clear();
   for (auto& op : _pending) {
     if (op == nullptr) { continue; }
     _r._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
@@ -2345,6 +2388,12 @@ void rest_reactor::warmup(std::string bucket)
   }
   _intake->warm_requested.store(true, std::memory_order_release);
   interrupt();
+}
+
+void rest_reactor::trim_staging() noexcept
+{
+  _intake->trim_requested.store(true, std::memory_order_release);
+  _intake->interrupt();
 }
 
 transport_stats rest_reactor::stats() const noexcept { return _stats->load(); }
