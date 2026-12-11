@@ -71,19 +71,26 @@ std::shared_lock<std::shared_mutex> acquire_batch_read_lock(std::shared_mutex& m
 
 // ========== data_batch implementation ==========
 
-std::shared_ptr<data_batch> data_batch::make(uint64_t batch_id,
-                                             std::unique_ptr<idata_representation> data,
-                                             std::unique_ptr<idata_batch_probe> probe)
+std::shared_ptr<data_batch> data_batch::make(
+  uint64_t batch_id,
+  std::unique_ptr<idata_representation> data,
+  std::unique_ptr<idata_batch_probe> probe,
+  std::shared_ptr<const idata_batch_properties> properties)
 {
   if (data == nullptr) { throw std::runtime_error("data is null in data_batch factory"); }
   if (probe == nullptr) { throw std::runtime_error("probe is null in data_batch factory"); }
-  return std::shared_ptr<data_batch>(new data_batch(batch_id, std::move(data), std::move(probe)));
+  return std::shared_ptr<data_batch>(
+    new data_batch(batch_id, std::move(data), std::move(probe), std::move(properties)));
 }
 
 data_batch::data_batch(uint64_t batch_id,
                        std::unique_ptr<idata_representation> data,
-                       std::unique_ptr<idata_batch_probe> probe)
-  : _batch_id(batch_id), _data(std::move(data)), _probe(std::move(probe))
+                       std::unique_ptr<idata_batch_probe> probe,
+                       std::shared_ptr<const idata_batch_properties> properties)
+  : _batch_id(batch_id),
+    _data(std::move(data)),
+    _probe(std::move(probe)),
+    _properties(std::move(properties))
 {
   _probe->created(get_batch_id(), *get_data());
 }
@@ -386,7 +393,8 @@ std::shared_ptr<data_batch> read_only_data_batch::clone(
 {
   if (_batch->_data == nullptr) { throw std::runtime_error("Cannot clone: data is null"); }
   auto cloned_data = _batch->_data->clone(stream);
-  return data_batch::make(new_batch_id, std::move(cloned_data), std::move(probe));
+  return data_batch::make(
+    new_batch_id, std::move(cloned_data), std::move(probe), _batch->get_properties());
 }
 
 // ========== mutable_data_batch ==========
@@ -437,7 +445,8 @@ std::shared_ptr<data_batch> mutable_data_batch::clone(
 {
   if (_batch->_data == nullptr) { throw std::runtime_error("Cannot clone: data is null"); }
   auto cloned_data = _batch->_data->clone(stream);
-  return data_batch::make(new_batch_id, std::move(cloned_data), std::move(probe));
+  return data_batch::make(
+    new_batch_id, std::move(cloned_data), std::move(probe), _batch->get_properties());
 }
 
 }  // namespace cucascade

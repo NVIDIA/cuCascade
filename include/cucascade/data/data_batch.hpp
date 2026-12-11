@@ -58,6 +58,19 @@ class mutable_data_batch;
 class idata_batch_probe;
 
 /**
+ * @brief Application-defined facts about a batch's rows, such as the order they are sorted in.
+ *
+ * The facts describe the rows, not their representation, so they stay valid when the batch is
+ * converted between tiers in place, and clones carry them. A batch takes its facts when it is
+ * made and keeps them for its lifetime.
+ */
+class idata_batch_properties {
+ public:
+  idata_batch_properties()          = default;
+  virtual ~idata_batch_properties() = default;
+};
+
+/**
  * @brief Core data batch type representing the "idle" (unlocked) state.
  *
  * Owns the data representation, a reader-writer mutex, and subscriber bookkeeping.
@@ -79,15 +92,19 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
   /**
    * @brief Factory function to create new data_batches.
    *
-   * @param batch_id Unique identifier for this batch (immutable after construction).
-   * @param data     Owned data representation; must not be null.
+   * @param batch_id   Unique identifier for this batch (immutable after construction).
+   * @param data       Owned data representation; must not be null.
+   * @param probe      Observer of the batch's lifecycle events.
+   * @param properties The application's facts about the batch's rows, or null for none. The
+   *                   caller must only pass facts that hold for the rows in @p data.
    * @return A shared pointer owning the new batch.
    * @throws std::runtime_error if data is null.
    */
   static std::shared_ptr<data_batch> make(
     uint64_t batch_id,
     std::unique_ptr<idata_representation> data,
-    std::unique_ptr<idata_batch_probe> probe = std::make_unique<idata_batch_probe>());
+    std::unique_ptr<idata_batch_probe> probe = std::make_unique<idata_batch_probe>(),
+    std::shared_ptr<const idata_batch_properties> properties = nullptr);
 
   ~data_batch();
 
@@ -152,6 +169,17 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
    * @return The current reader count.
    */
   size_t get_read_only_count() const { return _read_only_count.load(std::memory_order_acquire); }
+
+  /**
+   * @brief The application's facts about this batch's rows, or null when it was made without.
+   *
+   * Lock-free (fixed at construction). The facts survive in-place conversion (spilling and
+   * restoring) and are copied by clone() and clone_to().
+   */
+  [[nodiscard]] std::shared_ptr<const idata_batch_properties> const& get_properties() const
+  {
+    return _properties;
+  }
 
   /**
    * @brief Transition from read-only back to idle (release shared lock).
@@ -220,7 +248,8 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
  private:
   data_batch(uint64_t batch_id,
              std::unique_ptr<idata_representation> data,
-             std::unique_ptr<idata_batch_probe> probe);
+             std::unique_ptr<idata_batch_probe> probe,
+             std::shared_ptr<const idata_batch_properties> properties);
 
   /**
    * @brief Get the memory tier of the held data.
@@ -318,6 +347,8 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
   mutable reader_event_pool_map _reader_event_pools;
 
   std::unique_ptr<idata_batch_probe> _probe;
+
+  std::shared_ptr<const idata_batch_properties> const _properties;
 };
 
 /**
@@ -342,6 +373,12 @@ class read_only_data_batch {
 
   /** @brief Get the batch identifier. */
   [[nodiscard]] uint64_t get_batch_id() const { return _batch->get_batch_id(); }
+
+  /** @brief The application's facts about the batch's rows, or null (see data_batch). */
+  [[nodiscard]] std::shared_ptr<const idata_batch_properties> const& get_properties() const
+  {
+    return _batch->get_properties();
+  }
 
   /** @brief Get the memory tier of the held data. */
   [[nodiscard]] memory::Tier get_current_tier() const { return _batch->get_current_tier(); }
@@ -506,6 +543,12 @@ class mutable_data_batch {
 
   /** @brief Get the batch identifier. */
   [[nodiscard]] uint64_t get_batch_id() const { return _batch->get_batch_id(); }
+
+  /** @brief The application's facts about the batch's rows, or null (see data_batch). */
+  [[nodiscard]] std::shared_ptr<const idata_batch_properties> const& get_properties() const
+  {
+    return _batch->get_properties();
+  }
 
   /** @brief Get the memory tier of the held data. */
   [[nodiscard]] memory::Tier get_current_tier() const { return _batch->get_current_tier(); }
@@ -746,7 +789,8 @@ std::shared_ptr<data_batch> read_only_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, target_memory_space, stream);
-  return data_batch::make(new_batch_id, std::move(new_representation), std::move(probe));
+  return data_batch::make(
+    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
 }
 
 template <typename TargetRepresentation>
@@ -759,7 +803,8 @@ std::shared_ptr<data_batch> read_only_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, reservation, stream);
-  return data_batch::make(new_batch_id, std::move(new_representation), std::move(probe));
+  return data_batch::make(
+    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
 }
 
 // -- mutable_data_batch::convert_to (in-place conversion) --
@@ -828,7 +873,8 @@ std::shared_ptr<data_batch> mutable_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, target_memory_space, stream);
-  return data_batch::make(new_batch_id, std::move(new_representation), std::move(probe));
+  return data_batch::make(
+    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
 }
 
 template <typename TargetRepresentation>
@@ -841,7 +887,8 @@ std::shared_ptr<data_batch> mutable_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, reservation, stream);
-  return data_batch::make(new_batch_id, std::move(new_representation), std::move(probe));
+  return data_batch::make(
+    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
 }
 
 }  // namespace cucascade
