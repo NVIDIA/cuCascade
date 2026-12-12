@@ -134,6 +134,19 @@ std::unique_ptr<gpu_table_representation> gpu_table_representation::make_written
   return rep;
 }
 
+std::unique_ptr<gpu_table_representation> gpu_table_representation::copy_written_on(
+  cudf::table_view const& view,
+  cucascade::memory::memory_space& memory_space,
+  ::cuda::stream_ref stream)
+{
+  validate_stream_device(stream, memory_space.get_device_id());
+  rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{memory_space.get_device_id()}};
+  auto table = std::make_unique<cudf::table>(view, stream, memory_space.get_default_allocator());
+  auto rep   = make_written_on(std::move(table), memory_space, stream);
+  rep->_default_allocator_copy = true;
+  return rep;
+}
+
 gpu_table_representation::~gpu_table_representation()
 {
   // STREAM-LINEAGE: release the writer event if one was recorded.
@@ -156,6 +169,15 @@ std::size_t gpu_table_representation::get_size_in_bytes() const
 std::size_t gpu_table_representation::get_uncompressed_data_size_in_bytes() const
 {
   return get_size_in_bytes();
+}
+
+std::optional<std::size_t> gpu_table_representation::get_column_alloc_size(
+  cudf::size_type column_index) const
+{
+  auto const* owned = std::get_if<std::unique_ptr<cudf::table>>(&_table);
+  if (owned == nullptr || *owned == nullptr) { return std::nullopt; }
+  cudf::table const& table = **owned;
+  return table.get_column(column_index).alloc_size();
 }
 
 cudf::table_view gpu_table_representation::get_table_view() const
@@ -187,6 +209,7 @@ std::unique_ptr<cudf::table> gpu_table_representation::release_table(::cuda::str
     // Rebind so the returned table's frees stay stream-ordered behind the caller's reads.
     rebind_table(std::get<std::unique_ptr<cudf::table>>(_table), stream);
   }
+  _default_allocator_copy = false;
   return std::move(std::get<std::unique_ptr<cudf::table>>(_table));
 }
 
