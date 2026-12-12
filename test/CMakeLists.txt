@@ -45,6 +45,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     data/test_data_repository.cpp
     data/test_data_repository_manager.cpp
     data/test_disk_memory_space.cpp
+    data/test_row_range_read.cpp
     # Logging tests
     log/test_logging.cpp
     log/test_logging_pruned.cpp
@@ -191,6 +192,11 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     cudf/test_gpu_to_gpu_converter.cpp
     cudf/test_pinned_host_pool_cudf_provider.cpp
     cudf/test_release_table_stream.cpp
+    cudf/test_row_range_copy_kernels.cu
+    cudf/test_row_range_fit.cpp
+    cudf/test_row_range_reader_gpu.cpp
+    cudf/test_row_range_reader_host.cpp
+    cudf/test_row_range_reader_disk.cpp
     # Main test runner
     unittest.cpp)
 
