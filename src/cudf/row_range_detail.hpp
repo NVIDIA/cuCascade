@@ -80,7 +80,7 @@ row_range_result read_rows_host(const idata_representation& source,
  * host-side offset read.
  *
  * @param io_context io context to read with; nullptr means the io context of the source's DISK
- *        memory space (see resolve_disk_io_context() in disk_io.hpp).
+ *        memory space (see resolve_disk_io_context() in cucascade/cudf/disk_io_context.hpp).
  */
 row_range_result read_rows_disk(const idata_representation& source,
                                 const row_range_request& request,

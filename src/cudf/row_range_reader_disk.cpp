@@ -15,9 +15,9 @@
  * limitations under the License.
  */
 
-#include "disk_io.hpp"
 #include "row_range_detail.hpp"
 
+#include <cucascade/cudf/disk_io_context.hpp>
 #include <cucascade/data/disk_data_representation.hpp>
 #include <cucascade/data/disk_file_format.hpp>
 #include <cucascade/error.hpp>

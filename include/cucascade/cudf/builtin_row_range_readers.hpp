@@ -38,8 +38,9 @@ class ioctx;
  *
  * @param registry The reader registry to register the readers with.
  * @param io_context io context the disk reader reads with. nullptr means the disk reader uses
- *        the io context of the source's DISK memory space (adopting default_disk_io_context()
- *        when the space has none yet), so each disk memory_space can use a different one.
+ *        the io context of the source's DISK memory space, so each disk memory_space can use a
+ *        different one; a space without one adopts a process-shared default first (see
+ *        resolve_disk_io_context() in cucascade/cudf/disk_io_context.hpp).
  * @throws std::invalid_argument if a reader for one of these types is already registered.
  */
 void register_builtin_row_range_readers(row_range_reader_registry& registry,
