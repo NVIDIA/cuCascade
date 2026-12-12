@@ -16,6 +16,7 @@
  */
 
 #include "cudf/row_range_detail.hpp"
+#include "utils/column_buffer.hpp"
 #include "utils/cudf_test_utils.hpp"
 
 #include <cucascade/cudf/builtin_converters.hpp>
@@ -99,8 +100,7 @@ const temp_dir& shared_temp_dir()
   return dir;
 }
 
-/// A GPU memory space on device 0. mock_test_utils.hpp cannot be included next to
-/// row_range_detail.hpp (its unqualified `cuda::mr` then resolves to cucascade::cuda).
+/// A GPU memory space on device 0.
 auto& shared_gpu_space()
 {
   static auto s = [] {
@@ -259,6 +259,14 @@ rmm::device_buffer to_device(const void* host, std::size_t bytes)
   return buffer;
 }
 
+/// Column data uploaded from the host, in the buffer type the installed cuDF owns it with.
+cudf_compat::data_buffer to_column_data(const void* host, std::size_t bytes)
+{
+  auto buffer = test::copy_column_data(host, bytes, shared_stream());
+  shared_stream().sync();
+  return buffer;
+}
+
 rmm::device_buffer device_filled(std::size_t bytes, std::uint8_t fill)
 {
   const std::vector<std::uint8_t> host(bytes, fill);
@@ -395,18 +403,19 @@ std::unique_ptr<cudf::column> to_cudf_column(const host_column& col, std::size_t
     auto offsets = std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::INT32},
       rows + 1,
-      to_device(col.offsets.data(), col.offsets.size() * sizeof(std::int32_t)),
+      to_column_data(col.offsets.data(), col.offsets.size() * sizeof(std::int32_t)),
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
       0);
-    return cudf::make_strings_column(rows,
-                                     std::move(offsets),
-                                     to_device(col.data.data(), col.data.size()),
-                                     col.null_count,
-                                     std::move(mask));
+    return cudf::make_strings_column(
+      rows,
+      std::move(offsets),
+      cudf_compat::into_chars_buffer(to_column_data(col.data.data(), col.data.size())),
+      col.null_count,
+      std::move(mask));
   }
   return std::make_unique<cudf::column>(cudf::data_type{col.type},
                                         rows,
-                                        to_device(col.data.data(), col.data.size()),
+                                        to_column_data(col.data.data(), col.data.size()),
                                         std::move(mask),
                                         col.null_count);
 }

@@ -16,6 +16,7 @@
  */
 
 #include "cudf/row_range_detail.hpp"
+#include "utils/column_buffer.hpp"
 #include "utils/mixed_table.hpp"
 #include "utils/mock_test_utils.hpp"
 
@@ -772,7 +773,8 @@ TEST_CASE("read_rows_gpu edge cases", "[row_range_reader_gpu]")
     table_columns.push_back(std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::STRING},
       static_cast<cudf::size_type>(kRows),
-      rmm::device_buffer{},
+      cudf_compat::make_data_buffer(
+        0, default_stream(), rmm::mr::get_current_device_resource_ref()),
       cudf::create_null_mask(static_cast<cudf::size_type>(kRows), cudf::mask_state::ALL_NULL),
       static_cast<cudf::size_type>(kRows)));
     default_stream().sync();
