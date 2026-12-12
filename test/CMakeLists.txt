@@ -210,6 +210,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     target_sources(
       cucascade_cudf_tests
       PRIVATE cudf/test_cache_object_identity.cpp
+              cudf/test_cache_read_fusion.cpp
               cudf/test_rest_datasource_contracts.cpp
               cudf/test_cache_read_arbitration.cpp
               cudf/test_datasource_read_lifetime.cpp

@@ -357,6 +357,19 @@ class templated_ioctx : public ioctx {
     return _config.merge_gap_size();
   }
 
+  /// The reactor config's @c read_fusion() when it has one, with the fan-out
+  /// dispatch actually uses; other backends do not fuse.
+  [[nodiscard]] read_fusion_hint read_fusion() const noexcept final
+  {
+    if constexpr (requires { _config.read_fusion(); }) {
+      read_fusion_hint hint = _config.read_fusion();
+      hint.fan_out          = dispatch_fanout();
+      return hint;
+    } else {
+      return {};
+    }
+  }
+
   [[nodiscard]] std::size_t n_max_concurrent_scans() const noexcept final
   {
     return _config.n_max_concurrent_scans;
@@ -565,6 +578,9 @@ class templated_ioctx : public ioctx {
         }
         total_bytes += slice.rng.size;
 
+        if (slice.d_parts != nullptr && !read_fusion().scatter) {
+          throw std::invalid_argument("mixed read: this backend does not scatter device reads");
+        }
         if (slice.has_device_request()) {
           has_device_slice = true;
           // Resolve the destination GPU before handing the slice to a worker.

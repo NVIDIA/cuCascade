@@ -200,42 +200,72 @@ std::string_view conditional_tag(io_object const* obj) noexcept
   return rest_io_object::is_strong_tag(tag) ? tag : std::string_view{};
 }
 
-/// dynamic_segment_target: spread the backlog over the free connections.
-std::size_t dynamic_segment_target(std::size_t backlog,
-                                   std::size_t free_connections,
-                                   config const& cfg) noexcept
+/// dynamic_segment_target: spread the backlog over the free connections.  Unclamped: what a
+/// read is clamped to depends on the slice (physical_ranges).
+std::size_t dynamic_segment_target(std::size_t backlog, std::size_t free_connections) noexcept
 {
-  free_connections                = std::max<std::size_t>(free_connections, 1);
-  auto const bytes_per_connection = backlog / free_connections;
-  return std::clamp(bytes_per_connection, cfg.min_segment_bytes, cfg.max_segment_bytes);
+  return std::max<std::size_t>(backlog / std::max<std::size_t>(free_connections, 1), 1);
 }
 
-/// Physical GET ranges of one logical slice: equal parts of about @p target bytes (never more
-/// than max_segment_bytes) for a contiguous or device slice; for an fs_cache fill, the chunks'
-/// fill spans, fused while contiguous up to the target (one fill may reach the cache block size:
-/// a chunk is published atomically by its completion).
+/// Equal parts of @p rng of about @p target bytes, none above @p max_bytes.
+void split_evenly(range rng, std::size_t target, std::size_t max_bytes, std::vector<range>& out)
+{
+  auto const preferred_count = std::max<std::size_t>(1, rng.size / target);
+  auto const max_bound_count = 1 + (rng.size - 1) / max_bytes;
+  auto const count           = std::max(preferred_count, max_bound_count);
+  auto const base            = rng.size / count;
+  auto const rem             = rng.size % count;
+  out.reserve(out.size() + count);
+  auto offset = rng.offset;
+  for (std::size_t i = 0; i < count; ++i) {
+    auto const bytes = base + (i < rem ? 1 : 0);
+    out.push_back(range{offset, bytes});
+    offset += bytes;
+  }
+}
+
+/// Physical GET ranges of one logical slice.  @p backlog_share is the queued backlog per free
+/// connection (dynamic_segment_target); the GET size it is clamped to is at most
+/// max_segment_bytes and at least the slice's own minimum, min_segment_bytes unless the slice
+/// names one (a slice the cache fused from chunk-sized reads names the chunk size, so it is
+/// read in larger pieces only when connections are short).
+///  - A contiguous or single-destination device slice: equal parts of about the target.
+///  - A device slice that scatters (d_parts) into staging: neighbouring parts share a GET while
+///    the GET is still below the backlog share, bridging the bytes between them; with
+///    connections to spare every part keeps its own GET and nothing is bridged.
+///  - An fs_cache fill: the chunks' fill spans, fused while contiguous up to the target (one
+///    fill may reach the cache block size: a chunk is published atomically by its completion).
 std::vector<range> physical_ranges(prepared_io_slice const& slice,
-                                   std::size_t target,
+                                   std::size_t backlog_share,
                                    std::size_t cache_block_size,
                                    config const& cfg)
 {
   if (slice.rng.empty()) { return {}; }
-  target = std::clamp(target, cfg.min_segment_bytes, cfg.max_segment_bytes);
+  auto const floor =
+    std::min(slice.min_read_bytes != 0 ? slice.min_read_bytes : cfg.min_segment_bytes,
+             cfg.max_segment_bytes);
+  auto const target = std::clamp(backlog_share, floor, cfg.max_segment_bytes);
 
   if (!slice.is_fragmented()) {
-    auto const preferred_count = std::max<std::size_t>(1, slice.rng.size / target);
-    auto const max_bound_count = 1 + (slice.rng.size - 1) / cfg.max_segment_bytes;
-    auto const count           = std::max(preferred_count, max_bound_count);
-    auto const base            = slice.rng.size / count;
-    auto const rem             = slice.rng.size % count;
     std::vector<range> result;
-    result.reserve(count);
-    auto offset = slice.rng.offset;
-    for (std::size_t i = 0; i < count; ++i) {
-      auto const bytes = base + (i < rem ? 1 : 0);
-      result.push_back(range{offset, bytes});
-      offset += bytes;
+    if (slice.d_parts == nullptr) {
+      split_evenly(slice.rng, target, cfg.max_segment_bytes, result);
+      return result;
     }
+    auto const fuse_below = std::min(backlog_share, cfg.max_segment_bytes);
+    range current{};
+    for (auto const& part : *slice.d_parts) {
+      auto const wanted = intersect(part.rng, slice.rng);
+      if (wanted.empty()) { continue; }
+      if (!current.empty() && wanted.offset >= current.end() && current.size < fuse_below &&
+          wanted.end() - current.offset <= cfg.max_segment_bytes) {
+        current.size = wanted.end() - current.offset;
+        continue;
+      }
+      if (!current.empty()) { split_evenly(current, target, cfg.max_segment_bytes, result); }
+      current = wanted;
+    }
+    if (!current.empty()) { split_evenly(current, target, cfg.max_segment_bytes, result); }
     return result;
   }
 
@@ -1071,8 +1101,8 @@ void reactor_worker::expand_active(std::size_t free_connections)
     }
     _upkeep_bucket        = file->bucket();
     auto const block_size = _r.staging_block_size();
-    auto const target     = dynamic_segment_target(
-      _r._queued_bytes.load(std::memory_order_relaxed), free_connections, _cfg);
+    auto const target =
+      dynamic_segment_target(_r._queued_bytes.load(std::memory_order_relaxed), free_connections);
     auto ranges = physical_ranges(slice, target, block_size, _cfg);
     for (auto& io_rng : ranges) {
       io_rng.size =
@@ -1094,7 +1124,7 @@ void reactor_worker::expand_active(std::size_t free_connections)
       op->completion_chunks = operation_chunks(slice, io_rng, block_size);
       if (slice.has_device_request()) {
         op->device_copy = std::make_unique<device_cpy_request>(
-          device_cpy_request{slice.rng, slice.d_buffer, slice.d_buffer.device_id});
+          device_cpy_request{slice.rng, slice.d_buffer, slice.d_buffer.device_id, slice.d_parts});
         // A null stream handle means the legacy default stream to the caller; on this thread
         // it could mean the per-thread one, so name it explicitly.
         if (op->device_copy->d_buffer.stream.get() == nullptr) {
@@ -1109,7 +1139,10 @@ void reactor_worker::expand_active(std::size_t free_connections)
       request->op = std::move(op);
       expanded.push_back(std::move(request));
     }
-    if (logical_bytes != slice_size) {
+    // A scattered staged read may leave out the bytes between its parts; any other plan covers
+    // its slice exactly.
+    bool const may_skip = slice.d_parts != nullptr && slice.needs_staging();
+    if (logical_bytes != slice_size && !(may_skip && logical_bytes < slice_size)) {
       throw std::runtime_error("rest_reactor: physical plan does not cover logical slice");
     }
     // All or nothing: a failed append rolls the queue back and the catch below settles the
@@ -1127,6 +1160,8 @@ void reactor_worker::expand_active(std::size_t free_connections)
       throw;
     }
     _active->coordinator->add_tasks(expanded.size() - 1);
+    // The slice was queued at its full size; the bytes no GET will fetch leave the backlog now.
+    _r._queued_bytes.fetch_sub(slice_size - logical_bytes, std::memory_order_relaxed);
   } catch (...) {
     _r._queued_bytes.fetch_sub(slice_size, std::memory_order_relaxed);
     if (slice.on_complete != nullptr) { (*slice.on_complete)(slice.h_buffer.fragments(), false); }

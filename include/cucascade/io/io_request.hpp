@@ -348,6 +348,9 @@ struct device_cpy_request {
   range req_rng;
   device_buffer d_buffer;
   int device_id{-1};
+  /// Scattered destinations of the slice (@c prepared_io_slice::d_parts), or null when every
+  /// byte of @c req_rng lands at @c d_buffer.data.
+  std::shared_ptr<std::vector<device_part> const> parts{};
 
   /**
    * @brief Copy the logical request window out of physical I/O buffers.
@@ -380,6 +383,7 @@ struct device_cpy_request {
   {
     try {
       if (d_buffer.data == nullptr) return cudaErrorInvalidValue;
+      if (parts != nullptr) return copy_parts_on_current_device(io_rng, host_buf, event);
 
       auto const copy_rng = intersect(req_rng, io_rng);
       if (copy_rng.empty()) return req_rng.empty() ? cudaSuccess : cudaErrorInvalidValue;
@@ -415,6 +419,57 @@ struct device_cpy_request {
     } catch (...) {
       return cudaErrorUnknown;
     }
+  }
+
+  /**
+   * @brief The scattered form of @ref copy_on_current_device.
+   *
+   * Copies the bytes of @p io_rng each part names to that part's destination, all in one
+   * batch.  The parts are sorted by offset, so the source cursor only moves forward.  A
+   * physical range no part touches (bridged bytes only) copies nothing and still records the
+   * event.
+   */
+  [[nodiscard]] cudaError_t copy_parts_on_current_device(range io_rng,
+                                                         std::span<iovec const> host_buf,
+                                                         cudaEvent_t event) const
+  {
+    cucascade::cuda::device_copy_batch batch;
+    batch.reserve(host_buf.size() + parts->size());
+    std::size_t entry      = 0;              // current iovec
+    std::size_t entry_base = io_rng.offset;  // file offset of its first byte
+    for (auto const& part : *parts) {
+      if (part.rng.offset >= io_rng.end()) break;
+      auto const copy_rng = intersect(part.rng, io_rng);
+      if (copy_rng.empty()) continue;
+      while (entry < host_buf.size() && entry_base + host_buf[entry].iov_len <= copy_rng.offset) {
+        entry_base += host_buf[entry].iov_len;
+        ++entry;
+      }
+      auto* device_dst      = part.dst + (copy_rng.offset - part.rng.offset);
+      std::size_t offset    = copy_rng.offset;
+      std::size_t remaining = copy_rng.size;
+      // Walk on a copy: the next part may start inside the iovec this one ends in.
+      auto at      = entry;
+      auto at_base = entry_base;
+      while (remaining != 0) {
+        if (at >= host_buf.size()) return cudaErrorInvalidValue;
+        auto const skip      = offset - at_base;
+        auto const available = host_buf[at].iov_len - skip;
+        auto const bytes     = std::min(available, remaining);
+        batch.add(
+          device_dst, static_cast<std::uint8_t const*>(host_buf[at].iov_base) + skip, bytes);
+        device_dst += bytes;
+        offset += bytes;
+        remaining -= bytes;
+        if (bytes == available) {
+          at_base += host_buf[at].iov_len;
+          ++at;
+        }
+      }
+    }
+    auto const copy_status = batch.enqueue(d_buffer.stream);
+    if (copy_status != cudaSuccess) return copy_status;
+    return event == nullptr ? cudaSuccess : cudaEventRecord(event, d_buffer.stream.get());
   }
 
   /**

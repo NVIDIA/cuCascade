@@ -22,6 +22,7 @@
 #include <cucascade/io/reactor_affinity.hpp>
 #include <cucascade/io/rest/s3/list_parser.hpp>
 #include <cucascade/io/tls/config.hpp>
+#include <cucascade/io/types.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -144,6 +145,23 @@ struct config {
   /// to [min_segment_bytes, max_segment_bytes] (defaults 4 / 16 MiB).
   std::size_t min_segment_bytes{4UL << 20};
   std::size_t max_segment_bytes{16UL << 20};
+
+  /// Let the cache hand over runs of adjacent chunks as one slice, so a run is fetched with
+  /// GETs of the adaptive size above instead of one GET per cache chunk, and let a device read
+  /// that misses the cache fetch neighbouring ranges with one GET.  Off restores one slice per
+  /// chunk.
+  bool fuse_cache_reads{true};
+
+  /// What the cache may fuse (see @c fuse_cache_reads): slices of at most one maximal GET,
+  /// cut no smaller than one minimal GET to spread a run over the reactors of a read.
+  [[nodiscard]] read_fusion_hint read_fusion() const noexcept
+  {
+    if (!fuse_cache_reads) { return {}; }
+    return {.max_bytes = max_segment_bytes,
+            .min_bytes = min_segment_bytes,
+            .fan_out   = fan_out,
+            .scatter   = true};
+  }
 
   // -- pinned staging of device reads ------------------------------------------
 

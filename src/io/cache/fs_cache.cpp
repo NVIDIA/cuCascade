@@ -247,6 +247,243 @@ struct generation_deleter {
     }
   }
 };
+
+/// One chunk-sized piece of a device read: resident (no destination, no IO), a load into the
+/// claimed @c chunk, or a miss the reactor stages (no chunk).
+struct device_piece {
+  range needed;
+  std::uint8_t* dst;    ///< null for a resident piece
+  cached_chunk* chunk;  ///< claimed chunk of a load, else null
+  std::size_t owner;    ///< index of the caller's range the piece belongs to
+
+  [[nodiscard]] bool resident() const noexcept { return dst == nullptr; }
+  [[nodiscard]] bool load() const noexcept { return chunk != nullptr; }
+};
+
+/// Where slice @p index of @p count ends when a run of whole pieces [first, last) is cut
+/// evenly: at the piece boundary nearest that slice's share of the run, without passing
+/// @p max_bytes.  @p end_of gives the file offset a piece ends at; @p run_begin and @p run_end
+/// bound the run and @p slice_begin is where this slice starts.
+template <typename EndOf>
+[[nodiscard]] std::size_t even_cut(std::size_t first,
+                                   std::size_t last,
+                                   std::size_t index,
+                                   std::size_t count,
+                                   std::size_t run_begin,
+                                   std::size_t run_end,
+                                   std::size_t slice_begin,
+                                   std::size_t max_bytes,
+                                   EndOf&& end_of)
+{
+  if (index + 1 >= count) { return last; }
+  auto const goal = run_begin + (run_end - run_begin) / count * (index + 1);
+  auto end        = first + 1;
+  while (end < last) {
+    auto const with    = end_of(end);
+    auto const without = end_of(end - 1);
+    if (with - slice_begin > max_bytes) { break; }
+    if (with > goal && (without >= goal || with - goal >= goal - without)) { break; }
+    ++end;
+  }
+  return end;
+}
+
+/**
+ * @brief Turn the claimed chunks of a prefetch into fill slices.
+ *
+ * Without fusion every chunk is its own slice.  With it, chunks whose fill spans touch and
+ * that sit on one NUMA node share a slice of at most @c read_fusion_hint::slice_bytes, which
+ * the reactor then fetches with as few reads as its segment size allows.  A run stops at a
+ * chunk this prefetch could not claim (it is simply absent from @p chunks) and at a fill that
+ * does not reach its chunk's edge: a slice must not name bytes no fill covers.
+ */
+void build_prefetch_slices(std::span<cached_chunk* const> chunks,
+                           std::span<range const> fills,
+                           read_fusion_hint const& fusion,
+                           std::size_t chunk_bytes,
+                           int fallback_numa,
+                           std::vector<prepared_io_slice>& out)
+{
+  auto numa_of = [fallback_numa](cached_chunk const* chunk) {
+    auto const node = chunk->numa_node.load(std::memory_order_relaxed);
+    return node < 0 ? fallback_numa : node;
+  };
+  out.reserve(chunks.size());
+  for (std::size_t first = 0; first < chunks.size();) {
+    auto const node = numa_of(chunks[first]);
+    auto last       = first + 1;
+    if (fusion.enabled()) {
+      while (last < chunks.size() && fills[last].offset == fills[last - 1].end() &&
+             numa_of(chunks[last]) == node) {
+        ++last;
+      }
+    }
+    auto const run_begin = fills[first].offset;
+    auto const run_end   = fills[last - 1].end();
+    auto const count     = fusion.slice_count(run_end - run_begin);
+    for (std::size_t index = 0; first < last; ++index) {
+      auto const end = even_cut(first,
+                                last,
+                                index,
+                                count,
+                                run_begin,
+                                run_end,
+                                fills[first].offset,
+                                fusion.max_bytes,
+                                [&](std::size_t i) { return fills[i].end(); });
+      range const rng{fills[first].offset, fills[end - 1].end() - fills[first].offset};
+      out.emplace_back(
+        rng,
+        host_buffer{std::vector<cached_chunk*>{chunks.begin() + static_cast<std::ptrdiff_t>(first),
+                                               chunks.begin() + static_cast<std::ptrdiff_t>(end)}});
+      out.back().hint.preferred_numa = node;
+      if (fusion.enabled()) { out.back().min_read_bytes = chunk_bytes; }
+      first = end;
+    }
+  }
+}
+
+/**
+ * @brief Turn the pieces of a device read into slices.
+ *
+ * Without fusion every load and every miss is its own slice, in request order.  With it the
+ * pieces are taken in file order and neighbours of one kind share a slice:
+ *  - loads, when they name consecutive chunks and their ranges touch;
+ *  - misses, when the gap between them is at most @p gap (the bytes in the gap are fetched and
+ *    dropped, which costs less than a second round trip).
+ * A resident piece between two others ends the run, and so does a change of kind: a load
+ * reads into cache chunks and a miss into reactor staging, and one physical read cannot do
+ * both.  Pieces of different requests land in different device buffers, so a fused slice
+ * carries its destinations as parts; without scatter support only pieces that are contiguous
+ * in the destination as well are fused.
+ */
+void build_device_slices(std::vector<device_piece>& pieces,
+                         read_fusion_hint const& fusion,
+                         std::size_t gap,
+                         std::size_t chunk_bytes,
+                         ::cuda::stream_ref stream,
+                         int device_id,
+                         std::shared_ptr<prepared_io_completion> const& completion,
+                         std::vector<prepared_io_slice>& out)
+{
+  // Slice of pieces [first, end), plus @p tail when given: the head of a piece cut in two.
+  auto emit = [&](std::size_t first, std::size_t end, device_piece const* tail = nullptr) {
+    auto const count = end - first + (tail != nullptr ? 1U : 0U);
+    auto at          = [&](std::size_t i) -> device_piece const& {
+      return i < end - first ? pieces[first + i] : *tail;
+    };
+    range const rng{at(0).needed.offset, at(count - 1).needed.end() - at(0).needed.offset};
+    // One destination when every piece continues the previous one inside the same caller
+    // range.  Touching addresses are not enough: two device buffers can sit back to back, and
+    // a copy must not run from one allocation into the next.
+    bool single = true;
+    for (std::size_t i = 1; i < count && single; ++i) {
+      single = at(i).owner == at(i - 1).owner && at(i).needed.offset == at(i - 1).needed.end();
+    }
+    std::shared_ptr<std::vector<device_part> const> parts;
+    if (!single) {
+      std::vector<device_part> built;
+      built.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        auto const& piece = at(i);
+        if (i != 0 && piece.owner == at(i - 1).owner &&
+            piece.needed.offset == built.back().rng.end()) {
+          built.back().rng.size += piece.needed.size;
+        } else {
+          built.push_back(device_part{piece.needed, piece.dst});
+        }
+      }
+      parts = std::make_shared<std::vector<device_part> const>(std::move(built));
+    }
+    device_buffer destination{at(0).dst, stream, device_id};
+    if (at(0).load()) {
+      std::vector<cached_chunk*> chunks;
+      chunks.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        chunks.push_back(at(i).chunk);
+      }
+      out.emplace_back(rng, host_buffer{std::move(chunks)}, std::move(destination));
+      out.back().on_complete = completion;
+    } else {
+      out.emplace_back(rng, std::move(destination));
+    }
+    out.back().d_parts = std::move(parts);
+    if (fusion.enabled()) { out.back().min_read_bytes = chunk_bytes; }
+  };
+
+  out.reserve(pieces.size());
+  if (!fusion.enabled()) {
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+      emit(i, i + 1);
+    }
+    return;
+  }
+
+  auto by_offset = [](device_piece const& a, device_piece const& b) {
+    return a.needed.offset < b.needed.offset;
+  };
+  if (!std::ranges::is_sorted(pieces, by_offset)) { std::ranges::stable_sort(pieces, by_offset); }
+
+  auto joins = [&](device_piece const& a, device_piece const& b) {
+    if (a.load() != b.load() || b.needed.offset < a.needed.end()) { return false; }
+    auto const hole       = b.needed.offset - a.needed.end();
+    bool const same_place = hole == 0 && b.owner == a.owner;
+    if (!fusion.scatter && !same_place) { return false; }
+    if (a.load()) { return hole == 0 && b.chunk->offset == a.chunk->offset + chunk_bytes; }
+    return hole <= gap;
+  };
+  for (std::size_t first = 0; first < pieces.size();) {
+    if (pieces[first].resident()) {
+      ++first;
+      continue;
+    }
+    auto last = first + 1;
+    while (last < pieces.size() && !pieces[last].resident() &&
+           joins(pieces[last - 1], pieces[last])) {
+      ++last;
+    }
+    auto const run_begin = pieces[first].needed.offset;
+    auto const run_end   = pieces[last - 1].needed.end();
+    auto const count     = fusion.slice_count(run_end - run_begin);
+    auto const cap       = fusion.slice_bytes(run_end - run_begin);
+    for (std::size_t index = 0; first < last; ++index) {
+      if (pieces[first].load()) {
+        // Chunks stay whole: cut at the chunk boundary nearest an even share.
+        auto const end = even_cut(first,
+                                  last,
+                                  index,
+                                  count,
+                                  run_begin,
+                                  run_end,
+                                  pieces[first].needed.offset,
+                                  fusion.max_bytes,
+                                  [&](std::size_t i) { return pieces[i].needed.end(); });
+        emit(first, end);
+        first = end;
+        continue;
+      }
+      auto end = first + 1;
+      while (end < last && pieces[end].needed.end() - pieces[first].needed.offset <= cap) {
+        ++end;
+      }
+      // A miss has no chunk to keep whole, so the slice ends exactly at the cap: the piece
+      // that straddles it gives its head to this slice and keeps the rest for the next.
+      auto const limit = pieces[first].needed.offset + cap;
+      if (end < last && !pieces[first].load() && pieces[end].needed.offset < limit) {
+        auto& next      = pieces[end];
+        auto const head = limit - next.needed.offset;
+        device_piece const tail{range{next.needed.offset, head}, next.dst, nullptr, next.owner};
+        next.needed.offset += head;
+        next.needed.size -= head;
+        next.dst += head;
+        emit(first, end, &tail);
+      } else {
+        emit(first, end);
+      }
+      first = end;
+    }
+  }
+}
 }  // namespace
 
 struct fs_cache::cached_copy_retirement {
@@ -1188,8 +1425,9 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
     std::size_t n_misses      = 0;
     auto admission            = acquire_inflight_io();
     if (!admission) { throw std::runtime_error("fs_cache is shutting down"); }
-    auto lifetime = std::make_shared<exec::completion_controller::slot>(std::move(admission));
-    generation    = generation_for(obj, handle);
+    auto lifetime     = std::make_shared<exec::completion_controller::slot>(std::move(admission));
+    generation        = generation_for(obj, handle);
+    auto const fusion = _io_ctx->read_fusion();
 
     for (auto const& raw : requests) {
       if (raw.size() == 0) { continue; }
@@ -1210,6 +1448,48 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
       auto const last      = ((request_rng.end() - 1) / _chunk_size) * _chunk_size;
       auto const positions = ((last - first) / _chunk_size) + 1;
 
+      // Consecutive positions of one kind share a slice, up to `slice_cap` bytes (0: never):
+      // their file ranges and their destinations in `raw.dst` are both contiguous.  A run
+      // ends at a resident position and where loads and misses meet, because the two kinds
+      // read into different memory.
+      auto const slice_cap = fusion.enabled() ? fusion.slice_bytes(request_size) : std::size_t{0};
+      std::vector<cached_chunk*> load_run;
+      range load_rng{};
+      std::uint8_t* load_dst = nullptr;
+      io_req_hint load_hint{};
+      bool miss_open  = false;
+      auto flush_load = [&] {
+        if (load_run.empty()) { return; }
+        auto completion = std::make_shared<prepared_io_completion>(
+          [this, needed = load_rng, piece_dst = load_dst, lifetime](
+            std::span<cached_chunk* const> completed, bool host_ok) noexcept {
+            std::ignore = lifetime;
+            if (!host_ok) {
+              for (auto* current : completed) {
+                std::ignore = current->state.mark_load_failed();
+              }
+              return;
+            }
+            for (auto* current : completed) {
+              auto const copy_rng = intersect(needed, range{current->offset, _chunk_size});
+              if (!copy_rng.empty()) {
+                std::memcpy(piece_dst + (copy_rng.offset - needed.offset),
+                            current->data + (copy_rng.offset - current->offset),
+                            copy_rng.size);
+              }
+            }
+            for (auto* current : completed) {
+              std::ignore = current->state.mark_cached();
+            }
+          });
+        prepared_io_slice io_slice{load_rng, host_buffer{std::move(load_run)}};
+        load_run                = {};
+        io_slice.min_read_bytes = fusion.enabled() ? _chunk_size : std::size_t{0};
+        io_slice.hint           = load_hint;
+        io_slice.on_complete    = std::move(completion);
+        prepared.push_back(std::move(io_slice));
+      };
+
       for (std::size_t position = 0; position < positions; ++position) {
         auto const off = first + position * _chunk_size;
         while (ci < chunks.size() && chunks[ci]->offset < off) {
@@ -1223,6 +1503,8 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
         if (chunk != nullptr &&
             chunk->state.try_pin_covering(off, _chunk_size, needed.offset, needed.end())) {
           hits.push_back(hit_copy{chunk, needed, piece_dst});
+          flush_load();
+          miss_open = false;
           ++n_hits;
           continue;
         }
@@ -1232,43 +1514,40 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
             chunk->state.take_loading_merging(
               needed_fill(off, _chunk_size, needed.offset, needed.end()), fill)) {
           claimed.push_back(chunk);
-          auto completion = std::make_shared<prepared_io_completion>(
-            [this, needed, piece_dst, lifetime](std::span<cached_chunk* const> completed,
-                                                bool host_ok) noexcept {
-              std::ignore = lifetime;
-              if (!host_ok) {
-                for (auto* current : completed) {
-                  std::ignore = current->state.mark_load_failed();
-                }
-                return;
-              }
-              for (auto* current : completed) {
-                auto const copy_rng = intersect(needed, range{current->offset, _chunk_size});
-                if (!copy_rng.empty()) {
-                  std::memcpy(piece_dst + (copy_rng.offset - needed.offset),
-                              current->data + (copy_rng.offset - current->offset),
-                              copy_rng.size);
-                }
-              }
-              for (auto* current : completed) {
-                std::ignore = current->state.mark_cached();
-              }
-            });
-          prepared_io_slice io_slice{needed, host_buffer{std::vector<cached_chunk*>{chunk}}};
-          io_slice.hint = range_hint;
-          if (io_slice.hint.preferred_numa < 0) {
-            io_slice.hint.preferred_numa = chunk->numa_node.load(std::memory_order_relaxed);
+          auto piece_hint = range_hint;
+          if (piece_hint.preferred_numa < 0) {
+            piece_hint.preferred_numa = chunk->numa_node.load(std::memory_order_relaxed);
           }
-          io_slice.on_complete = std::move(completion);
-          prepared.push_back(std::move(io_slice));
+          if (!load_run.empty() &&
+              (load_rng.size + needed.size > slice_cap || needed.offset != load_rng.end() ||
+               piece_hint.preferred_numa != load_hint.preferred_numa)) {
+            flush_load();
+          }
+          if (load_run.empty()) {
+            load_rng  = needed;
+            load_dst  = piece_dst;
+            load_hint = piece_hint;
+          } else {
+            load_rng.size += needed.size;
+          }
+          load_run.push_back(chunk);
+          miss_open = false;
           ++n_loads;
           continue;
         }
 
-        prepared.emplace_back(needed, host_buffer{piece_dst});
-        prepared.back().hint = range_hint;
+        flush_load();
+        if (miss_open && prepared.back().rng.size + needed.size <= slice_cap) {
+          prepared.back().rng.size += needed.size;
+        } else {
+          prepared.emplace_back(needed, host_buffer{piece_dst});
+          prepared.back().hint           = range_hint;
+          prepared.back().min_read_bytes = fusion.enabled() ? _chunk_size : std::size_t{0};
+          miss_open                      = true;
+        }
         ++n_misses;
       }
+      flush_load();
     }
 
     bool const has_backend = !prepared.empty();
@@ -1359,6 +1638,8 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   std::vector<cached_chunk*> claimed;
   cucascade::cuda::device_copy_batch cached_copies;
   std::vector<prepared_io_slice> prepared;
+  std::vector<device_piece> pieces;
+  auto const fusion         = _io_ctx->read_fusion();
   std::size_t logical_bytes = 0;
   std::size_t reads         = 0;
   std::size_t hits          = 0;
@@ -1427,6 +1708,8 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
             chunk->state.try_pin_covering(off, _chunk_size, needed.offset, needed.end())) {
           pinned.push_back(chunk);
           cached_copies.add(device_dst, chunk->data + (needed.offset - chunk->offset), needed.size);
+          // A resident piece issues no IO, but it ends the run on either side of it.
+          if (fusion.enabled()) { pieces.push_back({needed, nullptr, nullptr, reads}); }
           ++hits;
           continue;
         }
@@ -1436,19 +1719,24 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
             chunk->state.take_loading_merging(
               needed_fill(off, _chunk_size, needed.offset, needed.end()), fill)) {
           claimed.push_back(chunk);
-          prepared_io_slice io_slice{needed,
-                                     host_buffer{std::vector<cached_chunk*>{chunk}},
-                                     device_buffer{device_dst, stream, device_id}};
-          io_slice.on_complete = completion;
-          prepared.push_back(std::move(io_slice));
+          pieces.push_back({needed, device_dst, chunk, reads});
           ++loads;
           continue;
         }
 
-        prepared.emplace_back(needed, device_buffer{device_dst, stream, device_id});
+        pieces.push_back({needed, device_dst, nullptr, reads});
         ++misses;
       }
     }
+
+    build_device_slices(pieces,
+                        fusion,
+                        _io_ctx->merge_gap_size(),
+                        _chunk_size,
+                        stream,
+                        device_id,
+                        completion,
+                        prepared);
 
     has_backend = !prepared.empty();
     has_cached  = !pinned.empty();
@@ -1860,6 +2148,7 @@ bool fs_cache::prefetch(cache_handle& handle,
 
   std::vector<prepared_io_slice> prepared;
   std::vector<cached_chunk*> claimed_chunks;
+  std::vector<range> claimed_fills;  // index-parallel with claimed_chunks
   std::shared_ptr<exec::invocable<void(prefetch_result) noexcept>> done_owner;
   size_terminal terminal;
   // A request without one requested extent per chunk (only a hand-built one can
@@ -1881,8 +2170,8 @@ bool fs_cache::prefetch(cache_handle& handle,
 
   try {
     if (_before_prefetch_claim) { _before_prefetch_claim(); }
-    prepared.reserve(req.chunks->size());
     claimed_chunks.reserve(req.chunks->size());
+    claimed_fills.reserve(req.chunks->size());
     for (std::size_t i = 0; i < req.chunks->size(); ++i) {
       auto* c = (*req.chunks)[i];
       auto const [needed_lo, needed_hi] =
@@ -1894,11 +2183,7 @@ bool fs_cache::prefetch(cache_handle& handle,
         auto const [seg_lo, seg_hi] = fill_span(fill, c->offset, _chunk_size);
         covered = covered && covers(fill, c->offset, _chunk_size, needed_lo, needed_hi);
         claimed_chunks.push_back(c);
-        prepared.emplace_back(range{seg_lo, seg_hi - seg_lo},
-                              host_buffer{std::vector<cached_chunk*>{c}});
-        prepared.back().hint.preferred_numa = c->numa_node.load(std::memory_order_relaxed);
-        if (prepared.back().hint.preferred_numa < 0)
-          prepared.back().hint.preferred_numa = req.preferred_numa;
+        claimed_fills.push_back(range{seg_lo, seg_hi - seg_lo});
       } else if (covered) {
         // Read state and extent together. A loading chunk belongs to another
         // IO, whose completion this prefetch does not observe. Never promote
@@ -1906,6 +2191,12 @@ bool fs_cache::prefetch(cache_handle& handle,
         covered = resident_covers(*c, (*required)[i], _chunk_size);
       }
     }
+    build_prefetch_slices(claimed_chunks,
+                          claimed_fills,
+                          _io_ctx->read_fusion(),
+                          _chunk_size,
+                          req.preferred_numa,
+                          prepared);
   } catch (...) {
     return fail_setup();
   }

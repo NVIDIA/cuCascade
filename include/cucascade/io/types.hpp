@@ -375,6 +375,57 @@ struct device_buffer {
   std::shared_ptr<void> stream_owner;
 };
 
+/// One destination of a device read that scatters its bytes: file range @c rng lands at
+/// @c dst.  See @c prepared_io_slice::d_parts.
+struct device_part {
+  range rng;
+  std::uint8_t* dst{nullptr};
+};
+
+/**
+ * @brief How a backend wants the cache to fuse adjacent reads into one slice.
+ *
+ * A slice is the unit a reactor plans physical I/O for and the unit dispatch spreads over
+ * reactors, so what the cache puts in one slice bounds both the size of a physical read and how
+ * evenly a request is spread.  The default asks for no fusing: one slice per cache chunk.
+ */
+struct read_fusion_hint {
+  /// Largest slice worth building, in bytes; 0 = do not fuse.
+  std::size_t max_bytes{0};
+  /// Smallest slice worth cutting a run into for the sake of spreading it over reactors.
+  std::size_t min_bytes{0};
+  /// Reactors one request is spread over: a run is cut into this many slices when each still
+  /// holds @c min_bytes.
+  std::size_t fan_out{1};
+  /// Whether a device slice may scatter into several destinations (@c d_parts).
+  bool scatter{false};
+
+  [[nodiscard]] constexpr bool enabled() const noexcept { return max_bytes != 0; }
+
+  /// Slices to cut a contiguous run of @p run_bytes into: enough that none exceeds
+  /// @c max_bytes, and one per reactor of the read (@c fan_out) while each still holds
+  /// @c min_bytes.  The count is a multiple of @c fan_out where that keeps slices above
+  /// @c min_bytes, so dispatch can hand every reactor the same number of bytes.
+  [[nodiscard]] constexpr std::size_t slice_count(std::size_t run_bytes) const noexcept
+  {
+    if (max_bytes == 0 || run_bytes == 0) { return 1; }
+    std::size_t count = 1 + (run_bytes - 1) / max_bytes;
+    if (min_bytes != 0) { count = std::max(count, std::min(fan_out, run_bytes / min_bytes)); }
+    if (fan_out > 1 && count % fan_out != 0) {
+      auto const rounded = count + (fan_out - count % fan_out);
+      if (min_bytes == 0 || run_bytes / rounded >= min_bytes) { count = rounded; }
+    }
+    return count;
+  }
+
+  /// Bytes per slice for a contiguous run of @p run_bytes (see @ref slice_count).
+  [[nodiscard]] constexpr std::size_t slice_bytes(std::size_t run_bytes) const noexcept
+  {
+    if (max_bytes == 0 || run_bytes == 0) { return run_bytes; }
+    return 1 + (run_bytes - 1) / slice_count(run_bytes);
+  }
+};
+
 class prepared_io_completion final {
  public:
   using callback_type = exec::invocable<void(std::span<cache::cached_chunk* const>, bool) noexcept>;
@@ -445,6 +496,17 @@ struct prepared_io_slice {
   range rng;
   host_buffer h_buffer;  // monostate if using reactor-owned staging
   device_buffer d_buffer;
+  /// Scattered device destinations, or null for the single destination @c d_buffer.data.
+  /// When set: a read whose backend reports @c read_fusion_hint::scatter, with the parts sorted
+  /// by offset, non-overlapping and inside @c rng (bytes of @c rng no part names are read and
+  /// dropped).  @c d_buffer still carries the stream and device, and its @c data is the first
+  /// part's destination.
+  std::shared_ptr<std::vector<device_part> const> d_parts;
+  /// Smallest physical read worth issuing for this slice, or 0 for the backend's own minimum.
+  /// A slice the cache fused from chunk-sized reads carries the chunk size: the backend may
+  /// then still read it chunk by chunk while it has connections to spare, and reads it in
+  /// larger pieces only once it does not.
+  std::size_t min_read_bytes{0};
   std::shared_ptr<prepared_io_completion> on_complete;
   /// Request priority and host locality carried to dispatch.
   io_req_hint hint{};

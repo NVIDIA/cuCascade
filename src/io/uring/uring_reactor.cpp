@@ -399,6 +399,7 @@ void attach_common(uring_io_op& op,
     op.request.device_copy->req_rng   = slice.rng;
     op.request.device_copy->d_buffer  = slice.d_buffer;
     op.request.device_copy->device_id = slice.d_buffer.device_id;
+    op.request.device_copy->parts     = slice.d_parts;
   }
 }
 

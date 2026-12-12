@@ -239,6 +239,14 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// Conservatively 0 -- only adjacent ranges are fused.
   [[nodiscard]] virtual std::size_t merge_gap_size() const noexcept { return 0; }
 
+  /// How the cache should fuse adjacent reads into one slice for this backend
+  /// (see @c read_fusion_hint).  Fusing pays where a read is a round trip: an
+  /// object store serves a 4 MiB range in barely more time than a 1 MiB one.
+  ///
+  /// Conservatively disabled -- a backend that has not opted in gets one slice
+  /// per cache chunk.
+  [[nodiscard]] virtual read_fusion_hint read_fusion() const noexcept { return {}; }
+
   /// How many scan tasks the readahead manager may keep in flight against this
   /// backend at once, as configured on its reactors.  Zero means this backend
   /// opts out of readahead scheduling entirely.

@@ -123,7 +123,17 @@ on a private transport on a short-lived helper thread. io_uring never runs on th
 
 `physical_ranges(slice, dynamic_segment_target(backlog, free_connections))` with
 `min_segment_bytes` (4 MiB) and `max_segment_bytes` (16 MiB); an fs_cache fill keeps whole chunk
-fills. Completion rules: Content-Range start and total checked on a 206; a 200 is accepted only
+fills.
+
+With `fuse_cache_reads` (on by default) the cache hands over a run of adjacent chunks as one
+slice instead of one slice per chunk (`io_context::read_fusion`), and a device read that misses
+the cache carries the destinations of neighbouring ranges in one slice (`d_parts`). Such a slice
+names the chunk size as its smallest read, so the GET size follows the backlog per free
+connection from one chunk up to `max_segment_bytes`: with connections to spare every chunk and
+every range still gets its own GET, and as they run short the reads grow and the bytes between
+ranges up to `merge_max_gap` apart are fetched and dropped instead of costing a round trip. A
+run is never fused across a resident chunk, or between chunks that have cache buffers and reads
+that do not. Completion rules: Content-Range start and total checked on a 206; a 200 is accepted only
 for a whole-object range ("server ignored Range" otherwise, final); short reads, transport
 failures and HTTP 408/429/500/502/503/504 retry with exponential backoff and jitter or a numeric
 Retry-After, up to `max_retry_attempts`; 403 re-signs up to `max_auth_retry_attempts` attempts;
