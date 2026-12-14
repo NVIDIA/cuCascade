@@ -47,10 +47,13 @@ std::size_t fit_closed_form(const fit_column& col, std::size_t k)
     k                       = std::min(k, rows_left(bits, dst.dst_row_offset));
   }
   if (col.is_string) {
-    // (dst_row_offset + k + 1) * offset_width <= capacity: one offset more than rows.
+    // (dst_row_offset + k + 1) * offset_width <= capacity: one offset more than rows. The slots
+    // past the append position are counted first and the trailing offset taken off them, so an
+    // append position of SIZE_MAX cannot wrap to 0.
     const std::size_t slots =
       dst.offset_width == 0 ? 0 : dst.offsets.capacity_bytes / dst.offset_width;
-    k = std::min(k, rows_left(slots, dst.dst_row_offset + 1));
+    const std::size_t free_slots = rows_left(slots, dst.dst_row_offset);
+    k                            = std::min(k, free_slots > 0 ? free_slots - 1 : 0);
   } else if (col.fixed_width > 0) {
     k = std::min(k, rows_left(dst.data.capacity_bytes / col.fixed_width, dst.dst_row_offset));
   }

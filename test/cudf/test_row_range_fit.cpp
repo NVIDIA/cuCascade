@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -199,6 +200,17 @@ TEST_CASE("fit_rows STRING columns", "[row_range_fit]")
     CHECK(fit_one(string_column(full, offsets), 0, 8, 8) == 0);
     auto past = make_string_dst(1024, 6 * 4, 60);
     CHECK(fit_one(string_column(past, offsets), 0, 8, 8) == 0);
+  }
+  SECTION("an append position at the top of size_t fits no row")
+  {
+    // dst_row_offset + 1 would wrap to 0 and make the whole offsets slot look free.
+    constexpr auto top = std::numeric_limits<std::size_t>::max();
+    auto narrow        = make_string_dst(1024, 6 * 4, top);
+    CHECK(fit_one(string_column(narrow, offsets), 0, 8, 8) == 0);
+    auto wide = make_string_dst(1024, 6 * 8, top, 0, 8);
+    CHECK(fit_one(string_column(wide, offsets), 0, 8, 8) == 0);
+    auto below_top = make_string_dst(1024, 6 * 4, top - 1);
+    CHECK(fit_one(string_column(below_top, offsets), 0, 8, 8) == 0);
   }
   SECTION("both budgets limit")
   {
