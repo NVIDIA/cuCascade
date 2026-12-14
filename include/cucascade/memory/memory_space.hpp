@@ -121,7 +121,8 @@ class memory_space {
   /**
    * @brief Reserve `size` bytes, blocking until they are available.
    *
-   * Every release on this space wakes all blocked callers, and each retries its own request.
+   * Every release or shrink on this space wakes all blocked callers, and each retries its own
+   * request.
    *
    * @return The reservation, or nullptr if the space shuts down while the caller waits. If the
    * space runs out of outstanding reservations whose release could free memory, the caller gets

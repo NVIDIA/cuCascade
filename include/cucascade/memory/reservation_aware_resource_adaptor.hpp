@@ -193,7 +193,7 @@ class reservation_aware_resource_adaptor
   /**
    * @brief makes reservations
    * @param bytes the size of reservation
-   * @param release_notifer used to hook callbacks for when the reservation is released
+   * @param release_notifer posted when the reservation is released or shrunk
    */
   std::unique_ptr<reserved_arena> reserve(
     std::size_t bytes, std::unique_ptr<event_notifier> release_notifer = nullptr);
@@ -201,7 +201,7 @@ class reservation_aware_resource_adaptor
   /**
    * @brief makes reservations
    * @param bytes the size of reservation
-   * @param release_notifer used to hook callbacks for when the reservation is released
+   * @param release_notifer posted when the reservation is released or shrunk
    */
   std::unique_ptr<reserved_arena> reserve_upto(
     std::size_t bytes, std::unique_ptr<event_notifier> release_notifer = nullptr);

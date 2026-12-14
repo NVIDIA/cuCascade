@@ -156,7 +156,7 @@ auto host_res = manager.request_reservation(
 | `any_memory_space_to_downgrade(src, target_tier)` | Stub: returns no candidates, so a request returns `nullptr` |
 | `any_memory_space_to_upgrade(src, target_tier)` | Stub: returns no candidates, so a request returns `nullptr` |
 
-If no candidate space can satisfy a request immediately, `memory_space::make_reservation()` blocks on that space's `notification_channel` until a reservation on it is released. If no reservations remain outstanding on that space, it stops waiting and returns `make_reservation_upto(size)`. `request_reservation()` returns `nullptr` when the strategy yields no candidate or every candidate shuts down.
+If no candidate space can satisfy a request immediately, `memory_space::make_reservation()` blocks on that space's `notification_channel` until a reservation on it is released or shrunk. If no reservations remain outstanding on that space, it stops waiting and returns `make_reservation_upto(size)`. `request_reservation()` returns `nullptr` when the strategy yields no candidate or every candidate shuts down.
 
 ### Memory Spaces
 
@@ -371,7 +371,7 @@ Key synchronization primitives:
 - **`std::condition_variable`** -- blocks reservation waiters inside `notification_channel` until memory is freed
 - **`std::atomic`** -- lock-free counters for batch IDs, allocated bytes, and peak tracking
 - **`atomic_bounded_counter`** -- CAS-based bounded arithmetic for reservation enforcement
-- **`notification_channel`** -- signals waiting threads when reservations are released
+- **`notification_channel`** -- signals waiting threads when reservations are released or shrunk
 
 ---
 

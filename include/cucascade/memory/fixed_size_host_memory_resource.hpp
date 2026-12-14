@@ -95,7 +95,10 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
       return _mr->grow_reservation_by(*this, additional_bytes);
     }
 
-    void shrink_to_fit() final { _mr->shrink_reservation_to_fit(*this); }
+    void shrink_to_fit() final
+    {
+      if (_mr->shrink_reservation_to_fit(*this)) { notify_waiters(); }
+    }
 
    private:
     static std::size_t create_uid()
@@ -311,7 +314,7 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   /**
    * @brief makes reservations
    * @param bytes the size of reservation
-   * @param notifier used to hook callbacks for when the reservation is released
+   * @param notifier posted when the reservation is released or shrunk
    */
   std::unique_ptr<reserved_arena> reserve(std::size_t bytes,
                                           std::unique_ptr<event_notifier> notifier = nullptr);
@@ -319,7 +322,7 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   /**
    * @brief makes reservations upto the given size
    * @param bytes the size of reservation
-   * @param notifier used to hook callbacks for when the reservation is released
+   * @param notifier posted when the reservation is released or shrunk
    */
   std::unique_ptr<reserved_arena> reserve_upto(std::size_t bytes,
                                                std::unique_ptr<event_notifier> notifier = nullptr);
@@ -409,10 +412,11 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   bool grow_reservation_by(reserved_arena& res, std::size_t bytes);
 
   /**
-   * @brief grows reservation by a `bytes` size
+   * @brief Shrinks a reservation to the bytes allocated under it
    * @param res current_reservation
+   * @return Whether bytes were handed back
    */
-  void shrink_reservation_to_fit(reserved_arena& res);
+  bool shrink_reservation_to_fit(reserved_arena& res);
 
   bool do_reserve(std::size_t bytes, std::size_t mem_limit);
 

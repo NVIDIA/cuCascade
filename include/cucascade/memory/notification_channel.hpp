@@ -98,6 +98,9 @@ struct notify_on_exit {
   explicit notify_on_exit(std::unique_ptr<event_notifier> notifier);
   ~notify_on_exit() noexcept;
 
+  /// Posts the notifier now, as destruction does, for bytes handed back before then.
+  void post() const noexcept;
+
  private:
   std::unique_ptr<event_notifier> _notifier;
 };

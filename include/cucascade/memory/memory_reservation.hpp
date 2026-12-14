@@ -197,6 +197,11 @@ struct reserved_arena {
     return _size.load(std::memory_order_relaxed);
   }
 
+ protected:
+  /// Wakes callers waiting for a reservation in this arena's memory space. Call it, without
+  /// holding the resource's locks, after the arena hands bytes back before it is destroyed.
+  void notify_waiters() const noexcept { _on_exit.post(); }
+
  private:
   /// Read without a lock (e.g. by size()); the owning resource serializes the writers.
   std::atomic<int64_t> _size;
@@ -246,7 +251,9 @@ class reservation {
   bool grow_by(size_t additional_bytes);
 
   /**
-   * @brief Attempts to shrink this reservation to a new smaller size.
+   * @brief Shrinks a GPU or host reservation to the bytes allocated under it, waking callers
+   * waiting for a reservation in the same memory space if bytes are handed back. A disk
+   * reservation keeps its size.
    */
   void shrink_to_fit();
 

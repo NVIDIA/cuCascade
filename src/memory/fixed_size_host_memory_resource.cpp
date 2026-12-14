@@ -290,7 +290,7 @@ bool fixed_size_host_memory_resource::grow_reservation_by(reserved_arena& arena,
   return false;
 }
 
-void fixed_size_host_memory_resource::shrink_reservation_to_fit(reserved_arena& arena)
+bool fixed_size_host_memory_resource::shrink_reservation_to_fit(reserved_arena& arena)
 {
   auto* h_reservation_slot = dynamic_cast<chunked_reserved_area*>(&arena);
   assert(h_reservation_slot);
@@ -302,7 +302,9 @@ void fixed_size_host_memory_resource::shrink_reservation_to_fit(reserved_arena& 
   if (current < h_reservation_slot->size()) {
     auto old_res = h_reservation_slot->_size.exchange(current);
     _allocated_bytes.sub(static_cast<std::size_t>(old_res - current));
+    return true;
   }
+  return false;
 }
 
 std::size_t fixed_size_host_memory_resource::get_active_reservation_count() const noexcept
