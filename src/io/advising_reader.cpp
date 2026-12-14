@@ -19,7 +19,6 @@
 #include <cucascade/io/advising_reader.hpp>
 #include <cucascade/io/details/std_future.hpp>
 #include <cucascade/io/io_errors.hpp>
-#include <cucascade/io/rest/rest_reactor.hpp>
 #include <cucascade/log/logging.hpp>
 
 #include <memory>
@@ -41,6 +40,7 @@ advising_reader::advising_reader(std::shared_ptr<ioctx> context,
   if (!_context || !_object || !_admission) {
     throw std::invalid_argument("advising_reader: context, object and admission must not be null");
   }
+  if (_object->validation_tag_is_strong()) { _version = _object->identity_cache_key(); }
 }
 
 advising_reader::~advising_reader() = default;
@@ -58,25 +58,26 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset,
   if (min_advise_bytes == 0) { return nullptr; }
   auto* cache = _context->cache();
   if (cache == nullptr || !_context->can_use_fs_cache()) { return nullptr; }
-  // A host read inside the footer bytes the open saved is served from them without a request.
-  // Advising it would fetch those bytes again to fill cache chunks.
-  if (auto const* rest = dynamic_cast<rest::rest_io_object const*>(_object.get());
-      host && rest != nullptr && rest->stash_covers(offset, size)) {
-    return nullptr;
-  }
+  // A host read of bytes the object already holds, such as the footer its open saved, needs no
+  // request. Advising it would fetch those bytes again to fill cache chunks.
+  if (host && _object->host_read_is_local(offset, size)) { return nullptr; }
   auto const& path = _object->object_path();
   if (size < min_advise_bytes) {
     // Not worth caching, but a column read in small pieces is still read.
-    _admission->record(path, offset, size, _object->size());
+    _admission->record(path, offset, size, _object->size(), _version);
     return nullptr;
   }
   // Chunks of replaced columns keep the priority of their last read until it is lowered, and would
   // outlive the chunks admitted in their place. The policy lowers them under its lock.
-  auto const advice = _admission->advise(path, offset, size, _object->size(), _hooks.on_released);
+  auto const advice =
+    _admission->advise(path, offset, size, _object->size(), _hooks.on_released, _version);
   if (advice.ranges.empty()) { return nullptr; }
   // A read of chunks that are all cached needs no request: one per read would leave a record per
   // read for the evictor to track while the chunks stay cached.
   if (cache->refresh_if_cached(*_object, advice.ranges, advice.eviction_priority)) {
+    // The raise came after advise() released the policy's lock: lower what a replacement released
+    // in between.
+    _admission->settle(path, advice, _hooks.on_released, _version);
     return nullptr;
   }
 
@@ -85,6 +86,7 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset,
   // are filled: bridging the gap between two of them would cache bytes the policy refused.
   auto handle = cache->initiate_prefetching_request(
     *_object, advice.ranges, std::nullopt, advice.eviction_priority, /*bridge_gaps=*/false);
+  _admission->settle(path, advice, _hooks.on_released, _version);
   if (!handle) { return nullptr; }
   if (auto const prepared = cache->prepare(handle, true);
       prepared != cache::prepare_result::prepared) {

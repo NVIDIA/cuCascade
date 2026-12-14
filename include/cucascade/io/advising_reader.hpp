@@ -123,6 +123,9 @@ class advising_reader {
   std::shared_ptr<io_object> _object;
   std::shared_ptr<column_admission> _admission;
   reader_hooks _hooks;
+  /// The object's version as the policy knows it: its identity key if its tag is strong, else
+  /// empty.
+  std::string _version;
 };
 
 }  // namespace cucascade::io

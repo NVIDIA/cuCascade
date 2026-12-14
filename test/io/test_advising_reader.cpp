@@ -61,10 +61,11 @@ std::vector<std::uint8_t> payload(std::size_t n)
   return bytes;
 }
 
-/// A small cache against the loopback server: creating it pins host memory.
+/// A small cache against the loopback server: creating it pins host memory. It holds the largest
+/// column these tests admit (half the object) within the admission budget.
 scan_cache_config config_for(loopback_range_server const& server)
 {
-  scan_cache_config config{.cache_bytes = 256UL << 20};
+  scan_cache_config config{.cache_bytes = 16UL << 20};
   config.object_store.endpoint   = server.endpoint();
   config.object_store.region     = "us-east-1";
   config.object_store.access_key = "test";
@@ -274,16 +275,34 @@ TEST_CASE("a read of an overwritten object fails and the next open reads the new
   scan_cache cache(config_for(server));
 
   // Small reads go straight to the store. Reads of a registered column go through the cache, whose
-  // fill is refused, and must neither return nor keep the old version's bytes.
+  // fill is refused, and must neither return nor keep the old version's bytes. Device reads are the
+  // path a cudf datasource uses for column chunks.
   for (bool const cached : {false, true}) {
-    for (bool const async : {false, true}) {
-      DYNAMIC_SECTION("cached=" << cached << " async=" << async)
+    for (std::string const mode : {"host", "host_async", "device"}) {
+      DYNAMIC_SECTION("cached=" << cached << " mode=" << mode)
       {
         auto const n            = cached ? read_bytes : small_bytes;
         auto const read_through = [&](auto& reader) {
           std::vector<std::uint8_t> bytes(n);
-          auto const got = async ? reader->host_read_async(0, n, bytes.data()).get()
-                                 : reader->host_read(0, n, bytes.data());
+          std::size_t got = 0;
+          if (mode == "device") {
+            void* raw = nullptr;
+            REQUIRE(cudaMalloc(&raw, n) == cudaSuccess);
+            std::unique_ptr<void, void (*)(void*)> device(raw, [](void* p) { cudaFree(p); });
+            got = reader
+                    ->device_read_async(0,
+                                        n,
+                                        static_cast<std::uint8_t*>(device.get()),
+                                        ::cuda::stream_ref{cudaStreamPerThread})
+                    .get();
+            REQUIRE(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+            REQUIRE(cudaMemcpy(bytes.data(), device.get(), n, cudaMemcpyDeviceToHost) ==
+                    cudaSuccess);
+          } else if (mode == "host_async") {
+            got = reader->host_read_async(0, n, bytes.data()).get();
+          } else {
+            got = reader->host_read(0, n, bytes.data());
+          }
           CHECK(got == n);
           return bytes;
         };
@@ -351,6 +370,7 @@ TEST_CASE("a hot column outlives a cold one when the cache evicts", "[io][advisi
   constexpr std::size_t big_bytes  = hot_bytes + 2 * cold_bytes;
   loopback_range_server server(payload(big_bytes));
   scan_cache_config config = config_for(server);
+  config.cache_bytes       = 256 * mib;
   config.admission_budget  = 1.0;
   scan_cache cache(config);
   std::vector<std::string> const columns{"hot", "cold1", "cold2"};

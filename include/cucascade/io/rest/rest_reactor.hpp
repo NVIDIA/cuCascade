@@ -257,6 +257,18 @@ class rest_io_object : public io_object {
     return within <= _stash->size() && size <= _stash->size() - within;
   }
 
+  /// Served from the footer stash (see @ref stash_covers).
+  [[nodiscard]] bool host_read_is_local(size_t offset, size_t size) const noexcept override
+  {
+    return stash_covers(offset, size);
+  }
+
+  /// The size of the footer stash.
+  [[nodiscard]] std::size_t retained_bytes() const noexcept override
+  {
+    return _stash == nullptr ? 0 : _stash->size();
+  }
+
  private:
   [[nodiscard]] static std::string make_cache_id(std::string const& path, std::string const& etag)
   {

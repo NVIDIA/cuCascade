@@ -1044,11 +1044,6 @@ bool fs_cache::refresh_if_cached(const io_object& obj,
   return true;
 }
 
-void fs_cache::lower_eviction_priority(const io_object& obj, std::span<const byte_range> ranges)
-{
-  lower_eviction_priority(obj.identity_cache_key(), ranges);
-}
-
 void fs_cache::lower_eviction_priority(std::string const& identity_key,
                                        std::span<const byte_range> ranges)
 {

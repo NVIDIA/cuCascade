@@ -531,16 +531,14 @@ class fs_cache {
   /// The cumulative counters that @ref summary reports, for a caller that wants numbers.
   [[nodiscard]] counters_snapshot counters() const noexcept;
 
-  /// Clear the eviction priority of the cached chunks of @p ranges of @p obj, so that they are
-  /// evicted oldest-first again, for example after the admission policy released them. Chunks that
-  /// are not cached, or are being filled or reclaimed, are skipped. A request that names one of
-  /// these chunks at the same time can have its raise undone, so lower only chunks that no request
-  /// still wants kept (see @c cached_chunk::lower_pinned_eviction_priority).
-  void lower_eviction_priority(const io_object& obj, std::span<const byte_range> ranges);
-
-  /// As above, for the version of an object whose @c io_object::identity_cache_key() is
-  /// @p identity_key, so no open handle of it is needed. Does nothing if that version is not
-  /// cached.
+  /// Clear the eviction priority of the cached chunks of @p ranges of the version of an object
+  /// whose
+  /// @c io_object::identity_cache_key() is @p identity_key, so that they are evicted oldest-first
+  /// again, for example after the admission policy released them. No open handle of it is needed.
+  /// Does nothing if that version is not cached. Chunks that are not cached, or are being filled or
+  /// reclaimed, are skipped. A request that names one of these chunks at the same time can have its
+  /// raise undone, so lower only chunks that no request still wants kept (see @c
+  /// cached_chunk::lower_pinned_eviction_priority).
   void lower_eviction_priority(std::string const& identity_key, std::span<const byte_range> ranges);
 
   /// Advance the query epoch and close one cache-wide reporting interval. Returns

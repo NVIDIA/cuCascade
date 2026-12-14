@@ -1254,6 +1254,22 @@ std::shared_ptr<cucascade::io::column_admission> three_column_policy(std::string
 
 }  // namespace
 
+TEST_CASE("an advising reader rejects each null handle on its own",
+          "[cache][read-arbitration][advising_reader]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  cucascade::test::cache_test_fixture fixture(allocation_cache_config(),
+                                              cucascade::test::controlled_reactor_config{});
+  std::string const path = "controlled://columns";
+  auto object = cucascade::test::held_object(path, "\"one\"", 3 * controlled_chunk_bytes);
+  auto policy = three_column_policy(path);
+  using cucascade::io::advising_reader;
+  CHECK_THROWS_AS(advising_reader(nullptr, object, policy), std::invalid_argument);
+  CHECK_THROWS_AS(advising_reader(fixture.context, nullptr, policy), std::invalid_argument);
+  CHECK_THROWS_AS(advising_reader(fixture.context, object, nullptr), std::invalid_argument);
+  CHECK_NOTHROW(advising_reader(fixture.context, object, policy));
+}
+
 TEST_CASE("an advised read fills only the admitted ranges and not the gap between them",
           "[cache][read-arbitration][advising_reader]")
 {
@@ -1451,6 +1467,7 @@ TEST_CASE("a column's replacement lowers the priority of the chunks it released"
     cucascade::io::reader_hooks{
       .on_object_changed = {},
       .on_released       = [&](std::string const& released,
+                         std::string const& /*version*/,
                          std::span<cucascade::io::byte_range const> ranges) {
         released_paths.push_back(released);
         cache.lower_eviction_priority(object->identity_cache_key(), ranges);

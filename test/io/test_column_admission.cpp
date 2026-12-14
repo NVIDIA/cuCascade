@@ -690,6 +690,7 @@ TEST_CASE("advise passes the released chunks to its callback", "[cache][admissio
   REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size).ranges.empty());
   std::vector<std::pair<std::string, std::vector<cucascade::io::byte_range>>> seen;
   auto const record = [&](std::string const& path,
+                          std::string const& /*version*/,
                           std::span<cucascade::io::byte_range const> ranges) {
     seen.emplace_back(path, std::vector<cucascade::io::byte_range>(ranges.begin(), ranges.end()));
   };
@@ -701,4 +702,100 @@ TEST_CASE("advise passes the released chunks to its callback", "[cache][admissio
   REQUIRE(seen[0].second.size() == 1);
   CHECK(seen[0].second[0].offset() == 0);
   CHECK(seen[0].second[0].size() == 4000);
+}
+
+TEST_CASE("a layout registered before any version describes the first one", "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  register_file(policy, "f1");
+  CHECK(policy.adopt_version("f1", "v1", {}).released.empty());
+  CHECK(policy.has_layout("f1"));
+  CHECK_FALSE(policy.advise("f1", 0, 4000, object_size, {}, "v1").ranges.empty());
+}
+
+TEST_CASE("a new version forgets the layout of the old one", "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  REQUIRE(policy.adopt_version("f1", "v1", {}).released.empty());
+  register_file(policy, "f1");
+  REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size, {}, "v1").ranges.empty());
+
+  auto const forgotten = policy.adopt_version("f1", "v2", {});
+  CHECK(forgotten.version == "v1");
+  REQUIRE(forgotten.released.size() == 1);
+  CHECK(forgotten.released[0].offset() == 0);
+  CHECK(forgotten.released[0].size() == 4000);
+  CHECK_FALSE(policy.has_layout("f1"));
+
+  // A reader of the old version gets no advice, before and after the new layout is registered.
+  CHECK(policy.advise("f1", 0, 4000, object_size, {}, "v1").ranges.empty());
+  register_file(policy, "f1");
+  CHECK(policy.advise("f1", 0, 4000, object_size, {}, "v1").ranges.empty());
+  CHECK_FALSE(policy.advise("f1", 0, 4000, object_size, {}, "v2").ranges.empty());
+
+  // A read of the old version that fails now keeps the new version's layout.
+  CHECK(policy.forget_layout("f1", "v1").empty());
+  CHECK(policy.has_layout("f1"));
+  CHECK(policy.forget_layout("f1", "v2").size() == 1);
+  CHECK_FALSE(policy.has_layout("f1"));
+}
+
+TEST_CASE("a stale handle does not replace the version a newer open recorded", "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  REQUIRE(policy.adopt_version("f1", "v2", {}).released.empty());
+  register_file(policy, "f1");
+  CHECK(policy.adopt_version("f1", "v1", [] { return false; }).released.empty());
+  CHECK(policy.has_layout("f1"));
+  CHECK_FALSE(policy.advise("f1", 0, 4000, object_size, {}, "v2").ranges.empty());
+  CHECK(policy.advise("f1", 0, 4000, object_size, {}, "v1").ranges.empty());
+}
+
+TEST_CASE("released chunks carry the version of their layout", "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  REQUIRE(policy.adopt_version("f1", "v1", {}).released.empty());
+  register_file(policy, "f1");
+  register_file(policy, "f2");
+  REQUIRE_FALSE(policy.advise("f1", 0, 4000, object_size, {}, "v1").ranges.empty());
+  CHECK(policy.advise("f2", 4000, 4000, object_size).ranges.empty());
+  auto const advice = policy.advise("f2", 4000, 4000, object_size);
+  REQUIRE(advice.released.size() == 1);
+  CHECK(advice.released[0].path == "f1");
+  CHECK(advice.released[0].version == "v1");
+}
+
+TEST_CASE("settle lowers what a replacement released after the advice", "[cache][admission]")
+{
+  column_admission policy(config(4000));
+  register_file(policy, "f1");
+  register_file(policy, "f2");
+  std::vector<std::pair<std::string, std::vector<cucascade::io::byte_range>>> seen;
+  auto const record = [&](std::string const& path,
+                          std::string const& /*version*/,
+                          std::span<cucascade::io::byte_range const> ranges) {
+    seen.emplace_back(path, std::vector<cucascade::io::byte_range>(ranges.begin(), ranges.end()));
+  };
+
+  // Nothing was released since the advice: settle does nothing.
+  auto const advice = policy.advise("f1", 0, 4000, object_size);
+  REQUIRE_FALSE(advice.ranges.empty());
+  policy.settle("f1", advice, record);
+  CHECK(seen.empty());
+
+  // Another read replaces a before this one raised its chunks: settle lowers them.
+  CHECK(policy.advise("f2", 4000, 4000, object_size).ranges.empty());
+  auto const replacing = policy.advise("f2", 4000, 4000, object_size);
+  REQUIRE_FALSE(replacing.ranges.empty());
+  policy.settle("f1", advice, record);
+  REQUIRE(seen.size() == 1);
+  CHECK(seen[0].first == "f1");
+  REQUIRE(seen[0].second.size() == 1);
+  CHECK(seen[0].second[0].offset() == 0);
+  CHECK(seen[0].second[0].size() == 4000);
+
+  // The replacing read's own chunks stay admitted: its release came before its advice.
+  seen.clear();
+  policy.settle("f2", replacing, record);
+  CHECK(seen.empty());
 }

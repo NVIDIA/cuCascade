@@ -17,11 +17,11 @@
  */
 
 #include <cucascade/io/column_admission.hpp>
+#include <cucascade/log/logging.hpp>
 
 #include <algorithm>
 #include <limits>
 #include <map>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -184,8 +184,10 @@ void column_admission::register_layout(std::string const& path,
   }
 
   // File indices are never reused, so a forgotten file's index cannot name another file.
+  auto const current = _current_version.find(path);
   layout entry{.file       = static_cast<std::uint32_t>(_layout_of_file.size()),
                .path       = nullptr,
+               .version    = current == _current_version.end() ? std::string{} : current->second,
                .segments   = {},
                .chunk_refs = {}};
   entry.segments.reserve(offsets.size());
@@ -228,11 +230,75 @@ bool column_admission::has_layout(std::string const& path) const
   return _layouts.contains(path);
 }
 
-std::vector<byte_range> column_admission::forget_layout(std::string const& path)
+bool column_admission::is_current(std::string const& path, std::string const& version) const
+{
+  auto const it = _current_version.find(path);
+  return it == _current_version.end() || it->second == version;
+}
+
+bool column_admission::describes(layout const& file, std::string const& version) const
+{
+  return file.version == version ||
+         (file.version.empty() && !_current_version.contains(*file.path));
+}
+
+forgotten_layout column_admission::adopt_version(std::string const& path,
+                                                 std::string const& version,
+                                                 std::function<bool()> const& is_current)
 {
   std::lock_guard lock(_mutex);
+  auto const recorded = _current_version.find(path);
+  if (recorded != _current_version.end() && recorded->second == version) { return {}; }
+  if (is_current && !is_current()) { return {}; }
+  // Allocate the record first; forgetting the old layout allocates only before it changes a count.
+  std::string value   = version;
+  std::string claimed = version;
+  decltype(_current_version) staged;
+  if (recorded == _current_version.end()) {
+    staged.emplace(path, std::string{});
+    _current_version.reserve(_current_version.size() + 1);
+  }
+  forgotten_layout result;
   auto const it = _layouts.find(path);
-  if (it == _layouts.end()) { return {}; }
+  // A layout registered before any version was recorded describes the first one: the caller read
+  // the footer before it opened the path through the cache.
+  bool const claim =
+    it != _layouts.end() && recorded == _current_version.end() && it->second.version.empty();
+  if (it != _layouts.end() && !claim && it->second.version != version) {
+    result.version  = it->second.version;
+    result.released = forget(it);
+  }
+
+  // Nothing below allocates.
+  if (claim) { it->second.version.swap(claimed); }
+  if (recorded == _current_version.end()) {
+    auto node = staged.extract(path);
+    node.mapped().swap(value);
+    _current_version.insert(std::move(node));
+  } else {
+    recorded->second.swap(value);
+  }
+  return result;
+}
+
+std::vector<byte_range> column_admission::forget_layout(std::string const& path,
+                                                        std::string const& version)
+{
+  std::lock_guard lock(_mutex);
+  std::vector<byte_range> released;
+  if (auto const it = _layouts.find(path); it != _layouts.end() && describes(it->second, version)) {
+    released = forget(it);
+  }
+  if (auto const it = _current_version.find(path);
+      it != _current_version.end() && it->second == version) {
+    _current_version.erase(it);
+  }
+  return released;
+}
+
+std::vector<byte_range> column_admission::forget(
+  std::unordered_map<std::string, layout>::iterator it)
+{
   auto& file = it->second;
 
   // Size everything first, so that nothing allocates once a count has changed.
@@ -263,6 +329,7 @@ std::vector<byte_range> column_admission::forget_layout(std::string const& path)
   _layout_of_file[file.file] = nullptr;
   _layouts.erase(it);
   refresh_max_rank();
+  if (!released.empty()) { _release_epoch.fetch_add(1, std::memory_order_release); }
 
   // Segments are sorted, so the released chunks come out in ascending order; merge touching ones.
   auto const chunk = static_cast<std::int64_t>(_config.chunk_bytes);
@@ -386,7 +453,8 @@ column_admission::overlapping(layout const& file, std::uint64_t offset, std::uin
 void column_admission::record(std::string const& path,
                               std::uint64_t offset,
                               std::uint64_t size,
-                              std::uint64_t object_bytes)
+                              std::uint64_t object_bytes,
+                              std::string const& version)
 {
   if (!fits_offset(offset, size) || !fits_offset(object_bytes, 0)) {
     throw std::invalid_argument("column_admission: read range overflows");
@@ -395,7 +463,9 @@ void column_admission::record(std::string const& path,
   if (offset >= end) { return; }
   std::lock_guard lock(_mutex);
   auto const it = _layouts.find(path);
-  if (it == _layouts.end()) { return; }
+  if (it == _layouts.end() || !describes(it->second, version) || !is_current(path, version)) {
+    return;
+  }
   auto const [first, last] = overlapping(it->second, offset, end);
   for (auto seg = first; seg != last; ++seg) {
     auto const begin = std::max(offset, seg->begin);
@@ -408,7 +478,8 @@ admission_advice column_admission::advise(std::string const& path,
                                           std::uint64_t offset,
                                           std::uint64_t size,
                                           std::uint64_t object_bytes,
-                                          released_fn const& on_released)
+                                          released_fn const& on_released,
+                                          std::string const& version)
 {
   if (!fits_offset(offset, size) || !fits_offset(object_bytes, 0)) {
     throw std::invalid_argument("column_admission: read range overflows");
@@ -419,10 +490,14 @@ admission_advice column_admission::advise(std::string const& path,
   if (offset >= end) { return advice; }
   auto const chunk = static_cast<std::uint64_t>(_config.chunk_bytes);
   std::vector<byte_range> wanted;
+  std::pair<std::size_t, std::string> dropped;
 
   {
     std::lock_guard lock(_mutex);
+    // A read of an overwritten version would fill the cache with chunks no later open reads.
+    if (!is_current(path, version)) { return advice; }
     auto const it = _layouts.find(path);
+    if (it != _layouts.end() && !describes(it->second, version)) { return advice; }
     if (it == _layouts.end()) {
       // An unregistered read is not charged to the budget, so advise it only if it fits in what the
       // admitted columns leave free: a larger one would evict cached data to make room, then could
@@ -462,39 +537,20 @@ admission_advice column_admission::advise(std::string const& path,
           col.refused += stop - begin;
         }
       }
-      // Group the released chunks by file, as chunk-aligned ranges, merging touching ones. The
-      // admissions above are already made, and the list is only a hint for the cache, so failing
-      // to build it drops the hint instead of failing the read.
-      try {
-        std::ranges::sort(released);
-        for (auto const& [f, c] : released) {
-          auto const begin = static_cast<std::int64_t>(c * chunk);
-          auto const& name = *_layout_of_file[f]->path;
-          if (advice.released.empty() || advice.released.back().path != name) {
-            advice.released.push_back({name, {}});
-          }
-          auto& ranges = advice.released.back().ranges;
-          if (!ranges.empty() && ranges.back().offset() + ranges.back().size() == begin) {
-            ranges.back() = byte_range(ranges.back().offset(),
-                                       ranges.back().size() + static_cast<std::int64_t>(chunk));
-          } else {
-            ranges.emplace_back(begin, static_cast<std::int64_t>(chunk));
-          }
-        }
-      } catch (std::bad_alloc const&) {
-        advice.released.clear();
-      }
+      if (!released.empty()) { _release_epoch.fetch_add(1, std::memory_order_release); }
       // Under the lock: another read could otherwise admit a released chunk again, and raise its
       // priority, before this one lowers it.
-      if (on_released) {
-        for (auto const& file_ranges : advice.released) {
-          try {
-            on_released(file_ranges.path, file_ranges.ranges);
-          } catch (...) {  // a hint: the admissions above stand
-          }
-        }
-      }
+      dropped = hand_over(released, advice.released, on_released);
     }
+    advice.epoch = _release_epoch.load(std::memory_order_relaxed);
+  }
+  if (dropped.first > 0) {
+    CUCASCADE_LOG_WARN(
+      "column_admission: kept the priority of chunks released in {} file(s) after a read of {} "
+      "({}); they are evicted after the chunks admitted in their place",
+      dropped.first,
+      path,
+      dropped.second);
   }
 
   // Widen to whole cache chunks (clipped to the object) and merge ranges that now touch. Every end
@@ -517,6 +573,102 @@ admission_advice column_admission::advise(std::string const& path,
     advice.ranges.emplace_back(begin, stop - begin);
   }
   return advice;
+}
+
+std::pair<std::size_t, std::string> column_admission::hand_over(
+  std::vector<file_chunk>& chunks,
+  std::vector<released_ranges>& out,
+  released_fn const& on_released) const
+{
+  std::pair<std::size_t, std::string> dropped;
+  if (chunks.empty()) { return dropped; }
+  auto const chunk = static_cast<std::int64_t>(_config.chunk_bytes);
+  std::ranges::sort(chunks);
+  // The admissions are already made, and the ranges are only a hint for the cache, so a failure
+  // drops the hint instead of failing the read.
+  try {
+    for (auto const& [f, c] : chunks) {
+      auto const begin = static_cast<std::int64_t>(c) * chunk;
+      auto const& file = *_layout_of_file[f];
+      if (out.empty() || out.back().path != *file.path) {
+        out.push_back({*file.path, file.version, {}});
+      }
+      auto& ranges = out.back().ranges;
+      if (!ranges.empty() && ranges.back().offset() + ranges.back().size() == begin) {
+        ranges.back() = byte_range(ranges.back().offset(), ranges.back().size() + chunk);
+      } else {
+        ranges.emplace_back(begin, chunk);
+      }
+    }
+  } catch (std::exception const& e) {
+    for (std::size_t k = 0; k < chunks.size(); ++k) {
+      if (k == 0 || chunks[k].first != chunks[k - 1].first) { ++dropped.first; }
+    }
+    dropped.second = e.what();
+    out.clear();
+    return dropped;
+  }
+  if (!on_released) { return dropped; }
+  for (auto const& file : out) {
+    try {
+      on_released(file.path, file.version, file.ranges);
+    } catch (std::exception const& e) {
+      if (dropped.first++ == 0) { dropped.second = e.what(); }
+    } catch (...) {
+      if (dropped.first++ == 0) { dropped.second = "unknown exception"; }
+    }
+  }
+  return dropped;
+}
+
+void column_admission::settle(std::string const& path,
+                              admission_advice const& advice,
+                              released_fn const& on_released,
+                              std::string const& version)
+{
+  if (!on_released || advice.ranges.empty() ||
+      _release_epoch.load(std::memory_order_acquire) == advice.epoch) {
+    return;
+  }
+  auto const chunk = static_cast<std::int64_t>(_config.chunk_bytes);
+  std::string failure;
+  {
+    std::lock_guard lock(_mutex);
+    // A version that was switched or forgotten since has no admitted pieces: lower all of it.
+    auto const it = _layouts.find(path);
+    auto const* file =
+      it != _layouts.end() && describes(it->second, version) && is_current(path, version)
+        ? &it->second
+        : nullptr;
+    try {
+      std::vector<byte_range> lowered;
+      for (auto const& range : advice.ranges) {
+        auto const stop = range.offset() + range.size();
+        for (auto begin = range.offset() / chunk * chunk; begin < stop; begin += chunk) {
+          if (file != nullptr && refs(*file, static_cast<std::uint64_t>(begin / chunk)) != 0) {
+            continue;
+          }
+          if (!lowered.empty() && lowered.back().offset() + lowered.back().size() == begin) {
+            lowered.back() = byte_range(lowered.back().offset(), lowered.back().size() + chunk);
+          } else {
+            lowered.emplace_back(begin, chunk);
+          }
+        }
+      }
+      if (!lowered.empty()) { on_released(path, version, lowered); }
+    } catch (std::exception const& e) {
+      failure = e.what();
+    } catch (...) {
+      failure = "unknown exception";
+    }
+  }
+  if (!failure.empty()) {
+    CUCASCADE_LOG_WARN(
+      "column_admission: kept the priority of chunks of {} released while a read of it was "
+      "advised ({}); they are evicted after the chunks admitted in their place",
+      path,
+      failure);
+  }
 }
 
 std::vector<column_stats> column_admission::stats() const
