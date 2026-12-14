@@ -21,6 +21,7 @@
 #include <cucascade/exec/invocable.hpp>
 #include <cucascade/io/byte_range.hpp>
 #include <cucascade/io/object_identity.hpp>
+#include <cucascade/io/range.hpp>
 
 #include <cuda/stream>
 #include <cuda_runtime.h>
@@ -222,27 +223,6 @@ class io_object_metadata {
   virtual ~io_object_metadata() = default;
 };
 
-struct range {
-  std::size_t offset{0};
-  std::size_t size{0};
-
-  [[nodiscard]] std::size_t end() const noexcept
-  {
-    return size > std::numeric_limits<std::size_t>::max() - offset
-             ? std::numeric_limits<std::size_t>::max()
-             : offset + size;
-  }
-
-  [[nodiscard]] bool empty() const noexcept { return size == 0; }
-};
-
-[[nodiscard]] inline range intersect(range lhs, range rhs) noexcept
-{
-  auto const begin = std::max(lhs.offset, rhs.offset);
-  auto const end   = std::min(lhs.end(), rhs.end());
-  return end > begin ? range{begin, end - begin} : range{begin, 0};
-}
-
 struct slice {
   slice() noexcept = default;
 
@@ -312,6 +292,57 @@ struct write_slice {
   std::uint8_t const* src{nullptr};
 };
 
+/**
+ * @brief Told exactly once whether the bytes of a @c host_fragment arrived.
+ *
+ * The first @ref settle counts and later ones are ignored, so every path that can end a
+ * fragment may report it.  A completion nobody settled reports failure when it is destroyed: a
+ * fragment that was dropped on the way never looks filled.
+ */
+class host_fragment_completion final {
+ public:
+  using callback_type = exec::invocable<void(bool) noexcept>;
+
+  template <typename Callback>
+  explicit host_fragment_completion(Callback&& callback)
+    : _callback(std::forward<Callback>(callback))
+  {
+  }
+
+  host_fragment_completion(host_fragment_completion const&)            = delete;
+  host_fragment_completion& operator=(host_fragment_completion const&) = delete;
+
+  ~host_fragment_completion() { settle(false); }
+
+  /// Report the outcome: @p success only if every byte of the fragment was written.
+  void settle(bool success) noexcept
+  {
+    if (!_settled.exchange(true, std::memory_order_acq_rel)) { _callback(success); }
+  }
+
+  [[nodiscard]] bool settled() const noexcept { return _settled.load(std::memory_order_acquire); }
+
+ private:
+  std::atomic<bool> _settled{false};
+  callback_type _callback;
+};
+
+/**
+ * @brief One destination of a scattered host read: the file bytes @c file go to @c data.
+ *
+ * The general form of a fragmented destination: any memory with an owner, not only a cache
+ * chunk (@c cache::as_host_fragment adapts one).  @c owner keeps the memory alive for as long as
+ * the read may write to it and may be null for memory the caller keeps itself; @c completion,
+ * when set, is settled exactly once, with success only if every byte of @c file inside the
+ * object reached @c data.
+ */
+struct host_fragment {
+  range file;
+  std::uint8_t* data{nullptr};
+  std::shared_ptr<void> owner{};
+  std::shared_ptr<host_fragment_completion> completion{};
+};
+
 struct host_buffer {
   host_buffer() noexcept = default;
 
@@ -350,7 +381,37 @@ struct host_buffer {
     return std::get<std::vector<cache::cached_chunk*>>(buffer);
   }
 
-  std::variant<std::monostate, std::uint8_t*, std::vector<cache::cached_chunk*>> buffer;
+  /**
+   * @brief A scattered destination: fragments sorted by file offset, not overlapping, each
+   *        inside the slice's range.
+   *
+   * Served by the managed execution path (@c ioctx::enable_managed_execution), which reads
+   * straight into the fragments.  The reactors' own queues take cache chunks only: without that
+   * path the read fails with @c std::errc::not_supported and every fragment is settled as failed.
+   * The read resolves to the bytes written into fragments.  Success is per request: when any
+   * fragment of a slice fails, all of its fragments are settled as failed.
+   */
+  explicit host_buffer(std::vector<host_fragment> scattered) : buffer(std::move(scattered))
+  {
+    assert(!std::get<std::vector<host_fragment>>(buffer).empty());
+  }
+
+  [[nodiscard]] bool is_scattered() const noexcept
+  {
+    return std::holds_alternative<std::vector<host_fragment>>(buffer);
+  }
+
+  [[nodiscard]] std::span<host_fragment const> scattered() const noexcept
+  {
+    if (!is_scattered()) return {};
+    return std::get<std::vector<host_fragment>>(buffer);
+  }
+
+  std::variant<std::monostate,
+               std::uint8_t*,
+               std::vector<cache::cached_chunk*>,
+               std::vector<host_fragment>>
+    buffer;
 };
 
 struct device_buffer {
@@ -527,6 +588,8 @@ struct prepared_io_slice {
   [[nodiscard]] bool is_fragmented() const noexcept { return h_buffer.is_fragmented(); }
 
   [[nodiscard]] bool is_contiguous() const noexcept { return h_buffer.is_contiguous(); }
+
+  [[nodiscard]] bool is_scattered() const noexcept { return h_buffer.is_scattered(); }
 
   [[nodiscard]] bool has_host_request() const noexcept { return !h_buffer.needs_staging(); }
 

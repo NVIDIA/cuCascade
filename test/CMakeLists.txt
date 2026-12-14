@@ -179,6 +179,41 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
                                                    CUDA::cudart_static)
 
   add_test(NAME cucascade_io_tests COMMAND cucascade_io_tests)
+
+  # Host-only tests of the I/O execution contract (io_execution.hpp).  They make
+  # no CUDA call and need no GPU, so the binary has its own main instead of
+  # unittest.cpp, which initializes CUDA and RMM; CTest runs it with every GPU
+  # hidden to keep it that way.  The contract headers are header-only and
+  # downstream users build them with -Werror, so this target does too.
+  add_executable(
+    cucascade_io_exec_tests
+    io/execution/test_arena_slots.cpp
+    io/execution/test_cuda_copy_engine.cpp
+    io/execution/test_execution_ledger.cpp
+    io/execution/test_fake_backend.cpp
+    io/execution/test_host_block_pool.cpp
+    io/execution/test_lane_exec_context.cpp
+    io/execution/test_managed_ioctx.cpp
+    io/execution/test_managed_reader.cpp
+    io/execution/test_range_planner.cpp
+    io/execution/test_read_handle.cpp
+    io/execution/test_read_route.cpp
+    io/execution/test_rest_rx_context.cpp
+    io/execution/test_uring_exec_context.cpp
+    # Replaces the global operator new for the whole test binary
+    utils/allocation_counter.cpp)
+  target_compile_options(cucascade_io_exec_tests
+                         PRIVATE ${CUCASCADE_CXX_WARNING_FLAGS})
+  target_include_directories(
+    cucascade_io_exec_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/utils
+            ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(cucascade_io_exec_tests PRIVATE cucascade_io
+                                                        Catch2::Catch2WithMain)
+  add_test(NAME cucascade_io_exec_tests COMMAND cucascade_io_exec_tests)
+  set_tests_properties(
+    cucascade_io_exec_tests PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES="
+                                       TIMEOUT 600)
 endif()
 
 if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)

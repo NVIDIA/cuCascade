@@ -20,6 +20,7 @@
 
 #include <cucascade/exec/invocable.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
+#include <cucascade/io/execution/read_route.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/types.hpp>
 
@@ -32,7 +33,9 @@
 #endif
 
 #include <exception>
+#include <memory>
 #include <span>
+#include <utility>
 
 namespace cucascade::io {
 
@@ -258,8 +261,8 @@ class datasource : public cudf::io::datasource {
 
   /// True iff reads and prefetches through this datasource consult the
   /// ioctx's @c fs_cache: the ioctx has one initialized and its backend can use
-  /// it.  Computed live, so it tracks the ioctx's @c initialize_cache /
-  /// @c shutdown_cache transitions.  Defers to @c ioctx::uses_fs_cache.
+  /// it, and no route is bound (@ref bind_route).  Computed live, so it tracks the
+  /// ioctx's @c initialize_cache / @c shutdown_cache transitions.
   [[nodiscard]] bool uses_fs_cache() const noexcept;
 
   /// Diagnostics: how long demand reads through this datasource waited on its
@@ -276,6 +279,31 @@ class datasource : public cudf::io::datasource {
     return chunks ? chunks->size() : 0;
   }
 
+  // ---- Assigned execution ----------------------------------------------------
+
+  /**
+   * @brief Send every read of this datasource to @p route (execution/read_route.hpp), or back
+   *        to the @c ioctx with a null route.
+   *
+   * A bound datasource never enters the balancing or the staging of its @c ioctx: each
+   * @c host_read / @c device_read form, synchronous or not, becomes one call on the route, which
+   * reads on the context, under the lease and into the storage its owner admitted.  The futures
+   * keep their contract (a device read finishes once its copy has run on the read's stream), and
+   * ranges are clamped to the object's size as before.  The object's identity, its metadata and
+   * the metadata store are untouched.
+   *
+   * The prefetching cache is out of the picture while a route is bound: @ref uses_fs_cache is
+   * false, @ref fadvise does nothing and @ref prefetch_async reports @c no_cache.  Read-ahead on
+   * this path is the business of whoever owns the route (see @c read_handle).
+   *
+   * Per-scan state, like the cache handle: @ref duplicate does not copy it.  Bind before the
+   * scan reads and do not rebind while reads are in flight.
+   */
+  void bind_route(std::shared_ptr<read_route> route) noexcept { _route = std::move(route); }
+
+  /// The route reads go to, or null when they go to the @c ioctx.
+  [[nodiscard]] std::shared_ptr<read_route> const& route() const noexcept { return _route; }
+
   /// Whether the backend serving this datasource would rather be handed one
   /// batched request than a stream of small reads.  See @c ioctx::prefers_bulk_io.
   [[nodiscard]] bool prefers_bulk_io() const noexcept;
@@ -286,6 +314,8 @@ class datasource : public cudf::io::datasource {
   /// Handle of the most recent insert into the prefetching cache, or empty
   /// if none was made.  Disposing it lets the cache reclaim the request.
   cache::cache_handle _prefetch_handle;
+  /// Where reads go instead of @c _io_ctx, when set (@ref bind_route).
+  std::shared_ptr<read_route> _route;
 };
 
 /// Open a datasource for @p path on @p io_ctx: creates the backend-appropriate

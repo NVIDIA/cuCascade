@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cucascade/exec/semi_future.hpp>
+#include <cucascade/io/execution/context.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/io_request.hpp>
 #include <cucascade/io/reactor_affinity.hpp>
@@ -387,6 +388,61 @@ class templated_ioctx : public ioctx {
     std::optional<std::size_t> alignment = std::nullopt) const noexcept override
   {
     return Reactor::align_and_coalesce(ranges, alignment);
+  }
+
+  /// The RX contexts of every reactor that exposes one, in pool order: @c reactor.rx(), then --
+  /// for a reactor that also serves host memory through a path of its own (cuFile:
+  /// @c reactor.host_rx()) -- that one.  None for a reactor type without a leased read path.
+  [[nodiscard]] std::vector<std::shared_ptr<rx_context>> rx_contexts() override
+  {
+    std::vector<std::shared_ptr<rx_context>> contexts;
+    auto const self = this->shared_from_this();
+    if constexpr (requires(Reactor& reactor) {
+                    { reactor.rx() } -> std::convertible_to<rx_context&>;
+                  }) {
+      contexts.reserve(2 * _reactors.size());
+      for (auto& reactor : _reactors) {
+        rx_context& context = reactor->rx();
+        contexts.emplace_back(self, &context);
+      }
+    }
+    if constexpr (requires(Reactor& reactor) {
+                    { reactor.host_rx() } -> std::convertible_to<rx_context&>;
+                  }) {
+      contexts.reserve(2 * _reactors.size());
+      for (auto& reactor : _reactors) {
+        rx_context& context = reactor->host_rx();
+        contexts.emplace_back(self, &context);
+      }
+    }
+    return contexts;
+  }
+
+  /// The TX contexts of every reactor that exposes one, in pool order (@c reactor.tx(), then
+  /// @c reactor.host_tx()).
+  [[nodiscard]] std::vector<std::shared_ptr<tx_context>> tx_contexts() override
+  {
+    std::vector<std::shared_ptr<tx_context>> contexts;
+    auto const self = this->shared_from_this();
+    if constexpr (requires(Reactor& reactor) {
+                    { reactor.tx() } -> std::convertible_to<tx_context&>;
+                  }) {
+      contexts.reserve(2 * _reactors.size());
+      for (auto& reactor : _reactors) {
+        tx_context& context = reactor->tx();
+        contexts.emplace_back(self, &context);
+      }
+    }
+    if constexpr (requires(Reactor& reactor) {
+                    { reactor.host_tx() } -> std::convertible_to<tx_context&>;
+                  }) {
+      contexts.reserve(2 * _reactors.size());
+      for (auto& reactor : _reactors) {
+        tx_context& context = reactor->host_tx();
+        contexts.emplace_back(self, &context);
+      }
+    }
+    return contexts;
   }
 
   /**

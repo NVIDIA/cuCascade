@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cucascade/io/cufile/config.hpp>
+#include <cucascade/io/execution/lane_context.hpp>
 #include <cucascade/io/io_request.hpp>
 #include <cucascade/io/templated_ioctx.hpp>
 #include <cucascade/io/types.hpp>
@@ -179,6 +180,29 @@ class cufile_reactor {
 
   [[nodiscard]] config const& get_config() const noexcept { return _config; }
 
+  /**
+   * @brief The execution contexts of this reactor's GPU (see @c io_execution.hpp).
+   *
+   * @ref rx and @ref tx move bytes between a file and attached device memory on lanes of their
+   * own (@c config::exec_lanes): a lane is the execution unit, and a lease reserves lanes
+   * together with slots of the GPU's arena (@c execution_request::device_slots,
+   * @c execution_context::checkout_slots).  The arena is the one the reactor's own lanes use, so
+   * a reserved slot is out of their reach and a slot they hold is not reservable.  The lanes
+   * start with the first use; the contexts report no slots, and refuse work, while the reactor
+   * is not running.
+   *
+   * A file cuFile could not register is refused there (@c io_exec_errc::not_supported) rather
+   * than bounced: read or write it through @ref host_rx / @ref host_tx into host storage the
+   * admitter accounts for, and copy.  The device contexts never fill the HOST prefetch cache.
+   */
+  [[nodiscard]] rx_context& rx() noexcept;
+  [[nodiscard]] tx_context& tx() noexcept;
+  /// The host contexts of the reactor's host-only ring: host reads, host writes and flushes.
+  [[nodiscard]] rx_context& host_rx() noexcept { return _host.rx(); }
+  [[nodiscard]] tx_context& host_tx() noexcept { return _host.tx(); }
+  /// The lanes behind @ref rx and @ref tx.
+  [[nodiscard]] lane_exec_context& execution() noexcept;
+
   /// Zero: the arena is not a cache-chunk staging area (the reactor does not
   /// serve the prefetching cache), so there is no chunk size for a cache to
   /// match.
@@ -270,6 +294,7 @@ class cufile_reactor {
   struct copy_job;
   struct completer;
   struct trace_state;
+  struct exec_state;
 
   /// Cut a device request into the segments its lanes will serve.
   [[nodiscard]] std::vector<segment> plan(grouped_io_request const& request) const;
@@ -314,6 +339,8 @@ class cufile_reactor {
   std::unique_ptr<completer> _completer;
   /// CUCASCADE_CUFILE_TRACE's counters for this reactor; null when it is unset.
   std::unique_ptr<trace_state> _trace;
+  /// The lanes and the transport of the execution contexts (see @ref rx).
+  std::unique_ptr<exec_state> _exec;
   /// Set while the reactor shuts down: a lane waiting for an arena slot gives up.
   std::atomic<bool> _stopping{false};
   std::atomic<std::size_t> _queued_bytes{0};

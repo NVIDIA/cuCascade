@@ -59,6 +59,10 @@ void config::validate() const
   if (max_recv_iovecs == 0 || max_recv_iovecs > 1024) {
     invalid("max_recv_iovecs", "must be in [1, 1024]");
   }
+  if (metadata_connections >= max_connections) {
+    invalid("metadata_connections", "must be below max_connections");
+  }
+  if (exec_target_bytes == 0) { invalid("exec_target_bytes", "must be > 0"); }
   if (queue_depth < 2 * max_connections || queue_depth > 32768) {
     invalid("queue_depth", "must be >= 2 * max_connections and <= 32768");
   }

@@ -25,6 +25,7 @@
 #include <cucascade/io/tiered_queue.hpp>
 #include <cucascade/io/types.hpp>
 #include <cucascade/io/uring/config.hpp>
+#include <cucascade/io/uring/exec_context.hpp>
 #include <cucascade/io/uring/types.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 
@@ -357,6 +358,15 @@ class uring_reactor {
 
   void enqueue(std::unique_ptr<grouped_io_request> request) noexcept;
 
+  /// The reactor's execution contexts: reads into and writes from attached host spans on a ring
+  /// of their own (see @c uring::exec_context), with this reactor's placement.  Leased work
+  /// submitted there never shares a queue with the requests of @ref enqueue.  Valid while the
+  /// reactor is; stopped by @ref shutdown and usable again afterwards.
+  [[nodiscard]] rx_context& rx() noexcept { return _exec->rx(); }
+  [[nodiscard]] tx_context& tx() noexcept { return _exec->tx(); }
+  /// The object behind @ref rx and @ref tx.
+  [[nodiscard]] exec_context& execution() noexcept { return *_exec; }
+
   /// Approximate bytes not yet converted from logical slices to physical ops,
   /// plus the bytes of staged writes whose device-to-host copy is still pending
   /// on the caller's stream (they hold staging blocks without any I/O in flight).
@@ -514,6 +524,9 @@ class uring_reactor {
   queue_delay_atomics _gauge_queue_delay_low;
   /// Record one request's queue delay (worker thread only).
   void record_queue_delay(grouped_io_request const& request) noexcept;
+
+  /// The ring of the execution contract (see @ref rx).
+  std::shared_ptr<exec_context> _exec;
 
   /// config::slices_per_pass with 0 (no cap) mapped to SIZE_MAX; read once at
   /// construction.

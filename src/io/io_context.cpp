@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include "execution/managed_execution.hpp"
+
 #include <cucascade/cuda/event.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/io/cache/config.hpp>
@@ -369,6 +371,47 @@ exec::semi_future<size_t> ioctx::device_readv_async_io(const io_object& obj,
   } catch (...) {
     return exec::make_semi_future<size_t>(std::current_exception());
   }
+}
+
+exec::semi_future<size_t> ioctx::host_device_readv_async_io(
+  const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept
+{
+  // A copy, so that a read in flight keeps the path while it is being disabled.
+  if (auto const managed = _managed;
+      managed != nullptr && detail::managed_execution::takes(slices)) {
+    return managed->readv(obj, std::move(slices));
+  }
+  // The reactors' own queues fill cache chunks, not general fragments: say so instead of
+  // handing them a destination they do not know.
+  if (std::any_of(slices.begin(), slices.end(), [](prepared_io_slice const& slice) {
+        return slice.is_scattered();
+      })) {
+    detail::settle_scattered(slices, false);
+    for (auto& slice : slices) {
+      if (slice.on_complete != nullptr) { (*slice.on_complete)(slice.h_buffer.fragments(), false); }
+    }
+    try {
+      throw_errc(std::errc::not_supported,
+                 "ioctx: scattered host fragments need the managed execution path");
+    } catch (...) {
+      return exec::make_semi_future<size_t>(std::current_exception());
+    }
+  }
+  return mixed_readv_async_io(obj, std::move(slices));
+}
+
+void ioctx::enable_managed_execution(managed_execution_config config)
+{
+  auto managed = std::make_shared<detail::managed_execution>(*this, std::move(config));
+  disable_managed_execution();
+  _managed = std::move(managed);
+}
+
+void ioctx::disable_managed_execution() noexcept
+{
+  auto const managed = std::move(_managed);
+  _managed.reset();
+  if (managed != nullptr) { managed->close(); }
 }
 
 // ---------------------------------------------------------------------------

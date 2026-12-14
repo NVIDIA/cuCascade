@@ -23,6 +23,9 @@
 #include <cucascade/io/cufile/cufile_api.hpp>
 #include <cucascade/io/cufile/cufile_reactor.hpp>
 #include <cucascade/io/cufile/detail.hpp>
+#include <cucascade/io/execution/arena_slots.hpp>
+#include <cucascade/io/execution/lane_context.hpp>
+#include <cucascade/io/execution/request_state.hpp>
 #include <cucascade/io/io_utils.hpp>
 #include <cucascade/log/logging.hpp>
 
@@ -32,6 +35,7 @@
 #include <cuda_runtime_api.h>
 
 #include <sys/prctl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -94,24 +98,49 @@ struct arena_shape {
 /// Device memory registered with cuFile (per slot or as a whole) and shared by the reactors of
 /// its GPU: read slots and write slots of one size.  A slot whose last use could not be shown to
 /// have ended is retired: never handed out again.
-class device_arena {
+///
+/// The slots are accounted by two @c arena_slots pools (read, write), which every user of the
+/// arena draws on: the lanes of the reactors take a slot per segment and wait for one, while a
+/// lease of an execution context reserves slots up front (see @c lane_exec_context), so that
+/// nothing it admitted ever waits for one.  A lane never sees a slot a lease reserved.
+class device_arena : public std::enable_shared_from_this<device_arena> {
  public:
   /// @p shape has representable bytes.
-  device_arena(int device, arena_shape shape) : _device(device), _shape(shape)
+  device_arena(int device, arena_shape shape)
+    : _device(device),
+      _shape(shape),
+      // The host bookkeeping first, so a failure to allocate it leaves no device memory behind;
+      // with room for every registration and free slot, register_slots() never allocates.
+      _read_slots(
+        shape.read_slots, shape.slot_bytes, 0, storage_placement{storage_kind::device, -1, device}),
+      _write_slots(shape.write_slots,
+                   shape.slot_bytes,
+                   shape.read_slots * shape.slot_bytes,
+                   storage_placement{storage_kind::device, -1, device})
   {
-    // The host bookkeeping first, so a failure to allocate it leaves no device memory behind;
-    // with room for every registration and free slot, register_slots() never allocates.
     _registered.assign(shape.read_slots + shape.write_slots, false);
     _registrations.reserve(shape.per_slot ? shape.read_slots + shape.write_slots : 1);
-    for (std::size_t kind = 0; kind < 2; ++kind) {
-      for (auto& list : _free[kind]) {
-        list.reserve(kind == 0 ? shape.read_slots : shape.write_slots);
-      }
-    }
     rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
     void* base = nullptr;
     CUCASCADE_CUDA_TRY(cudaMalloc(&base, *shape.bytes()));
     _base = static_cast<std::uint8_t*>(base);
+    _read_slots.set_base(_base);
+    _write_slots.set_base(_base);
+  }
+
+  /// Make every slot checked out as a span keep the arena (its memory and its accounting) alive.
+  /// Once, right after the arena was made shared.
+  void bind_owner() noexcept
+  {
+    _read_slots.keep_alive(weak_from_this());
+    _write_slots.keep_alive(weak_from_this());
+  }
+
+  /// The read or the write slots, for an execution context to reserve and check out of.  The
+  /// pointer keeps the arena alive.
+  [[nodiscard]] std::shared_ptr<arena_slots> slots(bool writing)
+  {
+    return std::shared_ptr<arena_slots>(shared_from_this(), &pool(writing));
   }
 
   /// Register with cuFile every slot no registration covers yet (the whole arena when it is
@@ -144,14 +173,10 @@ class device_arena {
       _registrations.push_back(_base);
       _registered.assign(slots, true);
     }
-    // The read slots, then the write slots, each split by registration.
-    for (auto& kind : _free) {
-      for (auto& list : kind) {
-        list.clear();
-      }
-    }
-    for (std::size_t i = 0; i < slots; ++i) {
-      _free[i < _shape.read_slots ? 0 : 1][_registered[i] ? 1 : 0].push_back(i * _shape.slot_bytes);
+    // The read slots and the write slots, each split by registration.
+    for (auto* const kind : {&_read_slots, &_write_slots}) {
+      kind->lay_out(
+        [this](std::size_t slot) -> bool { return _registered[slot / _shape.slot_bytes]; });
     }
     if (on_device && caller != _device) { std::ignore = cudaSetDevice(caller); }
     return static_cast<std::size_t>(std::count(_registered.begin(), _registered.end(), false));
@@ -188,10 +213,9 @@ class device_arena {
   [[nodiscard]] bool covers(config const& cfg) const
   {
     auto const want = arena_shape::of(cfg);
-    std::lock_guard const lock(_mutex);
     return want.slot_bytes <= _shape.slot_bytes && want.per_slot == _shape.per_slot &&
-           want.read_slots <= _shape.read_slots - _retired[0] &&
-           want.write_slots <= _shape.write_slots - _retired[1];
+           want.read_slots <= _read_slots.in_service() &&
+           want.write_slots <= _write_slots.in_service();
   }
 
   /// The shape of an arena that covers both this one and @p cfg (registered as @p cfg asks): as
@@ -211,66 +235,50 @@ class device_arena {
   /// be in flight at once.
   [[nodiscard]] std::size_t read_slot_count() const noexcept { return _shape.read_slots; }
 
-  /// The offset of a free read or write slot -- a registered one while there is one -- the
-  /// caller's until it gives it back or retires it.  Waits for one while the GPU's other
-  /// reactors hold them all.  nullopt once @p stopping is set (see @ref wake_all), or once every
-  /// slot of the kind is retired.
+  /// The offset of a free read or write slot no lease reserved -- a registered one while there is
+  /// one -- the caller's until it gives it back or retires it.  Waits for one while the GPU's
+  /// other reactors and the leases of its execution contexts hold them all.  nullopt once
+  /// @p stopping is set (see @ref wake_all), or once every slot of the kind is retired.
   [[nodiscard]] std::optional<std::size_t> take_slot(bool writing,
                                                      std::atomic<bool> const& stopping)
   {
-    std::size_t const kind = writing ? 1 : 0;
-    std::unique_lock lock(_mutex);
-    auto& free = _free[kind];
-    _freed.wait(lock, [&] {
-      return stopping.load(std::memory_order_acquire) || !free[0].empty() || !free[1].empty() ||
-             _retired[kind] == total(kind);
-    });
-    if (stopping.load(std::memory_order_acquire) || (free[0].empty() && free[1].empty())) {
-      return std::nullopt;
-    }
-    auto& from      = free[1].empty() ? free[0] : free[1];
-    auto const slot = from.back();
-    from.pop_back();
-    return slot;
+    return pool(writing).take(stopping);
   }
 
   /// Wake every lane waiting in take_slot, so one whose reactor set its stop flag returns.
   void wake_all() noexcept
   {
-    {
-      // A waiter checks the flag under the lock: taking it orders the flag before the wake-up.
-      std::lock_guard const lock(_mutex);
-    }
-    _freed.notify_all();
+    _read_slots.wake_all();
+    _write_slots.wake_all();
   }
 
-  void give_slot(bool writing, std::size_t slot) noexcept
-  {
-    {
-      std::lock_guard const lock(_mutex);
-      // Never grows past its first size.
-      _free[writing ? 1 : 0][_registered[slot / _shape.slot_bytes] ? 1 : 0].push_back(slot);
-    }
-    _freed.notify_all();
-  }
+  void give_slot(bool writing, std::size_t slot) noexcept { pool(writing).give(slot); }
 
   /// Keep a taken slot out of service for good.  Returns the slots of its kind still in service.
-  std::size_t retire_slot(bool writing) noexcept
+  std::size_t retire_slot(bool writing) noexcept { return pool(writing).retire(); }
+
+  /// Whether @p address lies in the arena.
+  [[nodiscard]] bool contains(std::uint8_t const* address) const noexcept
   {
-    std::size_t const kind = writing ? 1 : 0;
-    std::size_t left       = 0;
-    {
-      std::lock_guard const lock(_mutex);
-      left = total(kind) - ++_retired[kind];
-    }
-    _freed.notify_all();  // a lane waiting for the last one gives up
-    return left;
+    return _read_slots.contains(address) || _write_slots.contains(address);
+  }
+
+  /// The (buffer base, offset into it) pair cuFile takes for @p address: that of its slot when it
+  /// lies in the arena (see the overload above), else the address itself and 0 -- memory cuFile
+  /// has no registration for, which its driver moves through its own bounce buffers.
+  [[nodiscard]] std::pair<std::uint8_t*, std::size_t> io_address(
+    std::uint8_t* address) const noexcept
+  {
+    if (!contains(address)) { return {address, 0}; }
+    auto const offset = static_cast<std::size_t>(address - _base);
+    auto const slot   = offset - offset % _shape.slot_bytes;
+    return io_address(slot, offset - slot);
   }
 
  private:
-  [[nodiscard]] std::size_t total(std::size_t kind) const noexcept
+  [[nodiscard]] arena_slots& pool(bool writing) noexcept
   {
-    return kind == 0 ? _shape.read_slots : _shape.write_slots;
+    return writing ? _write_slots : _read_slots;
   }
 
   int _device;
@@ -280,13 +288,10 @@ class device_arena {
   std::vector<std::uint8_t*> _registrations;
   /// Whether a registration covers slot i (at arena offset i * slot_bytes).
   std::vector<bool> _registered;
-  mutable std::mutex _mutex;
-  std::condition_variable _freed;
-  /// Offsets of the free read slots ([0]) and of the free write slots ([1]), the unregistered
-  /// ones ([..][0]) apart from the registered ones ([..][1]).
-  std::array<std::array<std::vector<std::size_t>, 2>, 2> _free;
-  /// Retired read slots ([0]) and write slots ([1]).
-  std::array<std::size_t, 2> _retired{};
+  /// The accounting of the read slots and of the write slots: which are free (the registered
+  /// ones handed out first), a lease's, out, or retired.
+  arena_slots _read_slots;
+  arena_slots _write_slots;
 };
 
 namespace {
@@ -494,7 +499,8 @@ std::shared_ptr<device_arena> arena_of(int device, config const& cfg)
                                 "'s current one and the requested one (" + shape.describe() +
                                 ") is larger than the address space");
   }
-  auto grown        = std::make_shared<device_arena>(device, shape);
+  auto grown = std::make_shared<device_arena>(device, shape);
+  grown->bind_owner();
   auto unregistered = grown->register_slots();
   auto previous     = std::exchange(arena, std::move(grown));
   if (previous != nullptr) {
@@ -632,6 +638,172 @@ class sync_transport final : public cufile_reactor::transport {
     return cufile_api::get()->write(
       handle, arena, size, static_cast<off_t>(file_offset), static_cast<off_t>(arena_offset));
   }
+};
+
+/**
+ * @brief How the lanes of a reactor's execution contexts move bytes: one cuFile call between a
+ *        registered file and device memory.
+ *
+ * The memory is whatever the submitter attached: a slot of the GPU's arena takes cuFile's direct
+ * path (through the registration that covers it), any other device memory is moved by cuFile's
+ * driver through its own bounce buffers.  Nothing is staged here and no stream is touched: the
+ * submitter owns the memory for the length of the operation, so nothing else may have work
+ * pending on it.
+ *
+ * A file cuFile could not register is refused when it is submitted (@ref accepts): its bytes
+ * need host staging and an H2D copy, which is what the reactor's host contexts and a copy engine
+ * are for, and which an admitter has to account for before it grants anything.
+ */
+class exec_lane_transport final : public lane_transport {
+ public:
+  explicit exec_lane_transport(int device) : _device(device) {}
+
+  /// The arena whose registrations cover the slots, or null while the reactor is not running.
+  void bind(std::shared_ptr<device_arena> arena)
+  {
+    std::lock_guard const lock(_mutex);
+    _arena = std::move(arena);
+  }
+
+  [[nodiscard]] std::exception_ptr accepts(io_object const& object,
+                                           io_direction) const noexcept override
+  {
+    try {
+      auto const* file = dynamic_cast<cufile_io_object const*>(&object);
+      if (file == nullptr) {
+        return make_exec_error(io_exec_errc::not_supported,
+                               "cufile: the object was not opened by a cuFile context");
+      }
+      if (!file->cufile_registered()) {
+        return make_exec_error(
+          io_exec_errc::not_supported,
+          "cufile: the file has no cuFile handle; read it through the host context");
+      }
+      if (arena() == nullptr) {
+        return make_exec_error(io_exec_errc::not_supported, "cufile: the reactor is not running");
+      }
+      return nullptr;
+    } catch (...) {
+      return std::current_exception();
+    }
+  }
+
+  /// Once per lane: every cuFile call of the lane is on this GPU.
+  void enter_lane(io_direction, std::size_t) override
+  {
+    CUCASCADE_CUDA_TRY(injected_or(cudaSetDevice(_device), worker_setup_failure));
+  }
+
+  /**
+   * One cuFile read.  cuFile DMAs whole blocks and must not be asked to read past the end of the
+   * file (see cufile_reactor::read_cufile), so a range ending in the file's partial last block
+   * is two calls: the whole blocks now, the rest of the file when the lane calls again.
+   */
+  [[nodiscard]] std::size_t read(io_object const& object,
+                                 std::uint64_t offset,
+                                 std::uint8_t* dst,
+                                 std::size_t size) override
+  {
+    auto const& file    = static_cast<cufile_io_object const&>(object);
+    auto const begin    = static_cast<std::size_t>(offset);
+    auto const end      = std::min(begin + size, std::max(begin, file.size()));
+    auto const body_end = std::max(begin, io_utils::align_down(end, IO_BLOCK_SIZE));
+    auto const stop     = body_end > begin ? body_end : end;
+    if (stop <= begin) { return 0; }
+    auto const [buffer, buffer_offset] = io_address(dst);
+    ssize_t n                          = -1;
+    for (int attempt = 0; attempt < read_attempts && n < 0; ++attempt) {
+      n = cufile_api::get()->read(file.cufile_handle(),
+                                  buffer,
+                                  stop - begin,
+                                  static_cast<off_t>(begin),
+                                  static_cast<off_t>(buffer_offset));
+    }
+    return transferred(n, "cuFileRead");
+  }
+
+  /**
+   * One step of a write: [head | body | tail], the body on granule boundaries (what cuFile
+   * writes), a head and a tail shorter than a granule (copied to host memory and written through
+   * the file's buffered descriptor).  The lane calls again for what is left.
+   */
+  [[nodiscard]] std::size_t write(io_object const& object,
+                                  std::uint64_t offset,
+                                  std::uint8_t const* src,
+                                  std::size_t size) override
+  {
+    auto const& file      = static_cast<cufile_io_object const&>(object);
+    auto const block      = write_granule();
+    auto const begin      = static_cast<std::size_t>(offset);
+    auto const end        = begin + size;
+    auto const body_begin = std::min(end, io_utils::align_up(begin, block));
+    auto const body_end   = std::max(body_begin, io_utils::align_down(end, block));
+    if (begin < body_begin) { return write_edge(file, begin, src, body_begin - begin); }
+    if (body_begin == body_end) { return write_edge(file, begin, src, end - begin); }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): cuFile's write takes a void*
+    auto const [buffer, buffer_offset] = io_address(const_cast<std::uint8_t*>(src));
+    auto const n                       = transferred(cufile_api::get()->write(file.cufile_handle(),
+                                                        buffer,
+                                                        body_end - body_begin,
+                                                        static_cast<off_t>(body_begin),
+                                                        static_cast<off_t>(buffer_offset)),
+                               "cuFileWrite");
+    if (n < block) {
+      throw std::system_error(std::make_error_code(std::errc::io_error),
+                              "cuFileWrite: wrote less than a granule");
+    }
+    // A short write continues from the last whole granule: cuFile takes aligned offsets only.
+    return io_utils::align_down(n, block);
+  }
+
+  void flush(io_object const& object) override
+  {
+    uring::uring_reactor::flush(static_cast<cufile_io_object const&>(object));
+  }
+
+ private:
+  [[nodiscard]] std::shared_ptr<device_arena> arena() const
+  {
+    std::lock_guard const lock(_mutex);
+    return _arena;
+  }
+
+  [[nodiscard]] std::pair<std::uint8_t*, std::size_t> io_address(std::uint8_t* address) const
+  {
+    auto const owner = arena();
+    return owner != nullptr ? owner->io_address(address)
+                            : std::pair<std::uint8_t*, std::size_t>{address, 0};
+  }
+
+  /// Write @p size bytes (less than a granule) of device memory at @p offset through host
+  /// memory.
+  [[nodiscard]] static std::size_t write_edge(cufile_io_object const& file,
+                                              std::size_t offset,
+                                              std::uint8_t const* src,
+                                              std::size_t size)
+  {
+    thread_local std::vector<std::uint8_t> edge;
+    if (edge.size() < size) { edge.resize(std::max(size, write_granule())); }
+    CUCASCADE_CUDA_TRY(cudaMemcpy(edge.data(), src, size, cudaMemcpyDeviceToHost));
+    for (std::size_t done = 0; done < size;) {
+      auto const n =
+        ::pwrite(file.fd(), edge.data() + done, size - done, static_cast<off_t>(offset + done));
+      if (n < 0) {
+        if (errno == EINTR) { continue; }
+        throw std::system_error(errno, std::generic_category(), "cufile: pwrite");
+      }
+      if (n == 0) {
+        throw std::system_error(std::make_error_code(std::errc::io_error),
+                                "cufile: pwrite made no progress");
+      }
+      done += static_cast<std::size_t>(n);
+    }
+    return size;
+  }
+
+  int _device;
+  mutable std::mutex _mutex;
+  std::shared_ptr<device_arena> _arena;
 };
 
 }  // namespace
@@ -978,6 +1150,12 @@ struct cufile_reactor::completer {
 /// What CUCASCADE_CUFILE_TRACE collects about one reactor's reads.
 struct cufile_reactor::trace_state : trace::stats {};
 
+/// The execution contexts of the reactor: lanes of their own over the GPU's arena.
+struct cufile_reactor::exec_state {
+  std::shared_ptr<exec_lane_transport> transport;
+  std::shared_ptr<lane_exec_context> context;
+};
+
 // ---- cufile_reactor --------------------------------------------------------
 
 cufile_reactor::cufile_reactor(config cfg, int device, std::vector<int> cpus, std::size_t index)
@@ -995,10 +1173,30 @@ cufile_reactor::cufile_reactor(config cfg, int device, std::vector<int> cpus, st
     _copy_events(std::make_unique<gate_pool>()),
     _copy_streams(std::make_unique<stream_pool>()),
     _completer(std::make_unique<completer>()),
-    _trace(trace::enabled() ? std::make_unique<trace_state>() : nullptr)
+    _trace(trace::enabled() ? std::make_unique<trace_state>() : nullptr),
+    _exec(std::make_unique<exec_state>())
 {
   check_shape(_config);
+  // The execution contexts: cheap until first used (their lanes start then), and without slots
+  // until the reactor has its arena.
+  lane_context_config lanes;
+  lanes.backend      = execution_backend::cufile;
+  lanes.read_lanes   = _config.exec_lanes != 0 ? _config.exec_lanes : _config.lanes;
+  lanes.write_lanes  = lanes.read_lanes;
+  lanes.memory       = storage_kind::device;
+  lanes.alignment    = IO_BLOCK_SIZE;
+  lanes.max_op_bytes = _config.lane_bytes;
+  lanes.device       = _device;
+  lanes.numa_node    = _host.affinity().numa_node;
+  lanes.cpus         = _features.cpus.empty() ? _cpus : _features.cpus;
+  lanes.thread_name  = "cf-g" + std::to_string(_device) + "-x";
+  _exec->transport   = std::make_shared<exec_lane_transport>(_device);
+  _exec->context     = lane_exec_context::create(std::move(lanes), _exec->transport);
 }
+
+rx_context& cufile_reactor::rx() noexcept { return _exec->context->rx(); }
+tx_context& cufile_reactor::tx() noexcept { return _exec->context->tx(); }
+lane_exec_context& cufile_reactor::execution() noexcept { return *_exec->context; }
 
 cufile_reactor::~cufile_reactor() { shutdown(); }
 
@@ -1020,6 +1218,9 @@ void cufile_reactor::start()
     rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{_device}};
     _arena     = arena_of(_device, _config);
     _transport = std::make_unique<sync_transport>();
+    // The execution contexts reserve and check out of the same slots the lanes below take.
+    _exec->transport->bind(_arena);
+    _exec->context->bind_slots(_arena->slots(false), _arena->slots(true));
     // A copy job holds one of the arena's read slots: room for all of them up front, so handing
     // one over never allocates.
     _completer->queue.reserve(_arena->read_slot_count());
@@ -1077,6 +1278,12 @@ void cufile_reactor::start()
 
 void cufile_reactor::shutdown()
 {
+  // The execution contexts first: their lanes finish the call they are in, what was never handed
+  // to one settles as shutdown, and a later start() serves them again.  Slots still checked out
+  // keep the arena alive by themselves.
+  _exec->context->stop();
+  _exec->context->bind_slots(nullptr, nullptr);
+  _exec->transport->bind(nullptr);
   // A lane may wait for a slot another reactor of the GPU holds: wake it, so it gives up.
   _stopping.store(true, std::memory_order_release);
   if (_arena != nullptr) { _arena->wake_all(); }

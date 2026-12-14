@@ -716,6 +716,18 @@ uring_reactor::uring_reactor(std::shared_ptr<reactor_context> ctx,
   _bounce_slot_size    = staging_block_size();
   _slices_per_pass     = effective_slices_per_pass(_config.slices_per_pass);
   _low_service_quantum = std::min(_slices_per_pass, max_slices_per_pass);
+
+  exec_context_config exec;
+  exec.queue_depth     = _config.exec_queue_depth;
+  exec.metadata_units  = _config.exec_metadata_units;
+  exec.use_odirect     = _config.use_odirect;
+  exec.target_op_bytes = _config.exec_target_bytes;
+  exec.max_gap_bytes   = _config.exec_max_gap_bytes;
+  exec.device          = _placement.device;
+  exec.numa_node       = _placement.numa_node;
+  exec.cpus        = _placement.features.cpus.empty() ? _placement.cpus : _placement.features.cpus;
+  exec.thread_name = _tname.empty() ? std::string{"uring-exec"} : _tname + "_x";
+  _exec            = exec_context::create(std::move(exec));
 }
 
 uring_reactor::~uring_reactor() { shutdown(); }
@@ -873,6 +885,7 @@ void uring_reactor::shutdown()
     std::lock_guard lock(_enqueue_mutex);
     _accepting.store(false, std::memory_order_release);
   }
+  if (_exec != nullptr) { _exec->stop(); }
 
   if (_worker.joinable()) {
     _stop_source.request_stop();

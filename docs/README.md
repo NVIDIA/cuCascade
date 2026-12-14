@@ -12,6 +12,7 @@ Comprehensive documentation for the cuCascade GPU memory management library.
 | [Topology & Configuration](topology-and-configuration.md) | Hardware discovery, NUMA awareness, and system configuration |
 | [cuFile / GPUDirect Storage backend](io/cufile-gds.md) | One lane reactor per GPU, the registered arena, read and write paths, stream ordering, Storage Scale checklist |
 | [REST transport](io/rest-transport.md) | The io_uring S3 / REST read reactor |
+| [I/O execution contract](io/io-execution-contract.md) | Leased RX/TX contexts: units and leases, metadata capacity, the contexts of each backend, staging, copy completion and read routes |
 | [Development Guide](development-guide.md) | Building, testing, benchmarking, and contributing |
 | [CI and the Merge Queue](ci.md) | PR testing, approvals, queue entry, diagnostics, and retries |
 | [Data Batch State Transitions](data_batch_state_transitions.md) | State machine reference for `data_batch` |

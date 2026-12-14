@@ -23,6 +23,9 @@ target_sources(
           ${CMAKE_CURRENT_SOURCE_DIR}/datasource_factory.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/object_identity.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/detail/local_descriptor.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/execution/cuda_copy_engine.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/execution/lane_exec_context.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/execution/managed_ioctx.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/rest/config.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/rest/object_store_lister.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/rest/reactor_placement.cpp
@@ -31,6 +34,7 @@ target_sources(
           ${CMAKE_CURRENT_SOURCE_DIR}/rest/shared_services.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/rest/staging_arena.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/s3rdma/s3rdma_ioctx.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/uring/uring_exec_context.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/uring/uring_ioctx.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/uring/uring_reactor.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/rest/s3/sigv4.cpp

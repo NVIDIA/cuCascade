@@ -120,6 +120,16 @@ struct config {
   /// reactor brings its own thread to service them.
   std::size_t max_connections{64};
 
+  /// Connections of each reactor set aside for metadata: control-plane exchanges (HEAD, footer
+  /// probe, LIST) and host reads submitted as @c traffic_class::metadata through the reactor's
+  /// @c rx_context (a footer read that missed the stash).  Nothing else runs on them, so
+  /// metadata waits only for other metadata, however busy data reads and leases keep the rest.
+  /// Must be below @c max_connections.  0 (the default) sets none aside: metadata then shares
+  /// the connections with data as before (at most half of them while data is waiting).  An
+  /// admitter that leases connections can also set the pool at run time
+  /// (@c execution_context::set_control_units).
+  std::size_t metadata_connections{0};
+
   /// Logical range coalescing hint exposed to the cache/read planner. Physical
   /// GET segmentation is deliberately worker-owned and does not use this value.
   std::size_t merge_max_gap{512UL << 10};  // 0.5 MiB
@@ -145,6 +155,15 @@ struct config {
   /// to [min_segment_bytes, max_segment_bytes] (defaults 4 / 16 MiB).
   std::size_t min_segment_bytes{4UL << 20};
   std::size_t max_segment_bytes{16UL << 20};
+
+  /// Preferred size of a physical GET of a read submitted through the reactor's @c rx_context
+  /// (the I/O execution contract), clamped to [min_segment_bytes, max_segment_bytes].  Those
+  /// reads are sized from what their lease holds, never from the backlog.
+  std::size_t exec_target_bytes{8UL << 20};
+
+  /// Bytes between two ranges of such a read that one GET may bridge, fetching them into the
+  /// scratch the request attached; 0 never bridges.  A request without scratch is never bridged.
+  std::size_t exec_max_gap_bytes{1UL << 20};
 
   /// Let the cache hand over runs of adjacent chunks as one slice, so a run is fetched with
   /// GETs of the adaptive size above instead of one GET per cache chunk, and let a device read

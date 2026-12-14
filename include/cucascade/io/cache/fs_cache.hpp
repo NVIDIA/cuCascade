@@ -27,6 +27,8 @@
 #include <cucascade/io/cache/metadata_store.hpp>
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/concurrent_queue.hpp>
+#include <cucascade/io/execution/staged_result.hpp>
+#include <cucascade/io/range.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -415,6 +417,27 @@ class fs_cache {
   {
     return host_read_ranges_async(obj, slices, handle, io_req_hint{.priority = priority});
   }
+
+  /**
+   * @brief Pin what the cache holds of @p ranges right now, extent by extent.
+   *
+   * The entry of the execution contract into the cache: a reader that was assigned its own
+   * context and staging (a @c read_route) asks which of its bytes are resident, copies those
+   * from the returned spans and reads only the rest itself.  Never blocks and issues no IO: a
+   * chunk that is loading, queued or absent is simply not returned, so the caller never waits
+   * for a prefetch -- of this range or of any other.
+   *
+   * Each returned extent is the part of one resident chunk that lies in one of @p ranges
+   * (clamped to the object), valid, in file order per range.  Its span holds a read pin on the
+   * chunk: the bytes stay put until the last copy of the span is gone, whatever eviction,
+   * reclaim or a retired generation do meanwhile.  Drop the spans once the copies out of them
+   * retired; @c ioctx::shutdown_cache waits for outstanding pins.
+   *
+   * @return the pinned extents; empty when the object has no generation here, nothing is
+   *         resident, or the cache is shutting down.
+   */
+  [[nodiscard]] std::vector<staged_extent> pin_resident(const io_object& obj,
+                                                        std::span<const range> ranges);
 
   /// Issue prefetch IO for @p handle's request.  @p on_done fires exactly once
   /// with the outcome — inline when no IO is issued, otherwise from the IO

@@ -54,6 +54,14 @@ class cache_handle;
 
 class datasource;
 
+// The I/O execution contract (cucascade/io/io_execution.hpp).
+class rx_context;
+class tx_context;
+struct managed_execution_config;
+namespace detail {
+class managed_execution;
+}
+
 }  // namespace cucascade::io
 
 namespace cucascade::memory {
@@ -266,6 +274,62 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// cache chunks and is not checked.
   [[nodiscard]] virtual std::size_t staging_block_size() const noexcept { return 0; }
 
+  /**
+   * @brief The RX contexts of the I/O execution contract behind this context, one per physical
+   *        driver (the connections of one REST reactor, the ring of one local reactor, the lanes
+   *        of one cuFile reactor, ...).
+   *
+   * Through one of them a caller leases the driver's execution, attaches the storage the bytes
+   * go to and submits straight to that driver: such a read is not load-balanced across the pool
+   * and takes no staging of this context.  @c capacity() of each says which GPU and NUMA node
+   * its driver serves, and @c capabilities() what it reads into: a cuFile context lists, for
+   * every reactor, the lanes that read into device memory (@c rx_device) and then the ring that
+   * reads into host memory (@c rx_host, also the path of a file cuFile could not register).
+   * Each pointer keeps this context alive, so the context must be owned by a
+   * @c std::shared_ptr (@c std::bad_weak_ptr otherwise).
+   *
+   * Empty for a backend that has no complete leased read path: its callers stay on the managed
+   * calls above.
+   */
+  [[nodiscard]] virtual std::vector<std::shared_ptr<rx_context>> rx_contexts() { return {}; }
+
+  /// The same for writes.  Empty for a backend without a complete leased write path.
+  [[nodiscard]] virtual std::vector<std::shared_ptr<tx_context>> tx_contexts() { return {}; }
+
+  /**
+   * @brief Run the asynchronous read calls of this context on its RX contexts, through default
+   *        staging (execution/managed_ioctx.hpp).  Opt-in; off until called.
+   *
+   * Afterwards a read into caller memory -- @ref host_read_async, @ref device_read_async and the
+   * vectored forms, with or without a cache in front (the reads the cache issues for bytes it
+   * does not hold in chunks included) -- takes a window of the staging configured here, is filled
+   * by one RX context, which is free again as soon as the bytes are validated, and for a device
+   * destination is copied by @c config.copies.  The futures keep their contract: they settle
+   * when the destination is usable.  What stays on the reactors' own queues and staging: reads
+   * that fill cache chunks, slices with scattered device parts, the synchronous @ref host_read,
+   * writes and flushes.
+   *
+   * Each host RX context gets its own reader and takes its floor of staging now
+   * (@c managed_reader_config::floor_windows); device RX contexts (cuFile lanes) are not used.
+   * A read goes to the context of the destination's GPU, else of the hinted NUMA node, else to
+   * the next in turn; @c io_priority::low reads run behind every other read of their context.
+   *
+   * Lifetime: the context must be owned by a @c std::shared_ptr.  @ref pre_destroy (hence the
+   * destructor of every backend) disables the path.  Do not race this call or
+   * @ref disable_managed_execution with reads, as for @ref initialize_cache.
+   *
+   * @throws std::invalid_argument for an incomplete config; a @c std::system_error of
+   *         @c io_exec_errc::not_supported when the backend has no RX context that reads into
+   *         host memory; whatever taking the staging floor throws.  Nothing changes then.
+   */
+  void enable_managed_execution(managed_execution_config config);
+
+  /// Back to the reactors' own queues and staging.  Managed reads in flight drain; ones still
+  /// waiting for staging fail with @c io_exec_errc::shutdown.  Idempotent.
+  void disable_managed_execution() noexcept;
+
+  [[nodiscard]] bool managed_execution_enabled() const noexcept { return _managed != nullptr; }
+
   /// Build the prefetching cache.  One-shot — calling twice is a no-op
   /// after the first successful build.  The cache holds a raw
   /// back-pointer to this ioctx and stays alive until @ref
@@ -306,7 +370,11 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   ///
   /// Idempotent — calling @c shutdown_cache directly before this is
   /// fine.  Cheap when no cache was ever initialised.
-  void pre_destroy() noexcept { shutdown_cache(); }
+  void pre_destroy() noexcept
+  {
+    shutdown_cache();
+    disable_managed_execution();
+  }
 
   [[nodiscard]] cache::fs_cache* cache() noexcept { return _cache.get(); }
 
@@ -571,11 +639,10 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   virtual exec::semi_future<size_t> mixed_readv_async_io(
     const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept = 0;
 
+  /// Where every asynchronous read ends up: the managed execution path when it is enabled and
+  /// serves the request (@ref enable_managed_execution), @ref mixed_readv_async_io otherwise.
   exec::semi_future<size_t> host_device_readv_async_io(
-    const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept
-  {
-    return mixed_readv_async_io(obj, std::move(slices));
-  }
+    const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept;
 
   /// Backend hook behind @ref host_write.  The default throws
   /// @c not_implemented_error (@c std::errc::not_supported).
@@ -648,6 +715,9 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   std::shared_ptr<cache::metadata_store> _metadata_store{std::make_shared<cache::metadata_store>()};
 
  private:
+  /// Set while the managed execution path is enabled.
+  std::shared_ptr<detail::managed_execution> _managed;
+
   exec::semi_future<size_t> submit_host_readv(const io_object& obj,
                                               std::span<const slice> slices,
                                               io_req_hint hint) noexcept;

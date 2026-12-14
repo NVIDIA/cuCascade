@@ -45,6 +45,12 @@ struct config {
   /// cuFile call moves.  A positive multiple of the write granule.
   std::size_t lane_bytes{8UL << 20};
 
+  /// Lanes of each of a reactor's two execution contexts (@c cufile_reactor::rx and
+  /// @c cufile_reactor::tx): the units their leases reserve.  They are threads of their own,
+  /// started when a context is first used, and they stage through the same arena as the lanes
+  /// above.  0 = as many as @c lanes.
+  std::size_t exec_lanes{0};
+
   /// Device reads of one request that lie at most this far apart are served by
   /// one cuFile read, the gap between them read and discarded.
   std::size_t coalesce_gap_bytes{1UL << 20};

@@ -1370,6 +1370,70 @@ void fs_cache::await_inflight_prefetch(const io_object& obj,
   }
 }
 
+std::vector<staged_extent> fs_cache::pin_resident(const io_object& obj,
+                                                  std::span<const range> ranges)
+{
+  /// A read pin on one chunk, with what keeps the chunk and the cache's memory in place.
+  struct chunk_pin {
+    chunk_pin(std::shared_ptr<cache_generation> owner,
+              std::shared_ptr<exec::completion_controller::slot> in_flight) noexcept
+      : lifetime(std::move(in_flight)), generation(std::move(owner))
+    {
+    }
+    chunk_pin(chunk_pin const&)            = delete;
+    chunk_pin& operator=(chunk_pin const&) = delete;
+    ~chunk_pin()
+    {
+      if (chunk != nullptr) { chunk->state.release_read(); }
+    }
+
+    cached_chunk* chunk{nullptr};  ///< set once the pin is taken
+    // Released last (members go in reverse order): the cache's teardown waits for it, and by
+    // then neither the pin nor this reference to the generation is left.
+    std::shared_ptr<exec::completion_controller::slot> lifetime;
+    std::shared_ptr<cache_generation> generation;
+  };
+
+  std::vector<staged_extent> out;
+  auto admission = acquire_inflight_io();
+  if (!admission) { return out; }
+  auto const lifetime   = std::make_shared<exec::completion_controller::slot>(std::move(admission));
+  auto const generation = generation_for(obj, nullptr);
+  if (generation == nullptr) { return out; }
+
+  std::size_t pinned = 0;
+  for (auto const& raw : ranges) {
+    if (raw.empty() || raw.offset >= obj.size()) { continue; }
+    range const wanted{raw.offset, std::min(raw.size, obj.size() - raw.offset)};
+    auto const chunks =
+      generation->fetch_chunks(wanted.offset, wanted.size, coverage_policy::partial);
+    for (auto* chunk : chunks) {
+      range const needed = intersect(wanted, range{chunk->offset, _chunk_size});
+      if (needed.empty()) { continue; }
+      // Everything that can throw comes before the pin, so a pin is never left behind.
+      auto pin = std::make_shared<chunk_pin>(generation, lifetime);
+      out.emplace_back();
+      if (!chunk->state.try_pin_covering(chunk->offset, _chunk_size, needed.offset, needed.end())) {
+        out.pop_back();
+        continue;
+      }
+      pin->chunk     = chunk;
+      auto& extent   = out.back();
+      extent.file    = needed;
+      extent.status  = extent_status::valid;
+      extent.storage = owned_span{
+        chunk->data + (needed.offset - chunk->offset),
+        needed.size,
+        std::move(pin),
+        storage_placement{
+          storage_kind::host_pinned, chunk->numa_node.load(std::memory_order_relaxed), -1}};
+      ++pinned;
+    }
+  }
+  _counters.hits.fetch_add(pinned, std::memory_order_relaxed);
+  return out;
+}
+
 exec::semi_future<std::size_t> fs_cache::host_read_async(const io_object& obj,
                                                          size_t offset,
                                                          size_t size,

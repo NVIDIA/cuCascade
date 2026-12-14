@@ -22,6 +22,7 @@
 #include <cucascade/exec/try.hpp>
 #include <cucascade/io/byte_range.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
+#include <cucascade/io/execution/managed_ioctx.hpp>
 #include <cucascade/log/logging.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -137,11 +138,14 @@ std::shared_ptr<io_object_metadata> datasource::metadata() const
 
 size_t datasource::size() const { return _io_object->size(); }
 
-bool datasource::supports_device_read() const { return _io_ctx->supports_device_read(); }
+bool datasource::supports_device_read() const
+{
+  return _route != nullptr ? _route->supports_device_read() : _io_ctx->supports_device_read();
+}
 
 bool datasource::supports_vector_host_read() const { return _io_ctx->supports_vector_host_read(); }
 
-bool datasource::is_device_read_preferred(size_t) const { return _io_ctx->supports_device_read(); }
+bool datasource::is_device_read_preferred(size_t) const { return supports_device_read(); }
 
 size_t datasource::host_read(size_t offset, size_t size, uint8_t* dst)
 {
@@ -150,6 +154,7 @@ size_t datasource::host_read(size_t offset, size_t size, uint8_t* dst)
 
 size_t datasource::host_read(size_t offset, size_t size, uint8_t* dst, io_req_hint hint)
 {
+  if (_route != nullptr) { return host_read_async(offset, size, dst, hint).get(); }
   return _io_ctx->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle, hint).get();
 }
 
@@ -172,6 +177,11 @@ std::future<size_t> datasource::host_read_async(size_t offset,
                                                 io_req_hint hint)
 {
   return bridge_semi_to_std([&] {
+    if (_route != nullptr) {
+      if (size == 0) { return exec::make_semi_future<size_t>(0); }
+      slice const request{offset, size, dst};
+      return route_host_read(_route, _io_object, std::span<slice const>{&request, 1}, hint);
+    }
     return _io_ctx->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle, hint);
   });
 }
@@ -219,6 +229,11 @@ std::future<size_t> datasource::device_read_async(size_t offset,
 {
   ::cuda::stream_ref stream{stream_arg};
   return bridge_semi_to_std([&] {
+    if (_route != nullptr) {
+      if (size == 0) { return exec::make_semi_future<size_t>(0); }
+      slice const request{offset, size, dst};
+      return route_device_read(_route, _io_object, std::span<slice const>{&request, 1}, stream);
+    }
     if (uses_fs_cache()) {
       auto* cache = _io_ctx->cache();
       return cache->device_read_async(*_io_object, offset, size, dst, stream, &_prefetch_handle);
@@ -232,6 +247,9 @@ std::future<size_t> datasource::device_read_ranges_async(std::span<const slice> 
                                                          io_priority priority)
 {
   return bridge_semi_to_std([&] {
+    if (_route != nullptr) {
+      return route_device_read(_route, _io_object, ranges, stream, priority);
+    }
     if (uses_fs_cache()) {
       auto* cache = _io_ctx->cache();
       return cache->device_read_ranges_async(
@@ -245,6 +263,7 @@ std::future<size_t> datasource::host_read_ranges_async(std::span<const slice> ra
                                                        io_req_hint hint)
 {
   return bridge_semi_to_std([&] {
+    if (_route != nullptr) { return route_host_read(_route, _io_object, ranges, hint); }
     if (uses_fs_cache()) {
       auto* cache = _io_ctx->cache();
       return cache->host_read_ranges_async(*_io_object, ranges, &_prefetch_handle, hint);
@@ -266,6 +285,7 @@ void datasource::fadvise(std::span<const cudf::io::text::byte_range_info> ranges
                          std::optional<int> dev_id,
                          std::uint8_t eviction_priority)
 {
+  if (_route != nullptr) { return; }  // read-ahead belongs to the route's owner
   auto* cache = _io_ctx->cache();
   if (cache == nullptr || !_io_ctx->can_use_fs_cache()) { return; }
 
@@ -356,7 +376,10 @@ std::exception_ptr datasource::prefetch_failure() const noexcept
   return _prefetch_handle ? _prefetch_handle.failure() : nullptr;
 }
 
-bool datasource::uses_fs_cache() const noexcept { return _io_ctx->uses_fs_cache(); }
+bool datasource::uses_fs_cache() const noexcept
+{
+  return _route == nullptr && _io_ctx->uses_fs_cache();
+}
 
 std::unique_ptr<datasource> open_datasource(std::shared_ptr<ioctx> io_ctx, std::string path)
 {

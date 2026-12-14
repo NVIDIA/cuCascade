@@ -1172,6 +1172,26 @@ inline void publish_chunk_fill(std::span<cached_chunk* const> completed, bool ho
   }
 }
 
+/**
+ * @brief @p chunk as one fragment of a scattered host read (@c host_buffer::scattered).
+ *
+ * The fragment is the file span that fills the chunk to the extent @p fill advertises
+ * (@ref fill_span), at the address those bytes have in the chunk's buffer.  The chunk must be
+ * claimed (@c loading) and have its buffer.  Publish the outcome from @p completion, e.g. with
+ * @ref publish_chunk_fill; @p owner is whatever keeps the chunk's generation alive meanwhile.
+ */
+[[nodiscard]] inline host_fragment as_host_fragment(
+  cached_chunk& chunk,
+  std::size_t chunk_bytes,
+  chunk_fill fill,
+  std::shared_ptr<void> owner                          = {},
+  std::shared_ptr<host_fragment_completion> completion = {})
+{
+  auto const [lo, hi] = fill_span(fill, chunk.offset, chunk_bytes);
+  return host_fragment{
+    range{lo, hi - lo}, chunk.data + (lo - chunk.offset), std::move(owner), std::move(completion)};
+}
+
 // ---------------------------------------------------------------------------
 // chunk_arena — append-only, pointer-stable storage for cached_chunk
 // ---------------------------------------------------------------------------

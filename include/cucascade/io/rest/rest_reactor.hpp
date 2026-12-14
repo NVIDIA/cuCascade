@@ -21,6 +21,7 @@
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/exec/admission_control.hpp>
 #include <cucascade/io/cache/types.hpp>
+#include <cucascade/io/execution/context.hpp>
 #include <cucascade/io/io_request.hpp>
 #include <cucascade/io/rest/authorizer.hpp>
 #include <cucascade/io/rest/config.hpp>
@@ -278,6 +279,8 @@ struct transport_stats {
   std::uint64_t requests_started{0};  ///< grouped requests taken from the queue
   std::uint64_t gets{0};              ///< data GETs completed successfully
   std::uint64_t get_bytes{0};         ///< bytes delivered by those GETs
+  std::uint64_t exec_reads{0};        ///< reads accepted through the rx_context
+  std::uint64_t exec_gets{0};         ///< data GETs of those reads completed successfully
   std::uint64_t heads{0};             ///< HEAD exchanges completed
   std::uint64_t control_requests{0};  ///< HEAD / footer probe / LIST exchanges completed
   std::uint64_t warmups{0};           ///< warm-up exchanges issued
@@ -351,6 +354,13 @@ struct transport_stats {
  * far heavier than the libcurl easy handle it replaces: start the pool before issuing
  * control-plane calls.  A call made from a reactor thread (a completion callback) also takes
  * the helper path, so it never waits on a reactor loop that may be its own.
+ *
+ * The connections are also an @c rx_context of the I/O execution contract (@ref rx): a caller
+ * leases connections, attaches the storage the bytes go to and gets them back the moment a GET
+ * is validated, with no staging or device copy of the reactor's in between.  One ledger counts
+ * every connection, whoever uses it: a leased read starts on the worker's next turn whatever the
+ * queued backlog, and metadata has a pool of its own when one is configured
+ * (@c config::metadata_connections).
  */
 class rest_reactor {
  public:
@@ -502,6 +512,41 @@ class rest_reactor {
   /// first is serviced replaces the target.  Rate limiting is @c rest_ioctx::warmup's job.
   void warmup(std::string bucket);
 
+  // -- I/O execution contract -------------------------------------------------
+
+  /**
+   * @brief This reactor's connections as an RX context (see @c cucascade/io/io_execution.hpp).
+   *
+   * One unit is one connection.  A read submitted here receives straight into the spans it
+   * attached -- no pinned staging of the reactor, no device copy, no hold on the connection
+   * after the response was validated -- and is cut into GETs from what its lease holds, not from
+   * the backlog.  Transport work stays here: signing, TLS, retries with backoff, the free
+   * stale-connection retry, Content-Range and length checks, and the strong-ETag precondition.
+   *
+   * Scheduling, one worker turn at a time:
+   *  1. retries that came due,
+   *  2. leased reads, on their lease's own connections,
+   *  3. metadata -- control-plane exchanges and unleased @c traffic_class::metadata reads -- on
+   *     the metadata pool, overflowing into free unreserved connections,
+   *  4. everything else: unleased reads and the managed (@ref enqueue) backlog, in turn, on the
+   *     connections that are neither reserved by a lease nor protected for one.
+   *
+   * A read whose every range lies in the object's footer stash completes inline, without a
+   * connection.  Completion callbacks run on the worker thread.  The reference is valid for the
+   * reactor's lifetime; submissions are refused (@c io_exec_errc::shutdown) outside its running
+   * lifetime.  The context's @c shutdown stops only work submitted through it.
+   */
+  [[nodiscard]] rx_context& rx() noexcept;
+
+  /// The ledger behind @ref rx: every connection of this reactor, managed traffic included.
+  [[nodiscard]] std::shared_ptr<execution_ledger> const& execution() const noexcept
+  {
+    return _ledger;
+  }
+
+  /// A read accepted through @ref rx; internal.
+  struct exec_read;
+
   /// Ask the worker to give its pinned staging back to the host resource, down to the floor it
   /// keeps per connection (@c config::staging_floor_bytes), and to hold off growing it again
   /// for a moment.  Thread-safe and non-blocking; staging in use goes back as its GETs finish.
@@ -613,6 +658,18 @@ class rest_reactor {
   friend class private_driver;
   struct intake;
   struct atomic_stats;
+  class rx_side;
+
+  /// What @ref rx reports: one unit per connection, host RX with gather and bridged gaps.
+  [[nodiscard]] io_capabilities exec_capabilities() const noexcept;
+  /// The ledger's counters with this worker's placement and its established connections.
+  [[nodiscard]] usable_capacity exec_capacity() const noexcept;
+  /// Accept @p request for the worker (@p lease null: unleased, as @p traffic).
+  [[nodiscard]] std::shared_ptr<rx_operation> submit_exec(lease_ref const* lease,
+                                                          rx_request request,
+                                                          traffic_class traffic);
+  /// Ask the worker for connections: @p units of the pool, or those of @p lease.
+  void warm_exec(std::size_t units, std::shared_ptr<io::detail::lease_state> lease);
 
   void worker_loop(const std::stop_token& stop_token);
   /// Hand @p jobs to the worker, or run them on a private transport on a helper thread when
@@ -639,9 +696,20 @@ class rest_reactor {
   reactor_thread_features _features;
   std::vector<int> _local_cpus;
 
-  // The worker's queues and wake-up fd (shared with a private helper's layout).
-  std::unique_ptr<intake> _intake;
+  // The worker's queues and wake-up fd (shared with a private helper's layout).  Shared so that
+  // what may outlive the reactor (a capacity subscription in flight, a cancel hook of an
+  // operation) wakes the worker through a weak reference, never through the reactor.
+  std::shared_ptr<intake> _intake;
   std::unique_ptr<atomic_stats> _stats;
+
+  // The I/O execution contract: the connection ledger, the context over it, and the wake-up of
+  // the worker when capacity comes back from another thread (a lease released, the protected or
+  // metadata units changed), which can make queued work runnable.
+  std::shared_ptr<execution_ledger> _ledger;
+  std::unique_ptr<rx_side> _rx;
+  capacity_notifier::subscription _on_capacity;
+  /// Guarded by @c _enqueue_mutex: @c rx_context::shutdown was called.
+  bool _exec_closed{false};
 
   std::stop_source _stop_source;
   mutable std::mutex _enqueue_mutex;

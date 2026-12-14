@@ -96,6 +96,21 @@ struct config {
   /// is waiting).
   std::size_t low_service_interval{4};
 
+  /// Ring operations of each reactor's execution context (see @c uring::exec_context): how many
+  /// leased or unleased operations of the execution contract may be in flight at once.  The ring
+  /// and its driver thread are only created when the context is first used.
+  std::size_t exec_queue_depth{32};
+
+  /// Of those, operations only metadata may use (see @c execution_context::set_control_units).
+  /// 0 leaves the choice to whoever admits work on the context.
+  std::size_t exec_metadata_units{0};
+
+  /// Size one physical read of the execution context aims at.
+  std::size_t exec_target_bytes{8UL << 20};
+
+  /// Largest gap between two attached extents the execution context reads through.
+  std::size_t exec_max_gap_bytes{io::IO_BLOCK_SIZE};
+
   /// O_DIRECT transfers whole pages, so a read is widened to a page boundary
   /// either way -- naming it lets the caller align once, up front, instead of
   /// every layer rediscovering it.  Reported even when @ref use_odirect is
