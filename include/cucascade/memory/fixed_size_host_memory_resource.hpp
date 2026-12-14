@@ -157,8 +157,9 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   struct chunked_reserved_area : public reserved_arena {
     explicit chunked_reserved_area(fixed_size_host_memory_resource& mr,
                                    std::size_t bytes,
-                                   std::unique_ptr<event_notifier> notify_on_exit)
-      : reserved_arena(static_cast<int64_t>(bytes), std::move(notify_on_exit)),
+                                   std::unique_ptr<event_notifier> notify_on_exit,
+                                   std::optional<std::size_t> expected_residual = std::nullopt)
+      : reserved_arena(static_cast<int64_t>(bytes), std::move(notify_on_exit), expected_residual),
         _mr(&mr),
         _uuid(create_uid()),
         _tracker(mr.make_reservation_tracker(*this))
@@ -373,6 +374,22 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   [[nodiscard]] std::size_t get_total_allocated_bytes() const noexcept;
 
   /**
+   * @brief Bytes currently materialized in allocated blocks, with or without active reservations.
+   */
+  [[nodiscard]] std::size_t get_total_materialized_bytes() const noexcept;
+
+  /**
+   * @brief Allocated/materialized bytes not currently covered by any active reservation.
+   */
+  [[nodiscard]] std::size_t get_total_unclaimed_bytes() const noexcept;
+
+  /**
+   * @brief Sum of expected residual bytes across active reservations — memory expected to remain
+   * alive after those reservations are released.
+   */
+  [[nodiscard]] std::size_t get_expected_residual_reserved_bytes() const noexcept;
+
+  /**
    * @brief return the total available memory in the memory resource
    */
   [[nodiscard]] std::size_t get_available_memory() const noexcept;
@@ -422,17 +439,25 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    * @brief makes reservations
    * @param bytes the size of reservation
    * @param notifier used to hook callbacks for when the reservation is released
+   * @param expected_residual optional expected bytes remaining live after the reservation is
+   *        released (defaults to the block-aligned reservation size, clamped to it)
    */
-  std::unique_ptr<reserved_arena> reserve(std::size_t bytes,
-                                          std::unique_ptr<event_notifier> notifier = nullptr);
+  std::unique_ptr<reserved_arena> reserve(
+    std::size_t bytes,
+    std::unique_ptr<event_notifier> notifier     = nullptr,
+    std::optional<std::size_t> expected_residual = std::nullopt);
 
   /**
    * @brief makes reservations upto the given size
    * @param bytes the size of reservation
    * @param notifier used to hook callbacks for when the reservation is released
+   * @param expected_residual optional expected bytes remaining live after the reservation is
+   *        released (defaults to the granted reservation size, clamped to it)
    */
-  std::unique_ptr<reserved_arena> reserve_upto(std::size_t bytes,
-                                               std::unique_ptr<event_notifier> notifier = nullptr);
+  std::unique_ptr<reserved_arena> reserve_upto(
+    std::size_t bytes,
+    std::unique_ptr<event_notifier> notifier     = nullptr,
+    std::optional<std::size_t> expected_residual = std::nullopt);
 
   /**
    * @brief the number of active reservation
@@ -762,6 +787,8 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   /// Guards _active_reservations and the reservations' sizes (taken by reserve, release, grow,
   /// shrink and the reservation getters; never by allocation or return).
   mutable std::mutex _reservations_mutex;
+  std::atomic<std::size_t> _total_reserved_bytes{0};
+  std::atomic<std::size_t> _total_expected_residual_bytes{0};
   /// Live reservations by uuid.  Not by address: a released reservation's address can be reused by
   /// a new one.
   std::unordered_map<std::size_t, std::shared_ptr<reservation_tracker>> _active_reservations;

@@ -153,12 +153,13 @@ memory_reservation_manager::~memory_reservation_manager()
 }
 
 std::unique_ptr<reservation> memory_reservation_manager::request_reservation(
-  const reservation_request_strategy& request, size_t size)
+  const reservation_request_strategy& request, size_t size, std::optional<size_t> expected_residual)
 {
   // All blocking happens in memory_space::make_reservation, which
   // select_memory_space_and_make_reservation calls for every candidate. Getting no reservation
   // therefore means there is no candidate or every candidate shut down.
-  if (auto res = select_memory_space_and_make_reservation(request, size); res.has_value()) {
+  if (auto res = select_memory_space_and_make_reservation(request, size, expected_residual);
+      res.has_value()) {
     return std::move(res.value());
   }
   return nullptr;
@@ -286,16 +287,19 @@ size_t memory_reservation_manager::get_active_reservation_count() const
 
 std::optional<std::unique_ptr<reservation>>
 memory_reservation_manager::select_memory_space_and_make_reservation(
-  const reservation_request_strategy& request, size_t size)
+  const reservation_request_strategy& request, size_t size, std::optional<size_t> expected_residual)
 {
-  using ReserveFnPtr = std::unique_ptr<reservation> (memory_space::*)(size_t);
+  using ReserveFnPtr =
+    std::unique_ptr<reservation> (memory_space::*)(size_t, std::optional<size_t>);
 
-  auto try_candidates = [](std::span<memory_space*> candidates,
-                           ReserveFnPtr res_fn,
-                           size_t size) -> std::optional<std::unique_ptr<reservation>> {
+  auto try_candidates =
+    [](std::span<memory_space*> candidates,
+       ReserveFnPtr res_fn,
+       size_t size,
+       std::optional<size_t> expected_residual) -> std::optional<std::unique_ptr<reservation>> {
     for (memory_space* space : candidates) {
       if (space) {
-        if (auto res = std::invoke(res_fn, space, size)) { return res; }
+        if (auto res = std::invoke(res_fn, space, size, expected_residual)) { return res; }
       }
     }
     return std::nullopt;
@@ -304,12 +308,13 @@ memory_reservation_manager::select_memory_space_and_make_reservation(
   bool has_strong_ordering = request.has_strong_ordering();
   auto candidates          = request.get_candidates(*this);
   if (has_strong_ordering) {
-    return try_candidates(candidates, &memory_space::make_reservation, size);
+    return try_candidates(candidates, &memory_space::make_reservation, size, expected_residual);
   } else {
-    if (auto res = try_candidates(candidates, &memory_space::make_reservation_or_null, size)) {
+    if (auto res = try_candidates(
+          candidates, &memory_space::make_reservation_or_null, size, expected_residual)) {
       return res;
     }
-    return try_candidates(candidates, &memory_space::make_reservation, size);
+    return try_candidates(candidates, &memory_space::make_reservation, size, expected_residual);
   }
 }
 

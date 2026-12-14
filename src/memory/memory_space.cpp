@@ -32,6 +32,7 @@
 #include <rmm/mr/cuda_async_view_memory_resource.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -207,42 +208,47 @@ Tier memory_space::get_tier() const noexcept { return _id.tier; }
 
 int memory_space::get_device_id() const noexcept { return _id.device_id; }
 
-std::unique_ptr<reservation> memory_space::make_reservation_or_null(size_t size)
+std::unique_ptr<reservation> memory_space::make_reservation_or_null(
+  size_t size, std::optional<size_t> expected_residual)
 {
-  std::unique_ptr<reserved_arena> arena =
-    std::visit(utils::overloaded{[&](std::unique_ptr<disk_access_limiter>& mr) {
-                                   return mr->reserve(size, _notification_channel->get_notifier());
-                                 },
-                                 [&](std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
-                                   return mr->reserve(size, _notification_channel->get_notifier());
-                                 },
-                                 [&](std::unique_ptr<fixed_size_host_memory_resource>& mr) {
-                                   return mr->reserve(size, _notification_channel->get_notifier());
-                                 }},
-               _reservation_allocator);
+  std::unique_ptr<reserved_arena> arena = std::visit(
+    utils::overloaded{
+      [&](std::unique_ptr<disk_access_limiter>& mr) {
+        return mr->reserve(size, _notification_channel->get_notifier(), expected_residual);
+      },
+      [&](std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
+        return mr->reserve(size, _notification_channel->get_notifier(), expected_residual);
+      },
+      [&](std::unique_ptr<fixed_size_host_memory_resource>& mr) {
+        return mr->reserve(size, _notification_channel->get_notifier(), expected_residual);
+      }},
+    _reservation_allocator);
   if (arena == nullptr) return nullptr;
   return reservation::create(*this, std::move(arena));
 }
 
-std::unique_ptr<reservation> memory_space::make_reservation_upto(size_t size)
+std::unique_ptr<reservation> memory_space::make_reservation_upto(
+  size_t size, std::optional<size_t> expected_residual)
 {
   std::unique_ptr<reserved_arena> arena = std::visit(
-    utils::overloaded{[&](std::unique_ptr<disk_access_limiter>& mr) {
-                        return mr->reserve_upto(size, _notification_channel->get_notifier());
-                      },
-                      [&](std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
-                        return mr->reserve_upto(size, _notification_channel->get_notifier());
-                      },
-                      [&](std::unique_ptr<fixed_size_host_memory_resource>& mr) {
-                        return mr->reserve_upto(size, _notification_channel->get_notifier());
-                      }},
+    utils::overloaded{
+      [&](std::unique_ptr<disk_access_limiter>& mr) {
+        return mr->reserve_upto(size, _notification_channel->get_notifier(), expected_residual);
+      },
+      [&](std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
+        return mr->reserve_upto(size, _notification_channel->get_notifier(), expected_residual);
+      },
+      [&](std::unique_ptr<fixed_size_host_memory_resource>& mr) {
+        return mr->reserve_upto(size, _notification_channel->get_notifier(), expected_residual);
+      }},
     _reservation_allocator);
   return reservation::create(*this, std::move(arena));
 }
 
-std::unique_ptr<reservation> memory_space::make_reservation(size_t size)
+std::unique_ptr<reservation> memory_space::make_reservation(size_t size,
+                                                            std::optional<size_t> expected_residual)
 {
-  std::unique_ptr<reservation> res = make_reservation_or_null(size);
+  std::unique_ptr<reservation> res = make_reservation_or_null(size, expected_residual);
   if (res) { return res; }
 
   auto const& message =
@@ -250,12 +256,14 @@ std::unique_ptr<reservation> memory_space::make_reservation(size_t size)
   nvtx_range const wait_range{message, nvtx3::payload{static_cast<std::uint64_t>(size)}};
   // Retry once the waiter exists, so a release after the first attempt is not missed.
   notification_channel::scoped_waiter waiter(*_notification_channel);
-  res = make_reservation_or_null(size);
+  res = make_reservation_or_null(size, expected_residual);
   while (!res) {
     auto status = waiter.wait();
     if (status == notification_channel::wait_status::SHUTDOWN) { return nullptr; }
-    if (status == notification_channel::wait_status::IDLE) { return make_reservation_upto(size); }
-    res = make_reservation_or_null(size);
+    if (status == notification_channel::wait_status::IDLE) {
+      return make_reservation_upto(size, expected_residual);
+    }
+    res = make_reservation_or_null(size, expected_residual);
   }
   return res;
 }
@@ -283,29 +291,39 @@ std::size_t memory_space::get_active_reservation_count() const
     _reservation_allocator);
 }
 
-// get_available_memory() is the capacity minus the bytes in use, and the downgrade thresholds are
-// fractions of the capacity, so the bytes in use are measured from the capacity as well.
+// Downgrade decisions measure projected persistent memory: unclaimed resident bytes plus the
+// residual bytes active reservations are expected to leave alive after release. Transient scratch
+// inside active reservations is excluded so large task working-set reservations do not cause the
+// periodic monitor to evict unrelated resident data.
 bool memory_space::should_downgrade_memory() const
 {
-  auto available_memory = get_available_memory();
-  if (available_memory >= _capacity) { return false; }
-  return _capacity - available_memory >= _start_downgrading_memory_threshold;
+  auto const unclaimed = get_total_unclaimed_bytes();
+  auto const residual  = get_expected_residual_reserved_bytes();
+  auto const pressure  = (std::numeric_limits<size_t>::max() - unclaimed < residual)
+                           ? std::numeric_limits<size_t>::max()
+                           : unclaimed + residual;
+  return pressure >= _start_downgrading_memory_threshold;
 }
 
 bool memory_space::should_stop_downgrading_memory() const
 {
-  auto available_memory = get_available_memory();
-  if (available_memory >= _capacity) { return true; }
-  return _capacity - available_memory <= _stop_downgrading_memory_threshold;
+  auto const unclaimed = get_total_unclaimed_bytes();
+  auto const residual  = get_expected_residual_reserved_bytes();
+  auto const pressure  = (std::numeric_limits<size_t>::max() - unclaimed < residual)
+                           ? std::numeric_limits<size_t>::max()
+                           : unclaimed + residual;
+  return pressure <= _stop_downgrading_memory_threshold;
 }
 
 size_t memory_space::get_amount_to_downgrade() const
 {
-  auto available_memory = get_available_memory();
-  if (available_memory >= _capacity) { return 0; }
-  size_t consumed = _capacity - available_memory;
-  if (consumed <= _stop_downgrading_memory_threshold) { return 0; }
-  return consumed - _stop_downgrading_memory_threshold;
+  auto const unclaimed = get_total_unclaimed_bytes();
+  auto const residual  = get_expected_residual_reserved_bytes();
+  auto const pressure  = (std::numeric_limits<size_t>::max() - unclaimed < residual)
+                           ? std::numeric_limits<size_t>::max()
+                           : unclaimed + residual;
+  if (pressure <= _stop_downgrading_memory_threshold) { return 0; }
+  return pressure - _stop_downgrading_memory_threshold;
 }
 
 size_t memory_space::get_available_memory(::cuda::stream_ref stream) const
@@ -347,6 +365,66 @@ size_t memory_space::get_total_reserved_memory() const
                       },
                       [](const std::unique_ptr<fixed_size_host_memory_resource>& mr) {
                         return mr->get_total_reserved_bytes();
+                      }},
+    _reservation_allocator);
+}
+
+size_t memory_space::get_total_allocated_bytes() const
+{
+  return std::visit(
+    utils::overloaded{[](const std::unique_ptr<disk_access_limiter>& mr) {
+                        return mr->get_total_allocated_bytes();
+                      },
+                      [](const std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
+                        return mr->get_total_allocated_bytes();
+                      },
+                      [](const std::unique_ptr<fixed_size_host_memory_resource>& mr) {
+                        return mr->get_total_allocated_bytes();
+                      }},
+    _reservation_allocator);
+}
+
+size_t memory_space::get_total_materialized_bytes() const
+{
+  return std::visit(
+    utils::overloaded{[](const std::unique_ptr<disk_access_limiter>& mr) {
+                        return mr->get_total_materialized_bytes();
+                      },
+                      [](const std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
+                        return mr->get_total_materialized_bytes();
+                      },
+                      [](const std::unique_ptr<fixed_size_host_memory_resource>& mr) {
+                        return mr->get_total_materialized_bytes();
+                      }},
+    _reservation_allocator);
+}
+
+size_t memory_space::get_total_unclaimed_bytes() const
+{
+  return std::visit(
+    utils::overloaded{[](const std::unique_ptr<disk_access_limiter>& mr) {
+                        return mr->get_total_unclaimed_bytes();
+                      },
+                      [](const std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
+                        return mr->get_total_unclaimed_bytes();
+                      },
+                      [](const std::unique_ptr<fixed_size_host_memory_resource>& mr) {
+                        return mr->get_total_unclaimed_bytes();
+                      }},
+    _reservation_allocator);
+}
+
+size_t memory_space::get_expected_residual_reserved_bytes() const
+{
+  return std::visit(
+    utils::overloaded{[](const std::unique_ptr<disk_access_limiter>& mr) {
+                        return mr->get_expected_residual_reserved_bytes();
+                      },
+                      [](const std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
+                        return mr->get_expected_residual_reserved_bytes();
+                      },
+                      [](const std::unique_ptr<fixed_size_host_memory_resource>& mr) {
+                        return mr->get_expected_residual_reserved_bytes();
                       }},
     _reservation_allocator);
 }

@@ -1043,3 +1043,81 @@ TEST_CASE("A policy displaced by an attach may call the resource from its destru
   CHECK_FALSE(mr->is_stream_tracked(stream));
   CHECK(mr->get_total_reserved_bytes() == 0);
 }
+
+TEST_CASE("GPU adaptor tracks materialized, unclaimed, and expected residual bytes",
+          "[reservation_aware][gpu]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  bool const per_stream = GENERATE(true, false);
+  CAPTURE(per_stream);
+  auto memory = make_gpu_memory(64 * chunk, per_stream);
+  auto* space = memory->get_memory_space(Tier::GPU, 0);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(space != nullptr);
+  REQUIRE(mr != nullptr);
+
+  rmm::cuda_stream stream;
+
+  // Unclaimed allocation (no active reservation on this stream/thread).
+  void* unclaimed_ptr = mr->allocate(stream, 4 * chunk, 256);
+  CHECK(mr->get_total_allocated_bytes() == 4 * chunk);
+  CHECK(mr->get_total_materialized_bytes() == 4 * chunk);
+  CHECK(mr->get_total_unclaimed_bytes() == 4 * chunk);
+  CHECK(mr->get_expected_residual_reserved_bytes() == 0);
+  CHECK(space->get_total_allocated_bytes() == 4 * chunk);
+  CHECK(space->get_total_materialized_bytes() == 4 * chunk);
+  CHECK(space->get_total_unclaimed_bytes() == 4 * chunk);
+  CHECK(space->get_expected_residual_reserved_bytes() == 0);
+
+  // Reserve 40 chunks (out of 64) with only 6 chunks expected to survive after release.
+  auto res = space->make_reservation_or_null(40 * chunk, 6 * chunk);
+  REQUIRE(res != nullptr);
+  CHECK(res->expected_residual() == 6 * chunk);
+  CHECK(mr->get_total_allocated_bytes() == 44 * chunk);
+  CHECK(mr->get_total_reserved_bytes() == 40 * chunk);
+  CHECK(mr->get_total_materialized_bytes() == 4 * chunk);
+  CHECK(mr->get_total_unclaimed_bytes() == 4 * chunk);
+  CHECK(mr->get_expected_residual_reserved_bytes() == 6 * chunk);
+
+  REQUIRE(mr->attach_reservation_to_tracker(stream, std::move(res)));
+
+  // Materialize scratch + output inside the reservation.
+  void* scratch_ptr = mr->allocate(stream, 20 * chunk, 256);
+  void* output_ptr  = mr->allocate(stream, 6 * chunk, 256);
+  CHECK(mr->get_total_allocated_bytes() == 44 * chunk);
+  CHECK(mr->get_total_materialized_bytes() == 30 * chunk);
+  CHECK(mr->get_total_unclaimed_bytes() == 4 * chunk);
+  CHECK(mr->get_expected_residual_reserved_bytes() == 6 * chunk);
+
+  // Free scratch before releasing the reservation.
+  mr->deallocate(stream, scratch_ptr, 20 * chunk, 256);
+  CHECK(mr->get_total_materialized_bytes() == 10 * chunk);
+
+  // Release the reservation: surviving 6-chunk output moves into unclaimed bytes.
+  mr->reset_stream_reservation(stream);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+  CHECK(mr->get_expected_residual_reserved_bytes() == 0);
+  CHECK(mr->get_total_allocated_bytes() == 10 * chunk);
+  CHECK(mr->get_total_materialized_bytes() == 10 * chunk);
+  CHECK(mr->get_total_unclaimed_bytes() == 10 * chunk);
+
+  // Verify shrink_to_fit updates both reserved bytes and clamps expected residual.
+  auto shrink_res = space->make_reservation_or_null(10 * chunk, 8 * chunk);
+  REQUIRE(shrink_res != nullptr);
+  CHECK(mr->get_total_reserved_bytes() == 10 * chunk);
+  CHECK(mr->get_expected_residual_reserved_bytes() == 8 * chunk);
+  shrink_res->shrink_to_fit();
+  CHECK(mr->get_total_reserved_bytes() == 0);
+  CHECK(mr->get_expected_residual_reserved_bytes() == 0);
+  CHECK(mr->get_total_unclaimed_bytes() == 10 * chunk);
+  shrink_res.reset();
+
+  mr->deallocate(stream, output_ptr, 6 * chunk, 256);
+  mr->deallocate(stream, unclaimed_ptr, 4 * chunk, 256);
+  stream.synchronize();
+  CHECK(mr->get_total_allocated_bytes() == 0);
+  CHECK(mr->get_total_materialized_bytes() == 0);
+  CHECK(mr->get_total_unclaimed_bytes() == 0);
+  CHECK(mr->get_expected_residual_reserved_bytes() == 0);
+}

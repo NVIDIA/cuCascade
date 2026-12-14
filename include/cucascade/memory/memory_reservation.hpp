@@ -24,8 +24,10 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <algorithm>
 #include <concepts>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -180,8 +182,14 @@ struct reserved_arena {
   friend class fixed_size_host_memory_resource;
   friend class disk_access_limiter;
 
-  explicit reserved_arena(int64_t len, std::unique_ptr<event_notifier> release_notifer = nullptr)
-    : _size(len), _on_exit(std::move(release_notifer))
+  explicit reserved_arena(int64_t len,
+                          std::unique_ptr<event_notifier> release_notifer = nullptr,
+                          std::optional<std::size_t> expected_residual    = std::nullopt)
+    : _size(len),
+      _expected_residual(std::min(
+        expected_residual.value_or(static_cast<std::size_t>(std::max<int64_t>(0, len))),
+        static_cast<std::size_t>(std::max<int64_t>(0, len)))),
+      _on_exit(std::move(release_notifer))
   {
   }
 
@@ -193,8 +201,14 @@ struct reserved_arena {
 
   [[gnu::always_inline]] int64_t size() const noexcept { return _size; }
 
+  [[gnu::always_inline]] std::size_t expected_residual() const noexcept
+  {
+    return _expected_residual;
+  }
+
  private:
   int64_t _size;
+  std::size_t _expected_residual;
   const notify_on_exit _on_exit;
 };
 
@@ -214,6 +228,11 @@ class reservation {
                                              std::unique_ptr<reserved_arena> arena);
 
   size_t size() const noexcept;
+
+  /**
+   * @brief Expected bytes from this reservation that will remain live after it is released.
+   */
+  [[nodiscard]] size_t expected_residual() const noexcept;
 
   [[nodiscard]] Tier tier() const noexcept;
 

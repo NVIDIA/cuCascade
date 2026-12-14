@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 // Include existing reservation system
@@ -40,8 +41,9 @@ class disk_access_limiter {
     explicit disk_reserved_arena(disk_access_limiter& mr,
                                  std::size_t bytes,
                                  std::string_view base_fname,
-                                 std::unique_ptr<event_notifier> notifier)
-      : reserved_arena(static_cast<int64_t>(bytes), std::move(notifier)),
+                                 std::unique_ptr<event_notifier> notifier,
+                                 std::optional<std::size_t> expected_residual = std::nullopt)
+      : reserved_arena(static_cast<int64_t>(bytes), std::move(notifier), expected_residual),
         _base_name(base_fname.data(), base_fname.size()),
         _mr(&mr)
     {
@@ -98,6 +100,26 @@ class disk_access_limiter {
   [[nodiscard]] std::size_t get_total_reserved_bytes() const;
 
   /**
+   * @brief Gets the total allocated bytes (reservations) across all streams.
+   */
+  [[nodiscard]] std::size_t get_total_allocated_bytes() const noexcept;
+
+  /**
+   * @brief Gets the total materialized bytes tracked by the limiter (always 0 for disk).
+   */
+  [[nodiscard]] std::size_t get_total_materialized_bytes() const noexcept;
+
+  /**
+   * @brief Gets the unclaimed bytes tracked by the limiter (always 0 for disk).
+   */
+  [[nodiscard]] std::size_t get_total_unclaimed_bytes() const noexcept;
+
+  /**
+   * @brief Gets the sum of expected residual bytes across active reservations.
+   */
+  [[nodiscard]] std::size_t get_expected_residual_reserved_bytes() const noexcept;
+
+  /**
    * @brief Gets the total reserved bytes across all streams.
    * @return The total reserved bytes
    */
@@ -111,17 +133,23 @@ class disk_access_limiter {
    * @brief makes reservations
    * @param bytes the size of reservation
    * @param release_notifer used to hook callbacks for when the reservation is released
+   * @param expected_residual optional expected bytes remaining live after release
    */
   std::unique_ptr<reserved_arena> reserve(
-    std::size_t bytes, std::unique_ptr<event_notifier> release_notifer = nullptr);
+    std::size_t bytes,
+    std::unique_ptr<event_notifier> release_notifer = nullptr,
+    std::optional<std::size_t> expected_residual    = std::nullopt);
 
   /**
    * @brief makes reservations
    * @param bytes the size of reservation
    * @param release_notifer used to hook callbacks for when the reservation is released
+   * @param expected_residual optional expected bytes remaining live after release
    */
   std::unique_ptr<reserved_arena> reserve_upto(
-    std::size_t bytes, std::unique_ptr<event_notifier> release_notifer = nullptr);
+    std::size_t bytes,
+    std::unique_ptr<event_notifier> release_notifer = nullptr,
+    std::optional<std::size_t> expected_residual    = std::nullopt);
 
   /**
    * @brief Return number of activate reservation count
@@ -170,6 +198,7 @@ class disk_access_limiter {
 
   /// Global totals for efficiency
   utils::atomic_bounded_counter<std::size_t> _total_allocated_bytes{0};
+  std::atomic<std::size_t> _total_expected_residual_bytes{0};
   utils::atomic_peak_tracker<std::size_t> _peak_total_allocated_bytes{0};
   std::atomic<std::size_t> _total_reservation_count{0};
   std::string mounting_path_;

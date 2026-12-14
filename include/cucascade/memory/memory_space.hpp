@@ -105,29 +105,41 @@ class memory_space {
   /**
    * @brief Reserve `size` bytes if they are available now, without blocking.
    *
+   * @param size Number of bytes to reserve
+   * @param expected_residual Optional expected bytes remaining live after the reservation is
+   *        released (defaults to the reserved size, clamped to it)
    * @return The reservation, or nullptr if the space cannot satisfy the request now.
    */
-  std::unique_ptr<reservation> make_reservation_or_null(size_t size);
+  std::unique_ptr<reservation> make_reservation_or_null(
+    size_t size, std::optional<size_t> expected_residual = std::nullopt);
 
   /**
    * @brief Reserve up to `size` bytes without blocking.
    *
+   * @param size Maximum number of bytes to reserve
+   * @param expected_residual Optional expected bytes remaining live after the reservation is
+   *        released (defaults to the granted reservation size, clamped to it)
    * @return A reservation of at most `size` bytes, possibly empty. On the host tier `size` is
    * first rounded up to a whole number of blocks, so the reservation can exceed `size` by less
    * than one block.
    */
-  std::unique_ptr<reservation> make_reservation_upto(size_t size);
+  std::unique_ptr<reservation> make_reservation_upto(
+    size_t size, std::optional<size_t> expected_residual = std::nullopt);
 
   /**
    * @brief Reserve `size` bytes, blocking until they are available.
    *
    * Every release on this space wakes all blocked callers, and each retries its own request.
    *
+   * @param size Number of bytes to reserve
+   * @param expected_residual Optional expected bytes remaining live after the reservation is
+   *        released (defaults to the granted reservation size, clamped to it)
    * @return The reservation, or nullptr if the space shuts down while the caller waits. If the
    * space runs out of outstanding reservations whose release could free memory, the caller gets
-   * make_reservation_upto(size) instead, which may be smaller than `size`.
+   * make_reservation_upto(size, expected_residual) instead, which may be smaller than `size`.
    */
-  std::unique_ptr<reservation> make_reservation(size_t size);
+  std::unique_ptr<reservation> make_reservation(
+    size_t size, std::optional<size_t> expected_residual = std::nullopt);
   [[nodiscard]] ::cuda::stream_ref acquire_stream() const;
 
   [[nodiscard]] std::size_t get_active_reservation_count() const;
@@ -139,6 +151,10 @@ class memory_space {
   [[nodiscard]] size_t get_available_memory(::cuda::stream_ref stream) const;
   [[nodiscard]] size_t get_available_memory() const;
   [[nodiscard]] size_t get_total_reserved_memory() const;
+  [[nodiscard]] size_t get_total_allocated_bytes() const;
+  [[nodiscard]] size_t get_total_materialized_bytes() const;
+  [[nodiscard]] size_t get_total_unclaimed_bytes() const;
+  [[nodiscard]] size_t get_expected_residual_reserved_bytes() const;
   [[nodiscard]] size_t get_max_memory() const noexcept;
 
   // Allocator management

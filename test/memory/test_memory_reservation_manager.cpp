@@ -882,3 +882,81 @@ TEST_CASE("make_reservation_upto rounds host reservations up to a whole block", 
   CHECK(res->size() == wait_block_size);
   CHECK(space.get_available_memory() == wait_capacity - wait_block_size);
 }
+
+TEST_CASE("Downgrade pressure tracks unclaimed bytes plus expected residual reserved bytes",
+          "[memory_space]")
+{
+  constexpr std::size_t block_size = 1UL << 20;
+  constexpr std::size_t capacity   = 100 * block_size;
+  auto config = cucascade::test::malloc_host_space_config(0, capacity, block_size, 4);
+  config.reservation_limit_fraction = 1.0;
+  config.downgrade_trigger_fraction = 0.75;
+  config.downgrade_stop_fraction    = 0.65;
+  memory_space space{config};
+  auto* host_mr = space.get_memory_resource_of<Tier::HOST>();
+  REQUIRE(host_mr != nullptr);
+
+  // Unclaimed resident allocation: 15 blocks (15% of capacity).
+  auto unclaimed_blocks = host_mr->allocate_multiple_blocks(15 * block_size);
+  CHECK(space.get_total_allocated_bytes() == 15 * block_size);
+  CHECK(space.get_total_materialized_bytes() == 15 * block_size);
+  CHECK(space.get_total_unclaimed_bytes() == 15 * block_size);
+  CHECK(space.get_expected_residual_reserved_bytes() == 0);
+  CHECK_FALSE(space.should_downgrade_memory());
+
+  // Large reservation (70 blocks) whose total consumption is 85% (> 75% trigger), but only
+  // 10 blocks are expected to remain live after release: projected pressure is 15 + 10 = 25%.
+  auto res = space.make_reservation_or_null(70 * block_size, 10 * block_size);
+  REQUIRE(res != nullptr);
+  CHECK(res->expected_residual() == 10 * block_size);
+  CHECK(space.get_total_allocated_bytes() == 85 * block_size);
+  CHECK(space.get_total_reserved_memory() == 70 * block_size);
+  CHECK(space.get_total_unclaimed_bytes() == 15 * block_size);
+  CHECK(space.get_expected_residual_reserved_bytes() == 10 * block_size);
+  CHECK(space.get_total_materialized_bytes() == 15 * block_size);
+  CHECK_FALSE(space.should_downgrade_memory());
+  CHECK(space.should_stop_downgrading_memory());
+  CHECK(space.get_amount_to_downgrade() == 0);
+
+  // Materializing 20 blocks inside the reservation increases materialized bytes without changing
+  // allocated, unclaimed, or expected residual bytes.
+  auto res_blocks = host_mr->allocate_multiple_blocks(20 * block_size, res.get());
+  CHECK(space.get_total_materialized_bytes() == 35 * block_size);
+  CHECK(space.get_total_allocated_bytes() == 85 * block_size);
+  CHECK(space.get_total_unclaimed_bytes() == 15 * block_size);
+  CHECK(space.get_expected_residual_reserved_bytes() == 10 * block_size);
+
+  // Shrinking the reservation below its expected residual clamps the residual.
+  CHECK(host_mr->shrink_reservation_to(*res, 5 * block_size) == 5 * block_size);
+  CHECK(res->expected_residual() == 5 * block_size);
+  CHECK(space.get_expected_residual_reserved_bytes() == 5 * block_size);
+
+  // Releasing the reservation moves its still-live 20 blocks into unclaimed bytes.
+  res.reset();
+  CHECK(space.get_total_reserved_memory() == 0);
+  CHECK(space.get_expected_residual_reserved_bytes() == 0);
+  CHECK(space.get_total_allocated_bytes() == 35 * block_size);
+  CHECK(space.get_total_materialized_bytes() == 35 * block_size);
+  CHECK(space.get_total_unclaimed_bytes() == 35 * block_size);
+
+  // Now add another reservation with 45 blocks of expected residual: 35 + 45 = 80 >= 75 trigger.
+  // Amount to downgrade is 80 - 65 = 15 blocks (not based on total reserved size).
+  auto res2 = space.make_reservation_or_null(60 * block_size, 45 * block_size);
+  REQUIRE(res2 != nullptr);
+  CHECK(space.should_downgrade_memory());
+  CHECK_FALSE(space.should_stop_downgrading_memory());
+  CHECK(space.get_amount_to_downgrade() == 15 * block_size);
+
+  // Freeing the 15 unclaimed blocks brings pressure to 20 + 45 = 65 <= stop threshold.
+  unclaimed_blocks.reset();
+  CHECK(space.get_total_unclaimed_bytes() == 20 * block_size);
+  CHECK(space.should_stop_downgrading_memory());
+  CHECK(space.get_amount_to_downgrade() == 0);
+
+  res2.reset();
+  res_blocks.reset();
+  CHECK(space.get_total_allocated_bytes() == 0);
+  CHECK(space.get_total_materialized_bytes() == 0);
+  CHECK(space.get_total_unclaimed_bytes() == 0);
+  CHECK(space.get_expected_residual_reserved_bytes() == 0);
+}

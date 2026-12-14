@@ -213,8 +213,10 @@ class memory_reservation_manager {
    * @note A reservation from the blocking path may be smaller than `size` (possibly empty); see
    * memory_space::make_reservation.
    */
-  std::unique_ptr<reservation> request_reservation(const reservation_request_strategy& request,
-                                                   size_t size);
+  std::unique_ptr<reservation> request_reservation(
+    const reservation_request_strategy& request,
+    size_t size,
+    std::optional<size_t> expected_residual = std::nullopt);
 
   //===----------------------------------------------------------------------===//
   // memory_space Access and Queries
@@ -287,7 +289,9 @@ class memory_reservation_manager {
   // Helper method: attempts to select a space and immediately make a reservation
   // Returns a reservation when successful, or std::nullopt if none can satisfy the request
   std::optional<std::unique_ptr<reservation>> select_memory_space_and_make_reservation(
-    const reservation_request_strategy& request, size_t size);
+    const reservation_request_strategy& request,
+    size_t size,
+    std::optional<size_t> expected_residual = std::nullopt);
 
   void build_lookup_tables();
 };

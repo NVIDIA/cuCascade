@@ -26,6 +26,7 @@
 #include <cuda_runtime_api.h>
 
 #include <memory>
+#include <optional>
 
 namespace cucascade {
 namespace memory {
@@ -156,10 +157,30 @@ class reservation_aware_resource_adaptor
   std::size_t get_peak_allocated_bytes(::cuda::stream_ref stream) const;
 
   /**
-   * @brief Gets the total currently allocated bytes across all streams.
+   * @brief Gets the total currently allocated bytes across all streams (materialized or reserved).
    * @return The total allocated bytes
    */
   std::size_t get_total_allocated_bytes() const;
+
+  /**
+   * @brief Gets the total bytes currently materialized in the upstream allocator, with or without
+   * active reservations.
+   * @return The total materialized bytes
+   */
+  [[nodiscard]] std::size_t get_total_materialized_bytes() const noexcept;
+
+  /**
+   * @brief Gets the allocated/materialized bytes not currently covered by any active reservation.
+   * @return The total unclaimed bytes
+   */
+  [[nodiscard]] std::size_t get_total_unclaimed_bytes() const noexcept;
+
+  /**
+   * @brief Gets the sum of expected residual bytes across active reservations — memory expected
+   * to remain alive after those reservations are released.
+   * @return The expected residual reserved bytes
+   */
+  [[nodiscard]] std::size_t get_expected_residual_reserved_bytes() const noexcept;
 
   /**
    * @brief Gets the peak total allocated bytes across all streams.
@@ -194,17 +215,25 @@ class reservation_aware_resource_adaptor
    * @brief makes reservations
    * @param bytes the size of reservation
    * @param release_notifer used to hook callbacks for when the reservation is released
+   * @param expected_residual optional expected bytes remaining live after the reservation is
+   *        released (defaults to @p bytes, clamped to the reserved size)
    */
   std::unique_ptr<reserved_arena> reserve(
-    std::size_t bytes, std::unique_ptr<event_notifier> release_notifer = nullptr);
+    std::size_t bytes,
+    std::unique_ptr<event_notifier> release_notifer = nullptr,
+    std::optional<std::size_t> expected_residual    = std::nullopt);
 
   /**
    * @brief makes reservations
    * @param bytes the size of reservation
    * @param release_notifer used to hook callbacks for when the reservation is released
+   * @param expected_residual optional expected bytes remaining live after the reservation is
+   *        released (defaults to the granted reservation size, clamped to it)
    */
   std::unique_ptr<reserved_arena> reserve_upto(
-    std::size_t bytes, std::unique_ptr<event_notifier> release_notifer = nullptr);
+    std::size_t bytes,
+    std::unique_ptr<event_notifier> release_notifer = nullptr,
+    std::optional<std::size_t> expected_residual    = std::nullopt);
 
   /**
    * @brief Return number of activate reservation count

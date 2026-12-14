@@ -34,6 +34,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 
 namespace cucascade {
@@ -47,8 +48,10 @@ class reservation_aware_resource_adaptor_impl {
 
     explicit device_reserved_arena(reservation_aware_resource_adaptor_impl& impl,
                                    std::size_t bytes,
-                                   std::unique_ptr<event_notifier> notifier)
-      : reserved_arena(static_cast<int64_t>(bytes), std::move(notifier)), _impl(&impl)
+                                   std::unique_ptr<event_notifier> notifier,
+                                   std::optional<std::size_t> expected_residual = std::nullopt)
+      : reserved_arena(static_cast<int64_t>(bytes), std::move(notifier), expected_residual),
+        _impl(&impl)
     {
     }
 
@@ -206,6 +209,9 @@ class reservation_aware_resource_adaptor_impl {
   std::size_t get_allocated_bytes(::cuda::stream_ref stream) const;
   std::size_t get_peak_allocated_bytes(::cuda::stream_ref stream) const;
   std::size_t get_total_allocated_bytes() const;
+  std::size_t get_total_materialized_bytes() const noexcept;
+  std::size_t get_total_unclaimed_bytes() const noexcept;
+  std::size_t get_expected_residual_reserved_bytes() const noexcept;
   std::size_t get_peak_total_allocated_bytes() const;
   void reset_peak_allocated_bytes(::cuda::stream_ref stream);
   std::size_t get_total_reserved_bytes() const;
@@ -216,10 +222,14 @@ class reservation_aware_resource_adaptor_impl {
   //===----------------------------------------------------------------------===//
 
   std::unique_ptr<reserved_arena> reserve(
-    std::size_t bytes, std::unique_ptr<event_notifier> release_notifer = nullptr);
+    std::size_t bytes,
+    std::unique_ptr<event_notifier> release_notifer = nullptr,
+    std::optional<std::size_t> expected_residual    = std::nullopt);
 
   std::unique_ptr<reserved_arena> reserve_upto(
-    std::size_t bytes, std::unique_ptr<event_notifier> release_notifer = nullptr);
+    std::size_t bytes,
+    std::unique_ptr<event_notifier> release_notifer = nullptr,
+    std::optional<std::size_t> expected_residual    = std::nullopt);
 
   std::size_t get_active_reservation_count() const noexcept;
 
@@ -305,6 +315,8 @@ class reservation_aware_resource_adaptor_impl {
   const std::size_t _capacity;
   std::unique_ptr<allocation_tracker_iface> _allocation_tracker;
   std::atomic<size_t> _total_reserved_bytes{0UL};
+  std::atomic<size_t> _total_expected_residual_bytes{0UL};
+  std::atomic<size_t> _total_materialized_bytes{0UL};
   std::atomic<size_t> _number_of_allocations{0UL};
   utils::atomic_bounded_counter<std::size_t> _total_allocated_bytes{0UL};
   utils::atomic_peak_tracker<std::size_t> _peak_total_allocated_bytes{0UL};

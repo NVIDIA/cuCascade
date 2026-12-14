@@ -61,6 +61,8 @@ size_t reservation::size() const noexcept
   return static_cast<std::size_t>(std::max(int64_t{0}, _arena->size()));
 }
 
+size_t reservation::expected_residual() const noexcept { return _arena->expected_residual(); }
+
 [[nodiscard]] Tier reservation::tier() const noexcept { return _space->get_tier(); }
 
 [[nodiscard]] int reservation::device_id() const noexcept { return _space->get_device_id(); }

@@ -17,6 +17,8 @@
 
 #include <cucascade/memory/disk_access_limiter.hpp>
 
+#include <algorithm>
+
 namespace cucascade {
 namespace memory {
 
@@ -58,26 +60,61 @@ std::size_t disk_access_limiter::get_total_reserved_bytes() const
   return _total_allocated_bytes.load();
 }
 
+std::size_t disk_access_limiter::get_total_allocated_bytes() const noexcept
+{
+  return _total_allocated_bytes.load();
+}
+
+std::size_t disk_access_limiter::get_total_materialized_bytes() const noexcept { return 0; }
+
+std::size_t disk_access_limiter::get_total_unclaimed_bytes() const noexcept { return 0; }
+
+std::size_t disk_access_limiter::get_expected_residual_reserved_bytes() const noexcept
+{
+  return _total_expected_residual_bytes.load(std::memory_order_relaxed);
+}
+
 std::unique_ptr<reserved_arena> disk_access_limiter::reserve(
-  std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
+  std::size_t bytes,
+  std::unique_ptr<event_notifier> release_notifer,
+  std::optional<std::size_t> expected_residual)
 {
   if (do_reserve(bytes, _memory_limit)) {
-    auto slot = std::make_unique<disk_reserved_arena>(
-      *this, bytes, mounting_path_, std::move(release_notifer));
+    auto const clamped_residual = std::min(expected_residual.value_or(bytes), bytes);
+    _total_expected_residual_bytes.fetch_add(clamped_residual, std::memory_order_relaxed);
     _total_reservation_count.fetch_add(1);
-    return slot;
+    try {
+      return std::make_unique<disk_reserved_arena>(
+        *this, bytes, mounting_path_, std::move(release_notifer), clamped_residual);
+    } catch (...) {
+      _total_allocated_bytes.sub(bytes);
+      _total_expected_residual_bytes.fetch_sub(clamped_residual, std::memory_order_relaxed);
+      _total_reservation_count.fetch_sub(1);
+      throw;
+    }
   }
   return nullptr;
 }
 
 std::unique_ptr<reserved_arena> disk_access_limiter::reserve_upto(
-  std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
+  std::size_t bytes,
+  std::unique_ptr<event_notifier> release_notifer,
+  std::optional<std::size_t> expected_residual)
 {
   auto reserved_bytes = do_reserve_upto(bytes, _memory_limit);
-  auto slot           = std::make_unique<disk_reserved_arena>(
-    *this, reserved_bytes, mounting_path_, std::move(release_notifer));
+  auto const clamped_residual =
+    std::min(expected_residual.value_or(reserved_bytes), reserved_bytes);
+  _total_expected_residual_bytes.fetch_add(clamped_residual, std::memory_order_relaxed);
   _total_reservation_count.fetch_add(1);
-  return slot;
+  try {
+    return std::make_unique<disk_reserved_arena>(
+      *this, reserved_bytes, mounting_path_, std::move(release_notifer), clamped_residual);
+  } catch (...) {
+    _total_allocated_bytes.sub(reserved_bytes);
+    _total_expected_residual_bytes.fetch_sub(clamped_residual, std::memory_order_relaxed);
+    _total_reservation_count.fetch_sub(1);
+    throw;
+  }
 }
 
 bool disk_access_limiter::grow_reservation_by(reserved_arena& arena, std::size_t bytes)
@@ -94,7 +131,9 @@ void disk_access_limiter::shrink_reservation_to_fit(reserved_arena& arena)
 {
   auto size_to_release = static_cast<std::size_t>(std::max(int64_t{0}, arena.size()));
   _total_allocated_bytes.sub(size_to_release);
-  arena._size = 0;
+  _total_expected_residual_bytes.fetch_sub(arena.expected_residual(), std::memory_order_relaxed);
+  arena._expected_residual = 0;
+  arena._size              = 0;
 }
 
 std::size_t disk_access_limiter::get_active_reservation_count() const noexcept
@@ -121,8 +160,10 @@ void disk_access_limiter::do_release_reservation(disk_reserved_arena* arena) noe
   if (!arena) return;
   auto size_to_release = static_cast<std::size_t>(std::max(int64_t{0}, arena->size()));
   _total_allocated_bytes.sub(size_to_release);
+  _total_expected_residual_bytes.fetch_sub(arena->expected_residual(), std::memory_order_relaxed);
   _total_reservation_count.fetch_sub(1);
-  arena->_size = 0;
+  arena->_expected_residual = 0;
+  arena->_size              = 0;
 }
 
 }  // namespace memory

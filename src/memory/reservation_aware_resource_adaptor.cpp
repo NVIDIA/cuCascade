@@ -380,6 +380,23 @@ std::size_t impl_type::get_peak_allocated_bytes(::cuda::stream_ref stream) const
 
 std::size_t impl_type::get_total_allocated_bytes() const { return _total_allocated_bytes.load(); }
 
+std::size_t impl_type::get_total_materialized_bytes() const noexcept
+{
+  return _total_materialized_bytes.load(std::memory_order_relaxed);
+}
+
+std::size_t impl_type::get_total_unclaimed_bytes() const noexcept
+{
+  auto const reserved  = _total_reserved_bytes.load(std::memory_order_acquire);
+  auto const allocated = _total_allocated_bytes.load();
+  return allocated > reserved ? allocated - reserved : 0UL;
+}
+
+std::size_t impl_type::get_expected_residual_reserved_bytes() const noexcept
+{
+  return _total_expected_residual_bytes.load(std::memory_order_relaxed);
+}
+
 std::size_t impl_type::get_peak_total_allocated_bytes() const
 {
   return _peak_total_allocated_bytes.peak();
@@ -496,22 +513,49 @@ void impl_type::restore_reservation(::cuda::stream_ref stream,
   _allocation_tracker->end_override(stream, replaced);
 }
 
-std::unique_ptr<reserved_arena> impl_type::reserve(std::size_t bytes,
-                                                   std::unique_ptr<event_notifier> release_notifer)
+std::unique_ptr<reserved_arena> impl_type::reserve(
+  std::size_t bytes,
+  std::unique_ptr<event_notifier> release_notifer,
+  std::optional<std::size_t> expected_residual)
 {
   if (do_reserve(bytes, _memory_limit)) {
+    auto const clamped_residual = std::min(expected_residual.value_or(bytes), bytes);
+    _total_expected_residual_bytes.fetch_add(clamped_residual, std::memory_order_relaxed);
     _number_of_allocations.fetch_add(1);
-    return std::make_unique<device_reserved_arena>(*this, bytes, std::move(release_notifer));
+    try {
+      return std::make_unique<device_reserved_arena>(
+        *this, bytes, std::move(release_notifer), clamped_residual);
+    } catch (...) {
+      _total_allocated_bytes.sub(bytes);
+      _total_expected_residual_bytes.fetch_sub(clamped_residual, std::memory_order_relaxed);
+      _total_reserved_bytes.fetch_sub(bytes, std::memory_order_release);
+      _number_of_allocations.fetch_sub(1);
+      throw;
+    }
   }
   return nullptr;
 }
 
 std::unique_ptr<reserved_arena> impl_type::reserve_upto(
-  std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
+  std::size_t bytes,
+  std::unique_ptr<event_notifier> release_notifer,
+  std::optional<std::size_t> expected_residual)
 {
   auto reserved_size = do_reserve_upto(bytes, _memory_limit);
+  auto const clamped_residual =
+    std::min(expected_residual.value_or(reserved_size), reserved_size);
+  _total_expected_residual_bytes.fetch_add(clamped_residual, std::memory_order_relaxed);
   _number_of_allocations.fetch_add(1);
-  return std::make_unique<device_reserved_arena>(*this, reserved_size, std::move(release_notifer));
+  try {
+    return std::make_unique<device_reserved_arena>(
+      *this, reserved_size, std::move(release_notifer), clamped_residual);
+  } catch (...) {
+    _total_allocated_bytes.sub(reserved_size);
+    _total_expected_residual_bytes.fetch_sub(clamped_residual, std::memory_order_relaxed);
+    _total_reserved_bytes.fetch_sub(reserved_size, std::memory_order_release);
+    _number_of_allocations.fetch_sub(1);
+    throw;
+  }
 }
 
 bool impl_type::grow_reservation_by(device_reserved_arena& arena, std::size_t bytes)
@@ -536,8 +580,16 @@ void impl_type::shrink_reservation_to_fit(device_reserved_arena& arena)
   std::lock_guard lock(arena._boundary_mutex);
   auto current_bytes = std::max(int64_t{0}, arena.allocated_bytes.load());
   if (current_bytes < arena.size()) {
-    auto reclaimed_bytes = std::exchange(arena._size, current_bytes) - current_bytes;
-    _total_allocated_bytes.sub(static_cast<std::size_t>(reclaimed_bytes));
+    auto const reclaimed_bytes =
+      static_cast<std::size_t>(std::exchange(arena._size, current_bytes) - current_bytes);
+    auto const new_size = static_cast<std::size_t>(current_bytes);
+    _total_allocated_bytes.sub(reclaimed_bytes);
+    if (arena._expected_residual > new_size) {
+      auto const residual_diff = arena._expected_residual - new_size;
+      arena._expected_residual = new_size;
+      _total_expected_residual_bytes.fetch_sub(residual_diff, std::memory_order_relaxed);
+    }
+    _total_reserved_bytes.fetch_sub(reclaimed_bytes, std::memory_order_release);
   }
 }
 
@@ -564,7 +616,7 @@ void* impl_type::do_allocate_managed(std::size_t bytes,
                                      oom_handling_policy& oom_policy,
                                      ::cuda::stream_ref stream)
 {
-  auto tracking_size = rmm::align_up(bytes, 256);
+  auto tracking_size = rmm::align_up(bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
   try {
     return do_allocate_unmanaged(bytes, tracking_size, stream);
   } catch (...) {
@@ -621,7 +673,10 @@ void* impl_type::do_allocate_unmanaged(std::size_t allocation_bytes,
   if (success) {
     _peak_total_allocated_bytes.update_peak(post_allocation_size);
     try {
-      return _upstream.allocate(stream, allocation_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      void* ptr = _upstream.allocate(stream, allocation_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      _total_materialized_bytes.fetch_add(
+        rmm::align_up(allocation_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT), std::memory_order_relaxed);
+      return ptr;
     } catch (std::exception& e) {
       _total_allocated_bytes.sub(tracking_bytes);
       throw cucascade_out_of_memory(e.what(),
@@ -679,6 +734,7 @@ void impl_type::deallocate(::cuda::stream_ref stream,
 #pragma GCC diagnostic ignored "-Wnull-dereference"
   _upstream.deallocate(stream, ptr, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
 #pragma GCC diagnostic pop
+  _total_materialized_bytes.fetch_sub(tracking_bytes, std::memory_order_relaxed);
   _total_allocated_bytes.sub(upstream_reclaimed_bytes);
 }
 
@@ -722,9 +778,11 @@ void impl_type::do_release_reservation(device_reserved_arena* arena) noexcept
     released_bytes = static_cast<std::size_t>(arena_size - allocation_size);
   }
 
-  _number_of_allocations.fetch_sub(1);
-  _total_reserved_bytes.fetch_sub(static_cast<std::size_t>(std::max(int64_t{0}, arena_size)));
   _total_allocated_bytes.sub(released_bytes);
+  _total_expected_residual_bytes.fetch_sub(arena->expected_residual(), std::memory_order_relaxed);
+  _total_reserved_bytes.fetch_sub(static_cast<std::size_t>(std::max(int64_t{0}, arena_size)),
+                                  std::memory_order_release);
+  _number_of_allocations.fetch_sub(1);
 }
 
 void impl_type::set_default_policy(std::unique_ptr<reservation_limit_policy> policy)
@@ -826,6 +884,22 @@ std::size_t reservation_aware_resource_adaptor::get_total_allocated_bytes() cons
   return get().get_total_allocated_bytes();
 }
 
+std::size_t reservation_aware_resource_adaptor::get_total_materialized_bytes() const noexcept
+{
+  return get().get_total_materialized_bytes();
+}
+
+std::size_t reservation_aware_resource_adaptor::get_total_unclaimed_bytes() const noexcept
+{
+  return get().get_total_unclaimed_bytes();
+}
+
+std::size_t reservation_aware_resource_adaptor::get_expected_residual_reserved_bytes()
+  const noexcept
+{
+  return get().get_expected_residual_reserved_bytes();
+}
+
 std::size_t reservation_aware_resource_adaptor::get_peak_total_allocated_bytes() const
 {
   return get().get_peak_total_allocated_bytes();
@@ -847,15 +921,19 @@ bool reservation_aware_resource_adaptor::is_stream_tracked(::cuda::stream_ref st
 }
 
 std::unique_ptr<reserved_arena> reservation_aware_resource_adaptor::reserve(
-  std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
+  std::size_t bytes,
+  std::unique_ptr<event_notifier> release_notifer,
+  std::optional<std::size_t> expected_residual)
 {
-  return get().reserve(bytes, std::move(release_notifer));
+  return get().reserve(bytes, std::move(release_notifer), expected_residual);
 }
 
 std::unique_ptr<reserved_arena> reservation_aware_resource_adaptor::reserve_upto(
-  std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
+  std::size_t bytes,
+  std::unique_ptr<event_notifier> release_notifer,
+  std::optional<std::size_t> expected_residual)
 {
-  return get().reserve_upto(bytes, std::move(release_notifer));
+  return get().reserve_upto(bytes, std::move(release_notifer), expected_residual);
 }
 
 std::size_t reservation_aware_resource_adaptor::get_active_reservation_count() const noexcept

@@ -706,6 +706,25 @@ std::size_t fixed_size_host_memory_resource::get_total_allocated_bytes() const n
   return counter > credits ? counter - credits : 0;
 }
 
+std::size_t fixed_size_host_memory_resource::get_total_materialized_bytes() const noexcept
+{
+  auto const total = get_total_blocks();
+  auto const free  = get_free_blocks();
+  return total > free ? (total - free) * _block_size : 0;
+}
+
+std::size_t fixed_size_host_memory_resource::get_total_unclaimed_bytes() const noexcept
+{
+  auto const reserved  = _total_reserved_bytes.load(std::memory_order_acquire);
+  auto const allocated = get_total_allocated_bytes();
+  return allocated > reserved ? allocated - reserved : 0;
+}
+
+std::size_t fixed_size_host_memory_resource::get_expected_residual_reserved_bytes() const noexcept
+{
+  return _total_expected_residual_bytes.load(std::memory_order_relaxed);
+}
+
 std::size_t fixed_size_host_memory_resource::get_available_memory() const noexcept
 {
   auto const current_bytes = get_total_allocated_bytes();
@@ -714,12 +733,7 @@ std::size_t fixed_size_host_memory_resource::get_available_memory() const noexce
 
 std::size_t fixed_size_host_memory_resource::get_total_reserved_bytes() const noexcept
 {
-  std::lock_guard<std::mutex> lock(_reservations_mutex);
-  std::size_t total = 0;
-  for (const auto& [uuid, tracker] : _active_reservations) {
-    total += static_cast<std::size_t>(std::max(int64_t{0}, tracker->arena->size()));
-  }
-  return total;
+  return _total_reserved_bytes.load(std::memory_order_acquire);
 }
 
 std::size_t fixed_size_host_memory_resource::get_block_size() const noexcept { return _block_size; }
@@ -1564,7 +1578,9 @@ bool fixed_size_host_memory_resource::operator==(
 // ---------------------------------------------------------------------------------------------
 
 std::unique_ptr<reserved_arena> fixed_size_host_memory_resource::reserve(
-  std::size_t bytes, std::unique_ptr<event_notifier> on_release)
+  std::size_t bytes,
+  std::unique_ptr<event_notifier> on_release,
+  std::optional<std::size_t> expected_residual)
 {
   bytes = rmm::align_up(bytes, _block_size);
   if (bytes > _memory_limit) {
@@ -1573,7 +1589,8 @@ std::unique_ptr<reserved_arena> fixed_size_host_memory_resource::reserve(
       std::to_string(bytes) + " exceeds memory limit " + std::to_string(_memory_limit));
   }
   if (do_reserve(bytes, _memory_limit)) {
-    auto host_slot = std::make_unique<chunked_reserved_area>(*this, bytes, std::move(on_release));
+    auto host_slot = std::make_unique<chunked_reserved_area>(
+      *this, bytes, std::move(on_release), expected_residual);
     this->register_reservation(host_slot.get());
     return host_slot;
   }
@@ -1581,12 +1598,14 @@ std::unique_ptr<reserved_arena> fixed_size_host_memory_resource::reserve(
 }
 
 std::unique_ptr<reserved_arena> fixed_size_host_memory_resource::reserve_upto(
-  std::size_t bytes, std::unique_ptr<event_notifier> on_release)
+  std::size_t bytes,
+  std::unique_ptr<event_notifier> on_release,
+  std::optional<std::size_t> expected_residual)
 {
   bytes               = rmm::align_up(bytes, _block_size);
   auto reserved_bytes = do_reserve_upto(bytes, _memory_limit);
-  auto host_slot =
-    std::make_unique<chunked_reserved_area>(*this, reserved_bytes, std::move(on_release));
+  auto host_slot      = std::make_unique<chunked_reserved_area>(
+    *this, reserved_bytes, std::move(on_release), expected_residual);
   this->register_reservation(host_slot.get());
   return host_slot;
 }
@@ -1607,6 +1626,7 @@ bool fixed_size_host_memory_resource::grow_reservation_by(reserved_arena& arena,
   auto const new_bytes = bytes - already_charged;
   if (new_bytes == 0 || do_reserve(new_bytes, _memory_limit)) {
     arena._size += static_cast<int64_t>(bytes);
+    _total_reserved_bytes.fetch_add(bytes, std::memory_order_release);
     return true;
   }
   return false;
@@ -1621,8 +1641,16 @@ void fixed_size_host_memory_resource::shrink_reservation_to_fit(reserved_arena& 
   std::lock_guard tracker_lock(tracker.mutex);
   auto current = std::max(int64_t{0}, tracker.allocated_bytes);
   if (current < h_reservation_slot->size()) {
-    auto old_res = std::exchange(h_reservation_slot->_size, current);
-    subtract_bytes(static_cast<std::size_t>(old_res - current));
+    auto const old_res   = std::exchange(h_reservation_slot->_size, current);
+    auto const reclaimed = static_cast<std::size_t>(old_res - current);
+    auto const new_size  = static_cast<std::size_t>(current);
+    subtract_bytes(reclaimed);
+    if (h_reservation_slot->_expected_residual > new_size) {
+      auto const residual_diff               = h_reservation_slot->_expected_residual - new_size;
+      h_reservation_slot->_expected_residual = new_size;
+      _total_expected_residual_bytes.fetch_sub(residual_diff, std::memory_order_relaxed);
+    }
+    _total_reserved_bytes.fetch_sub(reclaimed, std::memory_order_release);
   }
 }
 
@@ -1650,7 +1678,15 @@ std::size_t fixed_size_host_memory_resource::shrink_reservation_to(reservation& 
   auto const charged_to = std::max(target, allocated);
   slot->_size           = target;
   if (charged > charged_to) { subtract_bytes(static_cast<std::size_t>(charged - charged_to)); }
-  return static_cast<std::size_t>(target);
+  auto const new_size = static_cast<std::size_t>(target);
+  if (slot->_expected_residual > new_size) {
+    auto const residual_diff = slot->_expected_residual - new_size;
+    slot->_expected_residual = new_size;
+    _total_expected_residual_bytes.fetch_sub(residual_diff, std::memory_order_relaxed);
+  }
+  _total_reserved_bytes.fetch_sub(static_cast<std::size_t>(old_size - target),
+                                  std::memory_order_release);
+  return new_size;
 }
 
 void fixed_size_host_memory_resource::expand_pools_parallel(std::size_t n_pools,
@@ -1725,6 +1761,9 @@ void fixed_size_host_memory_resource::register_reservation(chunked_reserved_area
   std::lock_guard lock(_reservations_mutex);
   [[maybe_unused]] auto r = _active_reservations.try_emplace(res->uuid(), res->_tracker);
   assert(r.second && "insertion failed");
+  _total_reserved_bytes.fetch_add(static_cast<std::size_t>(std::max<int64_t>(0, res->size())),
+                                  std::memory_order_release);
+  _total_expected_residual_bytes.fetch_add(res->expected_residual(), std::memory_order_relaxed);
 }
 
 void fixed_size_host_memory_resource::release_reservation(chunked_reserved_area* arena)
@@ -1744,6 +1783,9 @@ void fixed_size_host_memory_resource::release_reservation(chunked_reserved_area*
     auto reclaimed_bytes =
       arena_size > current ? static_cast<std::size_t>(arena_size - current) : 0UL;
     if (reclaimed_bytes != 0) { subtract_bytes(reclaimed_bytes); }
+    _total_expected_residual_bytes.fetch_sub(arena->expected_residual(), std::memory_order_relaxed);
+    _total_reserved_bytes.fetch_sub(static_cast<std::size_t>(std::max<int64_t>(0, arena_size)),
+                                    std::memory_order_release);
     // Allocations still out now settle as unreserved (see credit()).
     tracker.arena = nullptr;
   }
