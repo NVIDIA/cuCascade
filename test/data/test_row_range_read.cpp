@@ -16,6 +16,7 @@
  */
 
 #include "utils/cuda_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/mock_test_utils.hpp"
 
 #include <cucascade/cuda/event.hpp>
@@ -23,6 +24,7 @@
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/data/row_range_read.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 
 #include <catch2/catch_all.hpp>
@@ -792,4 +794,92 @@ TEST_CASE("row-range read of a GPU source with an unknown writer waits for the d
   REQUIRE(cudaFree(src_buffer) == cudaSuccess);
   REQUIRE(cudaFree(dst_buffer) == cudaSuccess);
   REQUIRE(cudaStreamDestroy(writer_stream) == cudaSuccess);
+}
+
+TEST_CASE("row-range read runs the reader with the stream's device current",
+          "[row_range_read][.multi-device]")
+{
+  int device_count = 0;
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices");
+  }
+
+  // The stream, the writer event and the buffer the reader writes all belong to device 0.
+  constexpr std::size_t buffer_bytes = 4096;
+  cudaStream_t stream{};
+  cudaEvent_t writer_event{};
+  void* device_buffer{};
+  {
+    rmm::cuda_set_device_raii const on_device_0{rmm::cuda_device_id{0}};
+    REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+    REQUIRE(cudaEventCreateWithFlags(&writer_event, cudaEventDisableTiming) == cudaSuccess);
+    REQUIRE(cudaEventRecord(writer_event, stream) == cudaSuccess);
+    REQUIRE(cudaMalloc(&device_buffer, buffer_bytes) == cudaSuccess);
+  }
+
+  row_range_reader_registry registry;
+  int calls                  = 0;
+  int device_seen            = -1;
+  cudaError_t enqueue_status = cudaErrorUnknown;
+  registry.register_reader<fake_row_range_representation>(
+    [&](const idata_representation&,
+        const row_range_request& request,
+        std::span<column_destination>,
+        ::cuda::stream_ref reader_stream,
+        memory::reservation*,
+        std::unique_ptr<row_range_reader_state>*) {
+      ++calls;
+      std::ignore    = cudaGetDevice(&device_seen);
+      enqueue_status = cudaMemsetAsync(device_buffer, 0x5A, buffer_bytes, reader_stream.get());
+      row_range_result result;
+      result.rows_written = request.max_rows;
+      return result;
+    });
+
+  std::vector<std::size_t> columns{0};
+  std::vector<column_destination> dst(1);
+  int device_after = -1;
+  {
+    // The caller has device 1 current for the whole read.
+    rmm::cuda_set_device_raii const on_device_1{rmm::cuda_device_id{1}};
+
+    SECTION("through the registry, with a writer event to wait on")
+    {
+      fake_row_range_representation fake(memory::Tier::GPU, writer_event);
+      const auto result = registry.read(fake, {columns, 0, 4}, dst, ::cuda::stream_ref{stream});
+      REQUIRE(result.rows_written == 4);
+    }
+
+    SECTION("through read_rows_into")
+    {
+      auto tier  = GENERATE(memory::Tier::GPU, memory::Tier::HOST);
+      auto batch = data_batch::make(1, std::make_unique<fake_row_range_representation>(tier));
+      {
+        auto read_lock = batch->to_read_only();
+        const auto result =
+          read_rows_into(registry, read_lock, {columns, 0, 4}, dst, ::cuda::stream_ref{stream});
+        REQUIRE(result.rows_written == 4);
+      }
+      // Waits for the reader event recorded on the device-0 stream.
+      std::ignore = batch->to_mutable();
+    }
+
+    REQUIRE(cudaGetDevice(&device_after) == cudaSuccess);
+  }
+
+  REQUIRE(calls == 1);
+  REQUIRE(device_seen == 0);
+  REQUIRE(enqueue_status == cudaSuccess);
+  // The caller's device was current again after the read.
+  REQUIRE(device_after == 1);
+
+  rmm::cuda_set_device_raii const on_device_0{rmm::cuda_device_id{0}};
+  REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+  std::vector<std::uint8_t> written(buffer_bytes);
+  REQUIRE(cudaMemcpy(written.data(), device_buffer, buffer_bytes, cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+  REQUIRE(written == std::vector<std::uint8_t>(buffer_bytes, 0x5A));
+  REQUIRE(cudaFree(device_buffer) == cudaSuccess);
+  REQUIRE(cudaEventDestroy(writer_event) == cudaSuccess);
+  REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
 }

@@ -75,7 +75,8 @@
  * 5. Types: all fixed-width cudf types and STRING (INT32/INT64 offsets). LIST/STRUCT/DICTIONARY32
  *    in the requested columns → `row_range_unsupported_error`. `dst.type_id` must equal the source
  *    column's type id, else `std::invalid_argument`.
- * 6. **Stream ordering:** all device work is enqueued on `stream`. The registry has already
+ * 6. **Stream ordering:** all device work is enqueued on `stream`. The registry runs the reader
+ *    with the device of `stream` current, whatever device the caller had current, and has already
  *    ordered `stream` after the source's writer: it waits on the representation's writer event
  *    when there is one, and synchronizes the source's device when a GPU-tier source has none
  *    (unknown writer). The caller records the reader event (`read_rows_into` does). Readers may
@@ -282,7 +283,9 @@ class row_range_reader_registry {
    * @brief Read a row range of @p source into @p dst.
    *
    * Dispatches on typeid(source). Before dispatch it validates
-   * `dst.size() == request.columns.size()` and orders @p stream after the source's writer: if
+   * `dst.size() == request.columns.size()`, makes the device of @p stream the calling thread's
+   * current CUDA device (the caller's device is current again when the call returns, also when it
+   * throws), and orders @p stream after the source's writer: if
    * `source.get_writer_event() != nullptr` it makes @p stream wait on that event; otherwise, for a
    * GPU-tier source (unknown writer), it calls cudaDeviceSynchronize on the source's device. That
    * call blocks the calling thread until every stream on the device is idle, so a caller that

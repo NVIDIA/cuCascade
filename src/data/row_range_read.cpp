@@ -99,6 +99,13 @@ row_range_result row_range_reader_registry::read(
     reader = it->second;
   }
 
+  // CUDA accepts `stream` only while the stream's device is current, in the wait below as in
+  // everything the reader enqueues. The caller may have another device current; it is restored
+  // when this function returns.
+  int stream_device = -1;
+  CUCASCADE_CUDA_TRY(::cudaStreamGetDevice(stream.get(), &stream_device));
+  rmm::cuda_set_device_raii const stream_device_guard{rmm::cuda_device_id{stream_device}};
+
   if (cudaEvent_t writer_event = source.get_writer_event(); writer_event != nullptr) {
     CUCASCADE_CUDA_TRY(::cudaStreamWaitEvent(stream.get(), writer_event, 0));
   } else if (source.get_current_tier() == memory::Tier::GPU) {

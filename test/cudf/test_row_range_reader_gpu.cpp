@@ -17,12 +17,15 @@
 
 #include "cudf/row_range_detail.hpp"
 #include "utils/column_buffer.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/mixed_table.hpp"
 #include "utils/mock_test_utils.hpp"
 
 #include <cudf_test/column_wrapper.hpp>
 
+#include <cucascade/cudf/builtin_row_range_readers.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
+#include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/row_range_read.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/memory/common.hpp>
@@ -35,6 +38,8 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
+#include <rmm/cuda_device.hpp>
+#include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
@@ -1069,4 +1074,57 @@ TEST_CASE("read_rows_gpu refuses a source on another device than the stream",
   std::vector<column_destination> dst{i32.slot(cudf::type_id::INT32)};
   REQUIRE_THROWS_AS(read(source, columns, 0, 16, dst), row_range_unsupported_error);
   REQUIRE(to_host<std::uint32_t>(i32.data)[0] == 0x01010101U * kFill);
+}
+
+TEST_CASE("a GPU batch is read through the registry while another device is current",
+          "[row_range_reader_gpu][.multi-device]")
+{
+  int device_count = 0;
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+    CUCASCADE_SKIP_MISSING_HARDWARE("requires at least two CUDA devices");
+  }
+
+  // The source, the destination and the stream all live on device 0.
+  constexpr std::size_t kRows = 500;
+  auto space                  = make_mock_memory_space(memory::Tier::GPU);
+  const auto data             = make_source_data(kRows);
+  rmm::cuda_stream stream;
+  auto batch = data_batch::make(
+    1,
+    std::make_unique<gpu_table_representation>(make_table(data, true), *space, default_stream()));
+
+  row_range_reader_registry registry;
+  register_builtin_row_range_readers(registry);
+
+  dest_buffers i32{filled_buffer(kRows * 4, kFill), filled_buffer(mask_bytes(kRows), kFill), {}};
+  dest_buffers str{filled_buffer(chars_bytes(data, 0, kRows, true), kFill),
+                   filled_buffer(mask_bytes(kRows), kFill),
+                   filled_buffer((kRows + 1) * 4, kFill)};
+  const std::vector<std::size_t> columns{kInt32Col, kStringCol};
+  std::vector<column_destination> dst{i32.slot(cudf::type_id::INT32),
+                                      str.slot(cudf::type_id::STRING)};
+  row_range_request request;
+  request.columns   = columns;
+  request.row_begin = 0;
+  request.max_rows  = kRows;
+
+  row_range_result result;
+  int device_after = -1;
+  {
+    // The caller has device 1 current for the whole read.
+    rmm::cuda_set_device_raii const on_device_1{rmm::cuda_device_id{1}};
+    auto read_lock = batch->to_read_only();
+    result         = read_rows_into(registry, read_lock, request, dst, stream);
+    REQUIRE(cudaGetDevice(&device_after) == cudaSuccess);
+  }
+  // The caller's device was current again after the read.
+  REQUIRE(device_after == 1);
+  stream.synchronize();
+
+  REQUIRE(result.rows_written == kRows);
+  REQUIRE(result.source_exhausted);
+  expect_fixed<std::int32_t>(i32.data, 0, data.i32, data, 0, kRows, true);
+  expect_mask(i32.mask, 0, data, 0, kRows, true);
+  expect_strings(str, 4, 0, 0, data, 0, kRows, true);
+  expect_mask(str.mask, 0, data, 0, kRows, true);
 }
