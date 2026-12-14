@@ -375,6 +375,22 @@ row_range_result read_rows_disk(const idata_representation& source,
   result.source_exhausted = request.row_begin + k == num_rows;
   if (k == 0) { return result; }
 
+  // Size every STRING column before anything is enqueued, so a refused read leaves the
+  // destination untouched.
+  for (std::size_t i = 0; i < num_columns; ++i) {
+    if (!fit[i].is_string) { continue; }
+    const auto& meta         = *metas[i];
+    const std::int64_t begin = offsets[i].at(0);
+    const std::int64_t end   = offsets[i].at(k);
+    if (begin < 0 || end < begin) { fail_layout(i, "STRING offsets are not ascending"); }
+    const auto chars = static_cast<std::size_t>(end - begin);
+    if (chars > 0 && (!meta.has_data || static_cast<std::size_t>(end) > meta.data_size)) {
+      fail_layout(i, "STRING chars buffer is shorter than the requested rows");
+    }
+    check_offsets_fit(dst[i], chars, i);
+    result.data_bytes_written[i] = chars;
+  }
+
   // ---- device reads, all ordered on `stream` ----
   // The file reads of all columns are queued, then issued as one batch; the copies out of scratch
   // follow it.
@@ -392,20 +408,13 @@ row_range_result read_rows_disk(const idata_representation& source,
     const auto& out  = dst[i];
 
     if (fit[i].is_string) {
-      const auto& host         = offsets[i];
-      const std::int64_t begin = host.at(0);
-      const std::int64_t end   = host.at(k);
-      if (begin < 0 || end < begin) { fail_layout(i, "STRING offsets are not ascending"); }
-      const auto chars = static_cast<std::size_t>(end - begin);
+      const auto& host        = offsets[i];
+      const std::size_t chars = result.data_bytes_written[i];
       if (chars > 0) {
-        if (!meta.has_data || static_cast<std::size_t>(end) > meta.data_size) {
-          fail_layout(i, "STRING chars buffer is shorter than the requested rows");
-        }
         reader.read_into(static_cast<std::byte*>(out.data.data) + out.dst_byte_offset,
                          chars,
-                         meta.data_offset + static_cast<std::size_t>(begin));
+                         meta.data_offset + static_cast<std::size_t>(host.at(0)));
       }
-      result.data_bytes_written[i] = chars;
 
       // Offsets: the host vector already holds the source values; copy the k + 1 of them to the
       // device and rebase there (rule 3). The copy is asynchronous, so `offsets` must outlive it:

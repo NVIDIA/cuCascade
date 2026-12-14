@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1201,6 +1202,68 @@ TEST_CASE("disk row-range reader edge cases", "[row_range_reader_disk]")
 //===----------------------------------------------------------------------===//
 // 9. STRING offsets read from disk are proportional to the rows delivered
 //===----------------------------------------------------------------------===//
+
+TEST_CASE("disk row-range reader refuses offsets that do not fit 4-byte destination offsets",
+          "[row_range_reader_disk]")
+{
+  // The rebased offsets start just below INT32_MAX; the chars of the range push them past it.
+  constexpr std::size_t num_rows = 64;
+  const auto src                 = make_source(num_rows);
+  const auto& col                = src.columns[col_string_all];
+  const std::size_t chars        = col.chars_bytes(0, num_rows);
+  REQUIRE(chars > 10);
+  const std::size_t dst_byte_offset =
+    static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) - 10;
+  const std::uint8_t offset_width = GENERATE(std::uint8_t{4}, std::uint8_t{8});
+  CAPTURE(static_cast<int>(offset_width));
+
+  // The fixed-width column comes first: a refused read must not have written it either.
+  const std::vector<std::size_t> columns{col_int8, col_string_all};
+  std::vector<slot> slots;
+  slots.push_back(make_roomy_slot(src.columns[col_int8], 0, num_rows, 0, 0, 4, false));
+  // The chars slot is real memory, so a reader that did not refuse would still write in bounds.
+  slot str;
+  str.data                = rmm::device_buffer(dst_byte_offset + chars, shared_stream());
+  str.offsets             = device_filled((num_rows + 1) * offset_width, default_fill);
+  str.dst.type_id         = static_cast<std::int32_t>(col.type);
+  str.dst.data            = device_buffer_slot{str.data.data(), str.data.size()};
+  str.dst.offsets         = device_buffer_slot{str.offsets.data(), str.offsets.size()};
+  str.dst.offset_width    = offset_width;
+  str.dst.dst_byte_offset = dst_byte_offset;
+  slots.push_back(std::move(str));
+
+  if (offset_width == 4) {
+    REQUIRE_THROWS_AS(read_rows(src, columns, slots, 0, num_rows), std::overflow_error);
+    shared_stream().sync();
+    const auto untouched = [](const rmm::device_buffer& buffer) {
+      const auto bytes = to_host(buffer);
+      return std::all_of(
+        bytes.begin(), bytes.end(), [](std::uint8_t b) { return b == default_fill; });
+    };
+    REQUIRE(untouched(slots[1].offsets));
+    REQUIRE(untouched(slots[0].data));
+  } else {
+    const auto result = read_rows(src, columns, slots, 0, num_rows);
+    REQUIRE(result.rows_written == num_rows);
+    REQUIRE(result.data_bytes_written == std::vector<std::size_t>{num_rows, chars});
+
+    const auto raw = to_host(slots[1].offsets);
+    std::vector<std::int64_t> values(num_rows + 1);
+    std::memcpy(values.data(), raw.data(), values.size() * sizeof(std::int64_t));
+    for (std::size_t i = 0; i <= num_rows; ++i) {
+      INFO("offset " << i);
+      REQUIRE(values[i] == static_cast<std::int64_t>(dst_byte_offset) + col.offsets[i]);
+    }
+    std::vector<std::uint8_t> written(chars);
+    REQUIRE(cudaMemcpy(written.data(),
+                       static_cast<const std::uint8_t*>(slots[1].data.data()) + dst_byte_offset,
+                       chars,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    const std::vector<std::uint8_t> expected(col.data.begin(),
+                                             col.data.begin() + static_cast<std::ptrdiff_t>(chars));
+    REQUIRE(written == expected);
+  }
+}
 
 TEST_CASE("disk row-range reader reads only the STRING offsets it needs", "[row_range_reader_disk]")
 {

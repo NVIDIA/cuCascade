@@ -35,7 +35,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -336,12 +335,7 @@ row_range_result read_rows_host(const idata_representation& source,
       throw std::logic_error("read_rows_host: requested column " + std::to_string(i) +
                              " has STRING chars but no data buffer");
     }
-    if (dst[i].offset_width == 4 &&
-        dst[i].dst_byte_offset + plan.chars_bytes >
-          static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
-      throw std::overflow_error("read_rows_host: requested column " + std::to_string(i) +
-                                ": rebased offsets do not fit 4-byte destination offsets");
-    }
+    check_offsets_fit(dst[i], plan.chars_bytes, i);
     result.data_bytes_written[i] = plan.chars_bytes;
   }
 

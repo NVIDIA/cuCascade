@@ -46,6 +46,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -271,6 +272,26 @@ void expect_mask(const rmm::device_buffer& buffer,
       REQUIRE(bit_at(words, bit) == bit_at(untouched, bit % 32));
     }
   }
+}
+
+/// A STRING column of @p rows null rows that has no offsets child and no chars.
+std::unique_ptr<cudf::column> make_all_null_strings(std::size_t rows)
+{
+  auto column = std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::STRING},
+    static_cast<cudf::size_type>(rows),
+    cudf_compat::make_data_buffer(0, default_stream(), rmm::mr::get_current_device_resource_ref()),
+    cudf::create_null_mask(static_cast<cudf::size_type>(rows), cudf::mask_state::ALL_NULL),
+    static_cast<cudf::size_type>(rows));
+  default_stream().sync();
+  return column;
+}
+
+/// True when every byte of @p buffer still holds the kFill pattern.
+bool untouched(const rmm::device_buffer& buffer)
+{
+  const auto bytes = to_host<std::uint8_t>(buffer);
+  return std::all_of(bytes.begin(), bytes.end(), [](std::uint8_t b) { return b == kFill; });
 }
 
 row_range_result read(const idata_representation& source,
@@ -911,6 +932,100 @@ TEST_CASE("read_rows_gpu reads only the offsets it needs", "[row_range_reader_gp
     REQUIRE(result.rows_written == 3000);
     expect_strings(a, 4, 0, 0, data, 0, 3000, false);
     expect_strings(b, 4, 0, 0, data, 0, 3000, false);
+  }
+}
+
+TEST_CASE("read_rows_gpu refuses offsets that do not fit 4-byte destination offsets",
+          "[row_range_reader_gpu]")
+{
+  constexpr auto kInt32Max = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+  auto space               = make_mock_memory_space(memory::Tier::GPU);
+  const std::uint8_t width = GENERATE(std::uint8_t{4}, std::uint8_t{8});
+  CAPTURE(static_cast<int>(width));
+
+  SECTION("the chars of the range push the offsets past INT32_MAX")
+  {
+    constexpr std::size_t kRows = 50;
+    const std::size_t dst_byte  = kInt32Max - 10;
+    const auto data             = make_source_data(kRows);
+    const std::size_t chars     = chars_bytes(data, 0, kRows, false);
+    REQUIRE(chars > 10);
+    gpu_table_representation source(make_table(data, false), *space, default_stream());
+
+    // The chars slot is real memory, so a reader that did not refuse would still write in bounds.
+    rmm::device_buffer chars_buffer(dst_byte + chars, default_stream());
+    auto offsets = filled_buffer((kRows + 1) * width, kFill);
+    dest_buffers i32{filled_buffer(kRows * 4, kFill), {}, {}};
+
+    column_destination str;
+    str.type_id         = type_tag(cudf::type_id::STRING);
+    str.data            = {chars_buffer.data(), chars_buffer.size()};
+    str.offsets         = {offsets.data(), offsets.size()};
+    str.offset_width    = width;
+    str.dst_byte_offset = dst_byte;
+    // The fixed-width column comes first: a refused read must not have written it either.
+    const std::vector<std::size_t> columns{kInt32Col, kStringCol};
+    std::vector<column_destination> dst{i32.slot(cudf::type_id::INT32), str};
+
+    if (width == 4) {
+      REQUIRE_THROWS_AS(read(source, columns, 0, kRows, dst), std::overflow_error);
+      default_stream().sync();
+      REQUIRE(untouched(offsets));
+      REQUIRE(untouched(i32.data));
+    } else {
+      const auto result = read(source, columns, 0, kRows, dst);
+      REQUIRE(result.rows_written == kRows);
+      REQUIRE(result.data_bytes_written == std::vector<std::size_t>{kRows * 4, chars});
+      const auto values = to_host<std::int64_t>(offsets);
+      std::size_t byte  = dst_byte;
+      for (std::size_t i = 0; i <= kRows; ++i) {
+        INFO("offset " << i);
+        REQUIRE(values[i] == static_cast<std::int64_t>(byte));
+        if (i < kRows) { byte += data.str[i].size(); }
+      }
+    }
+  }
+
+  SECTION("a column without chars is appended past INT32_MAX")
+  {
+    // Every offset of this column is the append position itself.
+    constexpr std::size_t kRows = 8;
+    const std::size_t dst_byte  = kInt32Max + 1;
+    std::vector<std::unique_ptr<cudf::column>> table_columns;
+    table_columns.push_back(make_all_null_strings(kRows));
+    gpu_table_representation source(
+      std::make_unique<cudf::table>(std::move(table_columns)), *space, default_stream());
+
+    // No chars are written: the chars slot only claims a capacity that reaches the append
+    // position.
+    auto chars   = filled_buffer(16, kFill);
+    auto mask    = filled_buffer(mask_bytes(kRows), kFill);
+    auto offsets = filled_buffer((kRows + 1) * width, kFill);
+    column_destination str;
+    str.type_id         = type_tag(cudf::type_id::STRING);
+    str.data            = {chars.data(), dst_byte + 16};
+    str.null_mask       = {mask.data(), mask.size()};
+    str.offsets         = {offsets.data(), offsets.size()};
+    str.offset_width    = width;
+    str.dst_byte_offset = dst_byte;
+    const std::vector<std::size_t> columns{0};
+    std::vector<column_destination> dst{str};
+
+    if (width == 4) {
+      REQUIRE_THROWS_AS(read(source, columns, 0, kRows, dst), std::overflow_error);
+      default_stream().sync();
+      REQUIRE(untouched(offsets));
+      REQUIRE(untouched(mask));
+    } else {
+      const auto result = read(source, columns, 0, kRows, dst);
+      REQUIRE(result.rows_written == kRows);
+      const auto values = to_host<std::int64_t>(offsets);
+      for (std::size_t i = 0; i <= kRows; ++i) {
+        INFO("offset " << i);
+        REQUIRE(values[i] == static_cast<std::int64_t>(dst_byte));
+      }
+    }
+    REQUIRE(untouched(chars));
   }
 }
 

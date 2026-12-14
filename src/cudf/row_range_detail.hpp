@@ -204,6 +204,23 @@ std::size_t fit_rows(std::span<const fit_column> columns,
                      std::size_t num_rows);
 
 /**
+ * @brief Refuse a STRING append whose rebased offsets do not fit 4-byte destination offsets
+ * (row_range_fit.cpp).
+ *
+ * The largest offset a read writes is `dst.dst_byte_offset + chars_bytes`. Readers call this for
+ * every STRING column before they enqueue any write, so a refused read leaves the destination
+ * untouched. Destinations with 8-byte offsets always pass.
+ *
+ * @param dst Destination of the column.
+ * @param chars_bytes Chars bytes of the rows the read delivers.
+ * @param request_index Index of the column in the request, for the message.
+ * @throws std::overflow_error if @p dst has 4-byte offsets and that offset is above INT32_MAX
+ */
+void check_offsets_fit(const column_destination& dst,
+                       std::size_t chars_bytes,
+                       std::size_t request_index);
+
+/**
  * @brief Shared validation for reader-contract rules 2 and 5 (row_range_fit.cpp).
  *
  * Throws std::out_of_range / row_range_unsupported_error / std::invalid_argument.

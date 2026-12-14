@@ -20,6 +20,7 @@
 #include <cudf/types.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -106,6 +107,19 @@ std::size_t fit_rows(std::span<const fit_column> columns,
     if (col.is_string) { k = fit_chars(col, row_begin, k); }
   }
   return k;
+}
+
+void check_offsets_fit(const column_destination& dst,
+                       std::size_t chars_bytes,
+                       std::size_t request_index)
+{
+  if (dst.offset_width != 4) { return; }
+  constexpr auto max_offset = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+  // Compared without adding the two, so the sum cannot wrap.
+  if (dst.dst_byte_offset > max_offset || chars_bytes > max_offset - dst.dst_byte_offset) {
+    throw std::overflow_error("row-range read: requested column " + std::to_string(request_index) +
+                              ": rebased offsets do not fit 4-byte destination offsets");
+  }
 }
 
 void validate_request(const row_range_request& request,

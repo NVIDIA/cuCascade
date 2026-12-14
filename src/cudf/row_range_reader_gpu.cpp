@@ -219,6 +219,17 @@ row_range_result read_rows_gpu(const idata_representation& source,
   result.source_exhausted = request.row_begin + k == num_rows;
   if (k == 0) { return result; }
 
+  // Size every STRING column before enqueueing anything, so a read refused for offsets that do
+  // not fit the destination width leaves the destination untouched.
+  for (std::size_t i = 0; i < requested; ++i) {
+    if (!fit[i].is_string) { continue; }
+    if (offsets[i].device != nullptr) {
+      result.data_bytes_written[i] = static_cast<std::size_t>(offsets[i].at(request.row_begin + k) -
+                                                              offsets[i].at(request.row_begin));
+    }
+    check_offsets_fit(dst[i], result.data_bytes_written[i], i);
+  }
+
   for (std::size_t i = 0; i < requested; ++i) {
     const auto& col      = cols[i];
     const auto& out      = dst[i];
@@ -235,8 +246,7 @@ row_range_result read_rows_gpu(const idata_representation& source,
     } else if (fit[i].is_string) {
       const auto& off        = offsets[i];
       const auto chars_begin = off.at(request.row_begin);
-      const auto chars_bytes =
-        static_cast<std::size_t>(off.at(request.row_begin + k) - chars_begin);
+      const auto chars_bytes = result.data_bytes_written[i];
       if (chars_bytes > 0) {
         CUCASCADE_CUDA_TRY(
           cudaMemcpyAsync(static_cast<std::uint8_t*>(out.data.data) + out.dst_byte_offset,
@@ -253,7 +263,6 @@ row_range_result read_rows_gpu(const idata_representation& source,
         k + 1,
         static_cast<std::int64_t>(out.dst_byte_offset),
         stream);
-      result.data_bytes_written[i] = chars_bytes;
     } else {
       const std::size_t width = fit[i].fixed_width;
       CUCASCADE_CUDA_TRY(
