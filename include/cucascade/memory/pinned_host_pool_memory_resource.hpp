@@ -114,6 +114,8 @@ struct pinned_host_pool_options {
  *   `allocated_bytes()` is updated from it.
  * - Submit a free for every allocation before destroying the last handle; memory still allocated
  *   then stays held by the process until it exits. Handles must not live in static storage.
+ * - Before calling `cudaDeviceReset` on the private stream's device, free every allocation,
+ *   wait for all queued frees to complete, and destroy all handles to the pool.
  */
 class pinned_host_pool_memory_resource
   : public ::cuda::mr::shared_resource<detail::pinned_host_pool_memory_resource_impl> {

@@ -489,7 +489,8 @@ The exception type is chosen from the CUDA status code, never from the message. 
 
 - Submit a free for every allocation before destroying the last handle. Frees may still be queued on a stream. CUDA defers reclaiming the pool until all outstanding allocations have been freed.
 - An allocation still outstanding when the last handle is destroyed can no longer be freed through the resource, so the pool's memory stays held by the process until it exits.
-- Creating the private stream initializes the primary context of its device (the lowest id in `accessing_devices()`). Each pool holds its own retain of that context and releases it when the last handle is destroyed; the context stays alive afterwards only if something else, such as the CUDA runtime, still retains it. A pool built after `cudaDeviceReset` retains a fresh context. A pool that was alive across a reset is no longer usable, because the reset destroyed its CUDA pool and stream.
+- Creating the private stream initializes the primary context of its device (the lowest id in `accessing_devices()`). Each pool retains that context until the last handle is destroyed. The context stays alive afterwards only if something else, such as the CUDA runtime, still retains it.
+- Before calling `cudaDeviceReset` on the private stream's device, free every pool allocation, wait for all queued frees to complete, and destroy all handles to the pool. Even an unused pool destroys its private stream when the last handle goes away. Passing a stream invalidated by reset to `cuStreamDestroy` is undefined behavior. A pool built after reset retains a fresh context.
 - Do not keep handles in static storage, and do not destroy a handle after the CUDA runtime has shut down.
 
 ### Concurrency and Placement Checks

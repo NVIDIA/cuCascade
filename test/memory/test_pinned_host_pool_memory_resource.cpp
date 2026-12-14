@@ -19,6 +19,7 @@
 #include "test_gpu_kernels.cuh"
 #include "utils/allocation_counter.hpp"
 #include "utils/child_test_runner.hpp"
+#include "utils/cuda_device_utils.hpp"
 #include "utils/hardware_requirements.hpp"
 #include "utils/numa_test_utils.hpp"
 
@@ -1064,7 +1065,7 @@ namespace {
 
 [[nodiscard]] int require_multi_device()
 {
-  auto const device_count = visible_device_count();
+  auto const device_count = cucascade::test::cuda_device_count();
   if (device_count < 2) {
     CUCASCADE_SKIP_MISSING_HARDWARE("needs at least two GPUs, found " << device_count);
   }
