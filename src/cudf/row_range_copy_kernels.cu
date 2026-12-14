@@ -106,6 +106,23 @@ void launch_rebase_offsets(
   CUCASCADE_CUDA_TRY(cudaGetLastError());
 }
 
+template <typename Dst>
+__global__ void fill_offsets_kernel(Dst* dst, std::size_t count, Dst value)
+{
+  auto const tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= count) { return; }
+
+  dst[tid] = value;
+}
+
+template <typename Dst>
+void launch_fill_offsets(void* dst, std::size_t count, Dst value, ::cuda::stream_ref stream)
+{
+  fill_offsets_kernel<Dst>
+    <<<grid_blocks(count), block_threads, 0, stream.get()>>>(static_cast<Dst*>(dst), count, value);
+  CUCASCADE_CUDA_TRY(cudaGetLastError());
+}
+
 }  // namespace
 
 void copy_bits(std::uint32_t* dst_mask,
@@ -153,6 +170,25 @@ void rebase_offsets(void* dst,
     } else {
       launch_rebase_offsets<std::int64_t, std::int64_t>(dst, src, count, dst_base, stream);
     }
+  }
+}
+
+void fill_offsets(
+  void* dst, std::uint8_t width, std::size_t count, std::int64_t value, ::cuda::stream_ref stream)
+{
+  if (width != 4 && width != 8) {
+    throw std::invalid_argument("fill_offsets: offset width must be 4 or 8 bytes, got " +
+                                std::to_string(width));
+  }
+  if (count == 0) { return; }
+
+  if (width == 4) {
+    // The caller guarantees the value fits a 4-byte offset.
+    assert(value >= static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min()) &&
+           value <= static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()));
+    launch_fill_offsets<std::int32_t>(dst, count, static_cast<std::int32_t>(value), stream);
+  } else {
+    launch_fill_offsets<std::int64_t>(dst, count, value, stream);
   }
 }
 

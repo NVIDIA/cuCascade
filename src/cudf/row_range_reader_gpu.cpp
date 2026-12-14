@@ -130,23 +130,6 @@ std::size_t fetch_offsets_for_fit(string_offsets& off,
   return rows;
 }
 
-/// Write @p count offsets of @p width bytes, all equal to @p value, to the device array @p dst.
-void fill_offsets(
-  void* dst, std::uint8_t width, std::size_t count, std::int64_t value, ::cuda::stream_ref stream)
-{
-  // The source is pageable, so the copy is staged before cudaMemcpyAsync returns and the host
-  // vector may go out of scope right after.
-  if (width == 4) {
-    const std::vector<std::int32_t> host(count, static_cast<std::int32_t>(value));
-    CUCASCADE_CUDA_TRY(cudaMemcpyAsync(
-      dst, host.data(), count * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream.get()));
-  } else {
-    const std::vector<std::int64_t> host(count, value);
-    CUCASCADE_CUDA_TRY(cudaMemcpyAsync(
-      dst, host.data(), count * sizeof(std::int64_t), cudaMemcpyHostToDevice, stream.get()));
-  }
-}
-
 /// Refuse a source that lives on another GPU than @p stream: the copies and kernels enqueued on
 /// @p stream dereference the source's device pointers, which faults without peer access.
 void require_same_device(const idata_representation& source, ::cuda::stream_ref stream)

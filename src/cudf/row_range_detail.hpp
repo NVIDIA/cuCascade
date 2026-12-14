@@ -122,6 +122,17 @@ void rebase_offsets(void* dst,
                     ::cuda::stream_ref stream);
 
 /**
+ * @brief Write @p count offsets of @p width bytes (4 or 8), all equal to @p value.
+ *
+ * The fill runs on the device: no host memory has to outlive the call. The caller guarantees
+ * that @p value fits a 4-byte offset when @p width is 4 (debug assert only). count == 0 => no-op.
+ *
+ * @throws std::invalid_argument if @p width is neither 4 nor 8
+ */
+void fill_offsets(
+  void* dst, std::uint8_t width, std::size_t count, std::int64_t value, ::cuda::stream_ref stream);
+
+/**
  * @brief Allocate a device temporary.
  *
  * Uses scratch->get_memory_resource() when scratch != nullptr, else

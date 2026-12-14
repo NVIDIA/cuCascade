@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -101,6 +102,18 @@ void reference_copy_bits(std::vector<std::uint32_t>& dst,
 }
 
 std::size_t words_for(std::size_t bits) { return (bits + 31) / 32; }
+
+/// @p slots values of @p background, with @p count values of @p value starting at @p first.
+template <typename T>
+std::vector<T> filled_range(
+  std::size_t slots, T background, std::size_t first, std::size_t count, T value)
+{
+  std::vector<T> values(slots, background);
+  for (std::size_t i = 0; i < count; ++i) {
+    values[first + i] = value;
+  }
+  return values;
+}
 
 /// Run copy_bits on device over host words and return the resulting destination words.
 std::vector<std::uint32_t> device_copy_bits(const std::vector<std::uint32_t>& dst,
@@ -316,6 +329,50 @@ TEST_CASE("rebase_offsets rejects invalid widths and ignores empty ranges", "[ro
     cucascade::detail::rebase_offsets(nullptr, 4, nullptr, 8, 0, 99, default_stream()));
   REQUIRE(cudaStreamSynchronize(default_stream().get()) == cudaSuccess);
   REQUIRE(to_host<std::int32_t>(d_dst) == src);
+}
+
+TEST_CASE("fill_offsets writes one value at either width and nothing outside the range",
+          "[row_range_kernels]")
+{
+  // More slots than one kernel block, with untouched slots on both sides of the range.
+  constexpr std::size_t slots       = 700;
+  constexpr std::size_t first       = 3;
+  constexpr std::size_t count       = 600;
+  constexpr std::int32_t narrow     = std::numeric_limits<std::int32_t>::max();
+  constexpr std::int64_t wide       = (std::int64_t{1} << 40) + 5;
+  constexpr std::int32_t background = -7;
+
+  auto d_narrow = to_device(std::vector<std::int32_t>(slots, background));
+  cucascade::detail::fill_offsets(
+    static_cast<std::int32_t*>(d_narrow.data()) + first, 4, count, narrow, default_stream());
+  auto d_wide = to_device(std::vector<std::int64_t>(slots, background));
+  cucascade::detail::fill_offsets(
+    static_cast<std::int64_t*>(d_wide.data()) + first, 8, count, wide, default_stream());
+  REQUIRE(cudaStreamSynchronize(default_stream().get()) == cudaSuccess);
+
+  REQUIRE(to_host<std::int32_t>(d_narrow) ==
+          filled_range<std::int32_t>(slots, background, first, count, narrow));
+  REQUIRE(to_host<std::int64_t>(d_wide) ==
+          filled_range<std::int64_t>(slots, background, first, count, wide));
+}
+
+TEST_CASE("fill_offsets rejects invalid widths and ignores empty ranges", "[row_range_kernels]")
+{
+  const std::vector<std::int32_t> before{1, 2};
+  auto d_dst = to_device(before);
+
+  for (std::uint8_t width : {0, 1, 2, 3, 5, 16}) {
+    CAPTURE(static_cast<int>(width));
+    REQUIRE_THROWS_AS(cucascade::detail::fill_offsets(d_dst.data(), width, 2, 0, default_stream()),
+                      std::invalid_argument);
+    // An invalid width is rejected even when there is nothing to write.
+    REQUIRE_THROWS_AS(cucascade::detail::fill_offsets(nullptr, width, 0, 0, default_stream()),
+                      std::invalid_argument);
+  }
+
+  REQUIRE_NOTHROW(cucascade::detail::fill_offsets(nullptr, 4, 0, 99, default_stream()));
+  REQUIRE(cudaStreamSynchronize(default_stream().get()) == cudaSuccess);
+  REQUIRE(to_host<std::int32_t>(d_dst) == before);
 }
 
 TEST_CASE("allocate_scratch without a reservation uses the current device resource",
