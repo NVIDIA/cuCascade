@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "utils/allocation_counter.hpp"
 #include "utils/column_buffer.hpp"
 #include "utils/cudf_test_utils.hpp"
 #include "utils/hardware_requirements.hpp"
@@ -352,6 +353,87 @@ int device_of(void const* ptr)
 
 constexpr std::string_view injected_allocation_failure{"injected allocation failure"};
 
+// A target-space resource independent of the current-device resource. Async frees ensure that
+// destruction of a partially copied table cannot accidentally provide the drain under test.
+struct copy_test_resource {
+  int* allocations;
+  int fail_at{0};
+  writer_event_gate* failure_gate{nullptr};
+
+  void* allocate(::cuda::stream_ref stream,
+                 std::size_t bytes,
+                 std::size_t = alignof(std::max_align_t))
+  {
+    if (++*allocations == fail_at) {
+      CUCASCADE_CUDA_TRY(cudaLaunchHostFunc(stream.get(), wait_on_writer_event_gate, failure_gate));
+      throw rmm::bad_alloc{std::string{injected_allocation_failure}};
+    }
+    void* ptr = nullptr;
+    CUCASCADE_CUDA_TRY(cudaMallocAsync(&ptr, bytes, stream.get()));
+    return ptr;
+  }
+
+  void deallocate(::cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t,
+                  std::size_t = alignof(std::max_align_t)) noexcept
+  {
+    CUCASCADE_ASSERT_CUDA_SUCCESS(cudaFreeAsync(ptr, stream.get()));
+  }
+
+  void* allocate_sync(std::size_t bytes, std::size_t alignment = alignof(std::max_align_t))
+  {
+    auto const stream = ::cuda::stream_ref{cudaStream_t{nullptr}};
+    auto* ptr         = allocate(stream, bytes, alignment);
+    CUCASCADE_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    return ptr;
+  }
+
+  void deallocate_sync(void* ptr,
+                       std::size_t bytes,
+                       std::size_t alignment = alignof(std::max_align_t)) noexcept
+  {
+    auto const stream = ::cuda::stream_ref{cudaStream_t{nullptr}};
+    deallocate(stream, ptr, bytes, alignment);
+    CUCASCADE_ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(stream.get()));
+  }
+
+  bool operator==(copy_test_resource const& other) const noexcept
+  {
+    return allocations == other.allocations;
+  }
+  friend void get_property(copy_test_resource const&, ::cuda::mr::device_accessible) noexcept {}
+};
+
+auto make_copy_test_space(int& allocations,
+                          int fail_at                     = 0,
+                          writer_event_gate* failure_gate = nullptr)
+{
+  memory::gpu_memory_space_config config;
+  config.device_id       = 0;
+  config.memory_capacity = 1024ull * 1024 * 1024;
+  config.mr_factory_fn   = [&, fail_at, failure_gate](int, std::size_t) {
+    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+      copy_test_resource{&allocations, fail_at, failure_gate}};
+  };
+  return std::make_unique<memory::memory_space>(config);
+}
+
+auto make_copy_test_source()
+{
+  auto const stream = shared_stream();
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  for (int i = 0; i < 2; ++i) {
+    auto column = cudf::make_numeric_column(
+      cudf::data_type{cudf::type_id::INT32}, 1024, cudf::mask_state::UNALLOCATED, stream);
+    CUCASCADE_CUDA_TRY(
+      cudaMemsetAsync(column->mutable_view().head(), i + 1, 1024 * sizeof(int32_t), stream.get()));
+    columns.push_back(std::move(column));
+  }
+  stream.sync();
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
 /**
  * @brief Make one allocation from the current device's memory resource fail while this object
  * lives.
@@ -577,10 +659,126 @@ TEST_CASE("default-allocator copy provenance belongs to the copied table",
   REQUIRE(copy->owns_default_allocator_copy());
   CHECK(copy->get_table_view().column(0).head() != table->view().column(0).head());
   CHECK(copy->get_size_in_bytes() == table->alloc_size());
+  copy->rebind_stream(stream);
+  CHECK(copy->owns_default_allocator_copy());
   auto clone = copy->clone(stream);
   CHECK_FALSE(clone->cast<gpu_table_representation>().owns_default_allocator_copy());
   REQUIRE(copy->release_table(stream));
   CHECK_FALSE(copy->owns_default_allocator_copy());
+}
+
+TEST_CASE("copy_written_on drains partial copies before propagating allocation failure",
+          "[release_table][column_alloc_size]")
+{
+  using namespace std::chrono_literals;
+  auto source = make_copy_test_source();
+  rmm::cuda_stream stream{rmm::cuda_stream::flags::non_blocking};
+  writer_event_gate gate;
+  int allocations = 0;
+  auto space      = make_copy_test_space(allocations, 2, &gate);
+  std::future<bool> result;
+  // Exceptional exits open the gate before joining the worker.
+  writer_event_gate_cleanup future_cleanup{gate, stream};
+  result                        = std::async(std::launch::async, [&] {
+    CUCASCADE_CUDA_TRY(cudaSetDevice(0));
+    try {
+      static_cast<void>(gpu_table_representation::copy_written_on(source->view(), *space, stream));
+    } catch (rmm::bad_alloc const& error) {
+      return std::string_view{error.what()}.find(injected_allocation_failure) !=
+             std::string_view::npos;
+    }
+    return false;
+  });
+  bool const entered            = wait_until_set(gate.entered, 5s);
+  auto const status             = result.wait_for(100ms);
+  auto const drained            = future_cleanup.drain();
+  bool const original_exception = result.get();
+  CHECK(entered);
+  CHECK(status == std::future_status::timeout);
+  CHECK(drained == cudaSuccess);
+  CHECK(original_exception);
+  CHECK(allocations == 2);
+  CHECK(cudaStreamQuery(stream.value()) == cudaSuccess);
+}
+
+TEST_CASE("copy_written_on uses the target allocator and orders a separate reader",
+          "[release_table][column_alloc_size][writer_event]")
+{
+  using namespace std::chrono_literals;
+  auto source = make_copy_test_source();
+  rmm::cuda_stream stream{rmm::cuda_stream::flags::non_blocking};
+  rmm::cuda_stream reader{rmm::cuda_stream::flags::non_blocking};
+  int allocations = 0;
+  auto space      = make_copy_test_space(allocations);
+  writer_event_gate gate;
+  std::future<std::unique_ptr<gpu_table_representation>> result;
+  CUCASCADE_CUDA_TRY(cudaLaunchHostFunc(stream.value(), wait_on_writer_event_gate, &gate));
+  writer_event_gate_cleanup cleanup{gate, stream};
+  REQUIRE(wait_until_set(gate.entered, 5s));
+  result                          = std::async(std::launch::async, [&] {
+    CUCASCADE_CUDA_TRY(cudaSetDevice(0));
+    return gpu_table_representation::copy_written_on(source->view(), *space, stream);
+  });
+  bool const returned_while_gated = result.wait_for(5s) == std::future_status::ready;
+  if (!returned_while_gated) { static_cast<void>(cleanup.drain()); }
+  auto copy = result.get();
+  REQUIRE(returned_while_gated);
+  CHECK(allocations == 2);
+  REQUIRE(copy->get_writer_event() != nullptr);
+  copy->wait_for_writer(reader);
+  // Even before scheduling readback, the reader must wait on the gated writer event.
+  auto const reader_status = wait_until_stream_pending(reader, 1s);
+  auto const writer_status = observe_event_pending_for(copy->get_writer_event(), 100ms);
+  auto const drained       = cleanup.drain();
+  CHECK(reader_status == cudaErrorNotReady);
+  CHECK(writer_status == cudaErrorNotReady);
+  REQUIRE(drained == cudaSuccess);
+  test::expect_cudf_tables_equal_on_stream(source->view(), copy->get_table_view(), reader);
+}
+
+TEST_CASE("copy_written_on rejects non-GPU spaces even for an empty view",
+          "[release_table][column_alloc_size]")
+{
+  CHECK_THROWS_AS(gpu_table_representation::copy_written_on(
+                    cudf::table_view{}, *shared_host_space(), shared_stream()),
+                  cucascade::logic_error);
+}
+
+TEST_CASE("failed rebinding clears copy provenance through either entry point",
+          "[release_table][column_alloc_size]")
+{
+  bool const release    = GENERATE(false, true);
+  auto const stream     = shared_stream();
+  auto source           = make_patterned_table(stream);
+  bool detached_failure = false;
+  // Sweep host allocations without depending on cuDF's internal allocation count.
+  for (std::size_t fail_at = 1; fail_at < 128; ++fail_at) {
+    auto copy =
+      gpu_table_representation::copy_written_on(source->view(), *shared_gpu_space(), stream);
+    stream.sync();
+    bool failed             = false;
+    std::size_t allocations = 0;
+    {
+      test::scoped_allocation_counter counter;
+      counter.fail_at(fail_at);
+      try {
+        if (release) {
+          static_cast<void>(copy->release_table(stream));
+        } else {
+          copy->rebind_stream(stream);
+        }
+      } catch (std::bad_alloc const&) {
+        failed = true;
+      }
+      allocations = counter.count();
+    }
+    if (failed && copy->get_table_view().num_columns() == 0) {
+      detached_failure = true;
+      CHECK_FALSE(copy->owns_default_allocator_copy());
+    }
+    if (allocations < fail_at) { break; }
+  }
+  CHECK(detached_failure);
 }
 
 TEST_CASE("release_table rebinds owned-table buffers to the release stream",

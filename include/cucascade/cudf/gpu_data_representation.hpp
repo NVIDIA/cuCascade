@@ -134,6 +134,12 @@ class gpu_table_representation : public idata_representation {
    * @brief Deep-copy @p view with @p memory_space's default allocator and record its writer.
    *
    * The view must reside on the target device and be ready to read on @p stream.
+   * A successful call may return with reads still in flight. The caller must keep the source
+   * buffers alive and unmodified until the work enqueued on @p stream completes. On failure,
+   * the stream is drained before the exception propagates.
+   *
+   * @throws cucascade::logic_error if @p memory_space is not GPU-tier or @p stream belongs to
+   * a different device
    */
   [[nodiscard]] static std::unique_ptr<gpu_table_representation> copy_written_on(
     cudf::table_view const& view,
@@ -173,6 +179,7 @@ class gpu_table_representation : public idata_representation {
    * @brief Return the cuDF allocation size of a column in an owned table.
    *
    * Reads host-side allocation metadata, including the column's null mask and children.
+   * Sizes exclude any additional rounding applied by the memory-space allocator.
    * This does not enqueue CUDA work or transfer or change ownership. A view-backed or
    * released table has no owned allocation to report.
    *

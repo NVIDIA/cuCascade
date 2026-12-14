@@ -172,6 +172,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
   add_executable(
     cucascade_cudf_tests
     # Utils
+    utils/allocation_counter.cpp
     utils/cudf_test_utils.cpp
     # Data tests (cudf-backed representations / converters / profiler)
     data/test_bandwidth_profiler.cpp
