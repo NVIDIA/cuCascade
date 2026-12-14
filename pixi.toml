@@ -45,11 +45,17 @@ activation = { env = { CUDAARCHS = "75-real;80-real;86-real;90a-real;100f-real" 
 # cuDF (nightly channel, default)
 [feature.cudf-nightly]
 channels = [{ channel = "rapidsai-nightly", priority = 1 }]
-dependencies = { "libcudf" = "26.12.*" }
+# RMM 27.02's CMake package requires CMake 4.3 but does not declare it.
+dependencies = { "libcudf" = "27.02.*", "cmake" = ">=4.3" }
 
 [feature.cudf-stable]
 channels = [{ channel = "rapidsai", priority = 1 }]
-dependencies = { "libcudf" = "26.10.*" }
+dependencies = { "libcudf" = "26.12.*" }
+
+# The CUDA 13 nightly RAPIDS packages (libkvikio) need GCC 15's libstdc++ at link time.
+# CUDA 12.9's nvcc does not support GCC 15, so it is not set for the CUDA 12 envs.
+[feature.gcc-15]
+dependencies = { "gcc" = "15.*", "gxx" = "15.*" }
 
 # AWS SDK is only needed by the optional S3 parquet benchmark
 # (CUCASCADE_BUILD_S3_BENCHMARK=ON). It is deliberately NOT a dependency of
@@ -61,12 +67,12 @@ dependencies = { "aws-sdk-cpp" = "*" }
 build-s3-bench = "cmake --preset s3-bench && cmake --build build/s3-bench --target cucascade_s3_parquet_benchmark"
 
 [environments]
-default = ["cuda-13", "cudf-nightly"]
-cuda-13-nightly = ["cuda-13", "cudf-nightly"]
+default = ["cuda-13", "cudf-nightly", "gcc-15"]
+cuda-13-nightly = ["cuda-13", "cudf-nightly", "gcc-15"]
 cuda-12-nightly = ["cuda-12", "cudf-nightly"]
 cuda-13-stable = ["cuda-13", "cudf-stable"]
 cuda-12-stable = ["cuda-12", "cudf-stable"]
-s3-bench = ["cuda-13", "cudf-nightly", "s3-bench"]
+s3-bench = ["cuda-13", "cudf-nightly", "gcc-15", "s3-bench"]
 
 [tasks]
 build = "cmake --preset release && cmake --build build/release"

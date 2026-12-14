@@ -12,8 +12,9 @@
 
 #include <cuda/stream>
 
-// Stable RMM still includes this deprecated header. Include it while suppression is active so
-// subsequent includes are protected by its include guard, even after we restore the macro below.
+// cudf (e.g. <cudf/hashing.hpp>) still includes this deprecated header. Include it while
+// suppression is active so subsequent includes are protected by its include guard, even after we
+// restore the macro below.
 #if __has_include(<cuda/stream_ref>)
 #include <cuda/stream_ref>
 #endif
