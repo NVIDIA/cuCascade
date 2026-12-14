@@ -135,9 +135,11 @@ void CUDART_CB release_blocks_reference(void* reference)
  * read them.
  *
  * The H2D copies read the pinned blocks when the stream reaches them, which can be after the
- * caller has released its read lock on the batch: a HOST-tier batch records no reader event, so a
- * later writer (downgrade, upgrade, the batch being dropped) does not wait for them. Without this
- * the blocks would go back to the pool and be overwritten while the copies still read them.
+ * caller has released its read lock on the batch. read_rows_into() records a reader event that
+ * makes a later writer wait for them, but a caller that reads through the registry or the reader
+ * directly may record none, and then a later writer (downgrade, upgrade, the batch being dropped)
+ * does not wait. Without this the blocks would go back to the pool and be overwritten while the
+ * copies still read them.
  *
  * Holds a reference to the shared blocks; its destructor enqueues a host callback on the stream,
  * behind every copy enqueued while it was alive, that drops the reference. This does not

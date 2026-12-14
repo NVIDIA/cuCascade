@@ -263,7 +263,9 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
     /**
      * @brief Record completion of asynchronous work reading the current representation.
      *
-     * GPU batches retain one event for every outstanding reader stream. Non-GPU tiers are a no-op.
+     * Retains one event for every outstanding reader stream, whatever the tier of the batch: the
+     * accessor decides for which tiers it records (see read_only_data_batch::record_reader_event()
+     * and record_reader_event_any_tier()).
      * The caller must hold a shared lock while recording so the representation cannot change
      * between issuing the read and recording its completion.
      *
@@ -400,6 +402,24 @@ class read_only_data_batch {
     if (_batch->_data == nullptr || _batch->_data->get_current_tier() != memory::Tier::GPU) {
       return;
     }
+    _batch->_reader_event_pools.record_reader_event(reader_stream);
+  }
+
+  /**
+   * @brief record_reader_event() for asynchronous work that reads the batch's memory on any tier.
+   *
+   * record_reader_event() skips HOST and DISK batches, because a reader of host memory or of a
+   * file has normally finished reading when it returns. Call this instead after enqueueing work
+   * on @p reader_stream that reads the batch's memory later, for example a cudaMemcpyAsync out of
+   * a HOST batch's pinned blocks. The next mutable accessor then waits for that work as it does
+   * for a GPU read, so it cannot change, replace or free the memory under it. Everything else
+   * documented for record_reader_event() applies, including what it throws.
+   *
+   * @param reader_stream Stream on which work reading the batch was enqueued.
+   */
+  void record_reader_event_any_tier(::cuda::stream_ref reader_stream) const
+  {
+    if (_batch->_data == nullptr) { return; }
     _batch->_reader_event_pools.record_reader_event(reader_stream);
   }
 

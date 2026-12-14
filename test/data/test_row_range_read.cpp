@@ -564,6 +564,77 @@ TEST_CASE("read_rows_into records the reader event of a GPU read that throws", "
   REQUIRE(cudaFree(device_buffer) == cudaSuccess);
 }
 
+TEST_CASE("read_rows_into records the reader event of a HOST read", "[row_range_read]")
+{
+  // A HOST reader enqueues copies out of the batch's host memory and returns. The batch must get
+  // a reader event for them, or a later writer could change that memory before the copies run.
+  // The fake reader parks the stream behind a gate and enqueues work on it.
+  constexpr std::size_t buffer_bytes = std::size_t{1} << 20;
+  const bool reader_throws           = GENERATE(false, true);
+  CAPTURE(reader_throws);
+
+  rmm::cuda_stream reader_stream;
+  const cudaStream_t raw_stream = reader_stream.value();
+  void* device_buffer{};
+  REQUIRE(cudaMalloc(&device_buffer, buffer_bytes) == cudaSuccess);
+  cucascade::cuda::cuda_event copies_done;
+  auto batch =
+    data_batch::make(1, std::make_unique<fake_row_range_representation>(memory::Tier::HOST));
+  // Declared after the stream and the batch: its destructor releases the gate and drains the
+  // stream before the batch waits for its reader events.
+  cucascade::test::stream_gate gate{raw_stream};
+
+  row_range_reader_registry registry;
+  int calls = 0;
+  registry.register_reader<fake_row_range_representation>(
+    [&](const idata_representation&,
+        const row_range_request& request,
+        std::span<column_destination>,
+        ::cuda::stream_ref stream,
+        memory::reservation*,
+        std::unique_ptr<row_range_reader_state>*) -> row_range_result {
+      ++calls;
+      gate.arm();
+      REQUIRE(cudaMemsetAsync(device_buffer, 0xAB, buffer_bytes, stream.get()) == cudaSuccess);
+      copies_done.record(stream);
+      if (reader_throws) { throw std::out_of_range("fake reader failure after enqueueing work"); }
+      row_range_result result;
+      result.rows_written = request.max_rows;
+      return result;
+    });
+
+  std::vector<std::size_t> columns{0};
+  std::vector<column_destination> dst(1);
+  {
+    auto read_lock = batch->to_read_only();
+    if (reader_throws) {
+      REQUIRE_THROWS_AS(
+        read_rows_into(registry, read_lock, {columns, 0, 4}, dst, ::cuda::stream_ref{raw_stream}),
+        std::out_of_range);
+    } else {
+      const auto result =
+        read_rows_into(registry, read_lock, {columns, 0, 4}, dst, ::cuda::stream_ref{raw_stream});
+      REQUIRE(result.rows_written == 4);
+    }
+    REQUIRE(calls == 1);
+  }
+
+  // The read lock is gone, but the work the reader enqueued is still parked behind the gate: the
+  // recorded reader event keeps a writer out.
+  REQUIRE(copies_done.query() == cucascade::cuda::event::query_result::in_progress);
+  REQUIRE_FALSE(batch->try_to_mutable().has_value());
+
+  gate.release();
+  {
+    // to_mutable() waits for the reader event, so the enqueued work has run when it returns.
+    auto write_lock = batch->to_mutable();
+    REQUIRE(copies_done.query() == cucascade::cuda::event::query_result::success);
+  }
+
+  REQUIRE(cudaStreamSynchronize(raw_stream) == cudaSuccess);
+  REQUIRE(cudaFree(device_buffer) == cudaSuccess);
+}
+
 TEST_CASE("row-range reader registry serves lookups and reads during concurrent registration",
           "[row_range_read]")
 {

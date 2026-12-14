@@ -22,9 +22,11 @@
 #include <cudf_test/column_wrapper.hpp>
 
 #include <cucascade/cudf/builtin_converters.hpp>
+#include <cucascade/cudf/builtin_row_range_readers.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/cudf/host_table.hpp>
+#include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/representation_converter.hpp>
 #include <cucascade/data/row_range_read.hpp>
 #include <cucascade/memory/common.hpp>
@@ -1076,8 +1078,8 @@ TEST_CASE("host row-range reader: source freed and its blocks reused before the 
     const auto result = pending.get();
     REQUIRE(result.rows_written == rows);
 
-    // The reader is done and the caller drops the source, as after releasing a read lock on a
-    // HOST batch (which records no reader event). The pending copies must keep the blocks.
+    // The reader is done and the caller drops the source. The reader was called directly, so no
+    // batch holds a reader event for the read: the pending copies must keep the blocks.
     host.reset();
     REQUIRE_FALSE(blocks.expired());
 
@@ -1100,4 +1102,67 @@ TEST_CASE("host row-range reader: source freed and its blocks reused before the 
   for (std::size_t i = 0; i < dsts.size(); ++i) {
     verify_read(src.columns[cases[i].column], dsts[i], row_begin, rows, 0, 0);
   }
+}
+
+TEST_CASE("host row-range reader: a later writer waits for a read made through read_rows_into",
+          "[row_range_reader_host]")
+{
+  const auto& src            = source();
+  auto stream                = shared_stream();
+  const auto& col            = src.columns[kInt32];
+  constexpr std::size_t rows = 800;
+
+  // A batch of its own, so the test can lock it and write to its blocks.
+  representation_converter_registry converters;
+  register_builtin_converters(converters);
+  auto batch = data_batch::make(
+    1, converters.convert<host_data_representation>(*src.gpu, shared_host_space().get(), stream));
+  stream.sync();
+
+  row_range_reader_registry readers;
+  register_builtin_row_range_readers(readers);
+
+  // A fixed-width column without a mask slot: the read is H2D copies only, so it launches no
+  // kernel whose first use would wait for the parked stream.
+  auto d = make_roomy_dst(col, rows, false);
+  std::vector<column_destination> dests{d.dest};
+  const std::size_t columns[] = {kInt32};
+  row_range_request request;
+  request.columns  = columns;
+  request.max_rows = rows;
+  stream.sync();
+
+  {
+    // Nothing enqueued on the stream from here on runs until the gate opens.
+    stream_gate gate{stream};
+
+    // The read must only enqueue work. Run it on another thread, so that a read that waits for
+    // the parked stream fails the test instead of hanging it.
+    auto pending = std::async(std::launch::async, [&] {
+      auto read_lock = batch->to_read_only();
+      return read_rows_into(readers, read_lock, request, dests, stream);
+    });
+    if (pending.wait_for(std::chrono::seconds{60}) != std::future_status::ready) {
+      gate.open();
+      pending.wait();
+      FAIL("read_rows_into waited for the parked stream");
+    }
+    REQUIRE(pending.get().rows_written == rows);
+
+    // The read lock is released and the copies are still parked: a writer must not get in.
+    REQUIRE_FALSE(batch->try_to_mutable().has_value());
+
+    gate.open();
+    // to_mutable() waits for the copies, so what this writer does cannot reach them.
+    auto writer = batch->to_mutable();
+    auto* host  = dynamic_cast<host_data_representation*>(writer.get_data());
+    REQUIRE(host != nullptr);
+    const auto& blocks = host->get_host_table()->allocation;
+    for (std::size_t b = 0; b < blocks->size(); ++b) {
+      std::memset(blocks->at(b).data(), 0x5A, blocks->block_size());
+    }
+  }
+
+  // The destination holds what the batch held when it was read.
+  verify_read(col, d, 0, rows, 0, 0);
 }

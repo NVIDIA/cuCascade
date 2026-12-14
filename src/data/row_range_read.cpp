@@ -124,6 +124,24 @@ row_range_result row_range_reader_registry::read(
   return reader(source, request, dst, stream, scratch, state);
 }
 
+namespace {
+
+/// Register the work a read enqueued on @p stream with the batch, so that the next mutable
+/// accessor waits for it. A HOST source needs the any-tier form: its reader enqueues copies out of
+/// the batch's host memory, and a writer that waits for GPU reads only could change that memory
+/// before the copies run. A DISK source has been read when its reader returns, so
+/// record_reader_event() rightly skips it.
+void record_read(const read_only_data_batch& batch, ::cuda::stream_ref stream)
+{
+  if (batch.get_current_tier() == memory::Tier::HOST) {
+    batch.record_reader_event_any_tier(stream);
+  } else {
+    batch.record_reader_event(stream);
+  }
+}
+
+}  // namespace
+
 row_range_result read_rows_into(const row_range_reader_registry& registry,
                                 const read_only_data_batch& batch,
                                 const row_range_request& request,
@@ -141,16 +159,16 @@ row_range_result read_rows_into(const row_range_reader_registry& registry,
   } catch (...) {
     // A throwing read is recorded too: a reader may have enqueued copies that read the source
     // before it failed on a later column, and without an event a later writer of the batch could
-    // free the source under them. If recording fails, wait for the stream instead (best effort)
-    // and propagate the reader's error.
+    // free or change the source under them. If recording fails, wait for the stream instead (best
+    // effort) and propagate the reader's error.
     try {
-      batch.record_reader_event(stream);
+      record_read(batch, stream);
     } catch (...) {
       std::ignore = ::cudaStreamSynchronize(stream.get());
     }
     throw;
   }
-  batch.record_reader_event(stream);
+  record_read(batch, stream);
   return result;
 }
 

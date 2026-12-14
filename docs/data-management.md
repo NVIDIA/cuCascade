@@ -261,7 +261,7 @@ stateDiagram-v2
 **Key rules**:
 - Non-static transitions (`to_read_only`, `to_mutable`, `try_to_*`) use `shared_from_this()` and do not consume the caller's `shared_ptr`.
 - The static `to_idle()` overloads consume the accessor via `&&`, leaving the moved-from accessor empty at the call site. They return the parent batch: `shared_ptr<const data_batch>` for a read-only accessor, `shared_ptr<data_batch>` for a mutable one.
-- `to_read_only()` / `to_mutable()` **block** until the lock is available. `to_mutable()` also waits for registered GPU reader events (see `read_only_data_batch::record_reader_event()`).
+- `to_read_only()` / `to_mutable()` **block** until the lock is available. `to_mutable()` also waits for registered reader events (see `read_only_data_batch::record_reader_event()`, which records for GPU batches, and `record_reader_event_any_tier()`).
 - `try_to_read_only()` / `try_to_mutable()` do not wait for the batch lock and return `std::nullopt` on failure; `try_to_mutable()` also fails while registered reader events are pending, and may block on the internal reader-event mutex while another thread's `to_mutable()` synchronizes GPU reader events.
 - There is no in-place upgrade or downgrade: release the current accessor first. Calling `to_mutable()` while the same thread still holds a `read_only_data_batch` on that batch deadlocks.
 - Multiple `read_only_data_batch` handles may coexist on the same batch (concurrent reads).

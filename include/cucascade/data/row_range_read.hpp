@@ -84,7 +84,10 @@
  *    once per offsets chunk; disk reader: host-side offset read). The GPU reader requires the
  *    source to live on the device of `stream` and throws `row_range_unsupported_error` otherwise.
  *    The host reader never synchronizes; it keeps the source's pinned blocks alive until `stream`
- *    has run its copies, so the host memory resource must outlive the work on `stream`.
+ *    has run its copies, so the host memory resource must outlive the work on `stream`. That
+ *    keeps the blocks allocated, not unchanged: only the reader event stops a later writer from
+ *    overwriting them in place, so a caller that reads a HOST batch through the registry directly
+ *    records one with `read_only_data_batch::record_reader_event_any_tier()`.
  * 7. `scratch`: optional reservation on the destination GPU memory space for temporaries; allocate
  *    through `detail::allocate_scratch`. It may be nullptr.
  */
@@ -320,11 +323,13 @@ class row_range_reader_registry {
 /**
  * @brief Read a row range of a locked batch into @p dst.
  *
- * Reads through a read lock the CALLER holds (@p batch), then calls
- * `batch.record_reader_event(stream)`, also when the read throws, so a later writer of a GPU-tier
- * batch waits for whatever this read enqueued. The reader event does not cover HOST sources
- * (record_reader_event is a no-op for them): there the host reader keeps the source's pinned
- * blocks alive until @p stream has run the copies.
+ * Reads through a read lock the CALLER holds (@p batch), then records a reader event for
+ * @p stream on the batch, also when the read throws, so the next mutable accessor of a GPU or
+ * HOST batch waits for whatever this read enqueued. A HOST read is recorded with
+ * read_only_data_batch::record_reader_event_any_tier(): the host reader enqueues copies out of
+ * the batch's pinned blocks, and a writer that did not wait could change them in place before
+ * @p stream has run the copies. A DISK read has finished reading the file when it returns and
+ * records nothing.
  *
  * @param registry The reader registry to dispatch through
  * @param batch Read lock on the source batch, held by the caller for the duration of the call
