@@ -1052,20 +1052,16 @@ void reactor_worker::expand_active(std::size_t free_connections)
     }
     // Footer-probe opens already fetched this suffix: a contiguous host-only slice inside the
     // stash is served from it instead of a second GET.
-    if (slice.is_host_request() && slice.is_contiguous()) {
-      auto const& stash = file->stash();
-      auto const lo     = file->stash_window_lo();
-      auto const hi     = stash == nullptr ? lo : lo + stash->size();
-      if (stash != nullptr && slice.rng.offset >= lo && slice.rng.offset <= hi &&
-          slice.rng.size <= hi - slice.rng.offset) {
-        auto* dst = std::get<std::uint8_t*>(slice.h_buffer.buffer);
-        std::memcpy(dst, stash->data() + (slice.rng.offset - lo), slice.rng.size);
-        _r._queued_bytes.fetch_sub(slice_size, std::memory_order_relaxed);
-        if (slice.on_complete != nullptr) { (*slice.on_complete)({}, true); }
-        _active->coordinator->on_complete();
-        if (_active->empty()) { _active.reset(); }
-        return;
-      }
+    if (slice.is_host_request() && slice.is_contiguous() &&
+        file->stash_covers(slice.rng.offset, slice.rng.size)) {
+      auto* dst = std::get<std::uint8_t*>(slice.h_buffer.buffer);
+      std::memcpy(
+        dst, file->stash()->data() + (slice.rng.offset - file->stash_window_lo()), slice.rng.size);
+      _r._queued_bytes.fetch_sub(slice_size, std::memory_order_relaxed);
+      if (slice.on_complete != nullptr) { (*slice.on_complete)({}, true); }
+      _active->coordinator->on_complete();
+      if (_active->empty()) { _active.reset(); }
+      return;
     }
     _upkeep_bucket        = file->bucket();
     auto const block_size = _r.staging_block_size();
@@ -2288,13 +2284,9 @@ std::size_t rest_reactor::host_read(io_object_type const& file,
   if (size == 0) { return 0; }
   if (dst == nullptr) { throw std::invalid_argument("rest_reactor::host_read: null destination"); }
 
-  if (auto const& stash = file.stash(); stash) {
-    auto const lo = file.stash_window_lo();
-    auto const hi = lo + stash->size();
-    if (offset >= lo && offset + size <= hi) {
-      std::memcpy(dst, stash->data() + (offset - lo), size);
-      return size;
-    }
+  if (file.stash_covers(offset, size)) {
+    std::memcpy(dst, file.stash()->data() + (offset - file.stash_window_lo()), size);
+    return size;
   }
 
   std::shared_ptr<const io_object> owner;

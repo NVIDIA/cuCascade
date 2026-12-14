@@ -1028,6 +1028,16 @@ struct cached_chunk {
   {
     eviction_priority.store(std::uint8_t{0}, std::memory_order_relaxed);
   }
+
+  /// Return the priority of a cached chunk to 0, so that it is evicted oldest-first again. The
+  /// caller holds a read pin, so the chunk cannot be reclaimed and refilled meanwhile, and no
+  /// refill's raise can be overwritten. A raise by a request that names the chunk concurrently can
+  /// be: the caller must only lower chunks that no current request still wants kept, as the
+  /// admission policy's released chunks are (it lowers them before any read can admit them again).
+  void lower_pinned_eviction_priority() noexcept
+  {
+    eviction_priority.store(std::uint8_t{0}, std::memory_order_relaxed);
+  }
 };
 
 static_assert(std::atomic<std::int32_t>::is_always_lock_free,
