@@ -109,6 +109,37 @@ std::size_t fit_rows(std::span<const fit_column> columns,
   return k;
 }
 
+std::size_t probe_offsets_for_fit(std::span<const fit_column> columns,
+                                  std::size_t row_begin,
+                                  std::size_t k_bound,
+                                  std::size_t first_chunk_rows,
+                                  const std::function<void(std::size_t)>& fetch)
+{
+  std::size_t rows = 0;
+  bool overflow    = false;
+  while (rows < k_bound && !overflow) {
+    // A first chunk of 0 rows would never grow.
+    rows = std::min(k_bound, std::max({first_chunk_rows, rows * 2, std::size_t{1}}));
+    fetch(rows);
+    for (const auto& col : columns) {
+      if (!col.is_string) { continue; }
+      if (col.dst == nullptr) {
+        throw std::invalid_argument("probe_offsets_for_fit: column has no destination");
+      }
+      const auto& dst          = *col.dst;
+      const std::size_t avail  = dst.data.capacity_bytes > dst.dst_byte_offset
+                                   ? dst.data.capacity_bytes - dst.dst_byte_offset
+                                   : 0;
+      const std::int64_t chars = col.offset_at(row_begin + rows) - col.offset_at(row_begin);
+      if (chars > 0 && static_cast<std::uint64_t>(chars) > avail) {
+        overflow = true;
+        break;
+      }
+    }
+  }
+  return rows;
+}
+
 void check_offsets_fit(const column_destination& dst,
                        std::size_t chars_bytes,
                        std::size_t request_index)

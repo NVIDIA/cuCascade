@@ -34,6 +34,7 @@
 using namespace cucascade;
 using cucascade::detail::fit_column;
 using cucascade::detail::fit_rows;
+using cucascade::detail::probe_offsets_for_fit;
 using cucascade::detail::validate_request;
 
 namespace {
@@ -388,6 +389,98 @@ TEST_CASE("fit_rows calls offset_at a logarithmic number of times", "[row_range_
       CHECK(calls <= bound);
       CHECK(max_row <= begin + k_max);
     }
+  }
+}
+
+TEST_CASE("probe_offsets_for_fit fetches chunks until any column overflows", "[row_range_fit]")
+{
+  // 131072 rows of one byte each: the source offset of row r is r.
+  constexpr std::size_t num_rows    = 131072;
+  constexpr std::size_t first_chunk = 1024;
+  std::vector<std::int64_t> offsets(num_rows + 1);
+  std::iota(offsets.begin(), offsets.end(), std::int64_t{0});
+
+  // The offsets a reader has fetched so far: rows [row_begin, row_begin + fetched].
+  std::size_t row_begin = 0;
+  std::size_t fetched   = 0;
+  std::vector<std::size_t> fetches;
+  auto fetch = [&](std::size_t rows) {
+    fetches.push_back(rows);
+    fetched = rows;
+  };
+  // Fails the test when the probe reads an offset that was not fetched.
+  auto fetched_column = [&](const column_destination& dst) {
+    fit_column col;
+    col.is_string = true;
+    col.offset_at = [&](std::size_t row) {
+      if (row < row_begin || row > row_begin + fetched) {
+        throw std::out_of_range("offset was not fetched");
+      }
+      return offsets.at(row);
+    };
+    col.dst = &dst;
+    return col;
+  };
+
+  SECTION("a column that fits one row stops the reads after the first chunk")
+  {
+    auto roomy = make_string_dst(num_rows, 8 * (num_rows + 1));
+    auto tight = make_string_dst(1, 8 * (num_rows + 1));
+    const std::vector<fit_column> columns{fetched_column(roomy), fetched_column(tight)};
+    CHECK(probe_offsets_for_fit(columns, row_begin, num_rows, first_chunk, fetch) == first_chunk);
+    CHECK(fetches == std::vector<std::size_t>{first_chunk});
+    CHECK(fit_rows(columns, row_begin, first_chunk, num_rows) == 1);
+  }
+  SECTION("the tight column may come first")
+  {
+    auto roomy = make_string_dst(num_rows, 8 * (num_rows + 1));
+    auto tight = make_string_dst(1, 8 * (num_rows + 1));
+    const std::vector<fit_column> columns{fetched_column(tight), fetched_column(roomy)};
+    CHECK(probe_offsets_for_fit(columns, row_begin, num_rows, first_chunk, fetch) == first_chunk);
+    CHECK(fetches == std::vector<std::size_t>{first_chunk});
+  }
+  SECTION("chunks double until the overflowing one")
+  {
+    // 3000 rows fit: the 4096-row chunk is the first that overflows.
+    auto dst = make_string_dst(3000, 8 * (num_rows + 1));
+    const std::vector<fit_column> columns{fetched_column(dst)};
+    CHECK(probe_offsets_for_fit(columns, row_begin, num_rows, first_chunk, fetch) == 4096);
+    CHECK(fetches == std::vector<std::size_t>{1024, 2048, 4096});
+    CHECK(fit_rows(columns, row_begin, 4096, num_rows) == 3000);
+  }
+  SECTION("everything fits: the last chunk is capped at the bound")
+  {
+    auto dst = make_string_dst(num_rows, 8 * (num_rows + 1));
+    const std::vector<fit_column> columns{fetched_column(dst)};
+    CHECK(probe_offsets_for_fit(columns, row_begin, 5000, first_chunk, fetch) == 5000);
+    CHECK(fetches == std::vector<std::size_t>{1024, 2048, 4096, 5000});
+  }
+  SECTION("a bound below the first chunk is fetched in one read")
+  {
+    auto dst = make_string_dst(num_rows, 8 * (num_rows + 1));
+    const std::vector<fit_column> columns{fetched_column(dst)};
+    CHECK(probe_offsets_for_fit(columns, row_begin, 10, first_chunk, fetch) == 10);
+    CHECK(fetches == std::vector<std::size_t>{10});
+  }
+  SECTION("the chars budget is relative to row_begin and the append position")
+  {
+    row_begin = 70000;
+    // 40 of the 100 chars bytes are taken: 60 rows fit.
+    auto dst = make_string_dst(100, 8 * (num_rows + 1), 0, 40);
+    const std::vector<fit_column> columns{fetched_column(dst)};
+    CHECK(probe_offsets_for_fit(columns, row_begin, 50000, first_chunk, fetch) == first_chunk);
+    CHECK(fetches == std::vector<std::size_t>{first_chunk});
+    CHECK(fit_rows(columns, row_begin, first_chunk, num_rows) == 60);
+  }
+  SECTION("fixed-width columns are not probed, and a zero bound or first chunk terminates")
+  {
+    auto fixed_dst = make_fixed_dst(64);
+    auto dst       = make_string_dst(num_rows, 8 * (num_rows + 1));
+    const std::vector<fit_column> columns{fixed_column(fixed_dst, 4), fetched_column(dst)};
+    CHECK(probe_offsets_for_fit(columns, row_begin, 0, first_chunk, fetch) == 0);
+    CHECK(fetches.empty());
+    CHECK(probe_offsets_for_fit(columns, row_begin, 3, 0, fetch) == 3);
+    CHECK(fetches == std::vector<std::size_t>{1, 2, 3});
   }
 }
 

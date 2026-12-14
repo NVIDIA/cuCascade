@@ -29,7 +29,6 @@
 
 #include <cuda_runtime_api.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -100,34 +99,6 @@ string_offsets locate_string_offsets(const cudf::column_view& col, std::size_t r
   result.device =
     offsets.data<std::uint8_t>() + static_cast<std::size_t>(col.offset()) * result.width;
   return result;
-}
-
-/**
- * @brief Read just enough offsets of a STRING column to decide how many of @p k rows fit @p dst.
- *
- * Reads in geometrically growing chunks and stops at the first chunk whose chars overflow the
- * data slot, so the bytes copied to the host are proportional to the rows that fit, not to @p k.
- * The column must have an offsets child, and rows [row_begin, row_begin + k] must exist.
- *
- * @return Rows covered by the host copy: @p k if all of them fit, else an upper bound of the rows
- *         that fit.
- */
-std::size_t fetch_offsets_for_fit(string_offsets& off,
-                                  const column_destination& dst,
-                                  std::size_t k,
-                                  ::cuda::stream_ref stream)
-{
-  const std::size_t avail = dst.data.capacity_bytes > dst.dst_byte_offset
-                              ? dst.data.capacity_bytes - dst.dst_byte_offset
-                              : 0;
-  std::size_t rows        = 0;
-  while (rows < k) {
-    rows = std::min(k, std::max(kFirstOffsetChunkRows, rows * 2));
-    off.fetch_up_to(rows, stream);
-    const auto bytes = off.at(off.row_begin + rows) - off.at(off.row_begin);
-    if (bytes > 0 && static_cast<std::uint64_t>(bytes) > avail) { break; }
-  }
-  return rows;
 }
 
 /// Refuse a source that lives on another GPU than @p stream: the copies and kernels enqueued on
@@ -204,12 +175,25 @@ row_range_result read_rows_gpu(const idata_representation& source,
   std::size_t k_bound = fit_rows(fit, request.row_begin, request.max_rows, num_rows);
 
   // Pass 2: bring to the host only the offsets needed to fit the chars slots, then fit again.
-  // A STRING column without an offsets child holds no chars (all its rows are null), so its
-  // pass-1 stub already describes it.
-  for (std::size_t i = 0; i < requested && k_bound > 0; ++i) {
+  // The offsets of all STRING columns are read in chunks that double in size, one chunk of every
+  // column at a time, and the reads stop at the first chunk in which any column overflows its
+  // chars slot: a column that fits few rows keeps the offsets read for the others small. A STRING
+  // column without an offsets child holds no chars (all its rows are null), so its pass-1 stub
+  // already describes it.
+  bool any_offsets = false;
+  for (std::size_t i = 0; i < requested; ++i) {
     if (!fit[i].is_string || offsets[i].device == nullptr) { continue; }
-    k_bound          = fetch_offsets_for_fit(offsets[i], dst[i], k_bound, stream);
     fit[i].offset_at = [&off = offsets[i]](std::size_t row) { return off.at(row); };
+    any_offsets      = true;
+  }
+  if (any_offsets && k_bound > 0) {
+    k_bound = probe_offsets_for_fit(
+      fit, request.row_begin, k_bound, kFirstOffsetChunkRows, [&](std::size_t rows) {
+        // fetch_up_to() skips the columns that have no offsets on the device.
+        for (auto& off : offsets) {
+          off.fetch_up_to(rows, stream);
+        }
+      });
   }
   const std::size_t k = k_bound == 0 ? 0 : fit_rows(fit, request.row_begin, k_bound, num_rows);
 

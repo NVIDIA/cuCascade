@@ -354,25 +354,15 @@ row_range_result read_rows_disk(const idata_representation& source,
       host.in_file = true;
       any_offsets  = true;
     }
-    std::size_t rows = any_offsets ? 0 : k_bound;
-    bool overflow    = false;
-    while (rows < k_bound && !overflow) {
-      rows = std::min(k_bound, std::max(first_offset_chunk_rows, rows * 2));
-      // Every STRING column is read up to `rows`, also after one overflows: the fit below indexes
-      // all of them.
-      for (std::size_t i = 0; i < num_columns; ++i) {
-        auto& host = offsets[i];
-        if (!host.in_file) { continue; }
-        host.fetch_up_to(rows, ctx, file());
-        const auto& out          = dst[i];
-        const std::size_t avail  = out.data.capacity_bytes > out.dst_byte_offset
-                                     ? out.data.capacity_bytes - out.dst_byte_offset
-                                     : 0;
-        const std::int64_t chars = host.at(rows) - host.at(0);
-        if (chars > 0 && static_cast<std::uint64_t>(chars) > avail) { overflow = true; }
-      }
+    if (any_offsets) {
+      k_bound = probe_offsets_for_fit(
+        fit, request.row_begin, k_bound, first_offset_chunk_rows, [&](std::size_t rows) {
+          // Every STRING column is read up to `rows`: the fit below indexes all of them.
+          for (auto& host : offsets) {
+            if (host.in_file) { host.fetch_up_to(rows, ctx, file()); }
+          }
+        });
     }
-    k_bound = rows;
   }
   // Only the offsets of rows [row_begin, row_begin + k_bound] are on the host.
   const std::size_t k = k_bound == 0 ? 0 : fit_rows(fit, request.row_begin, k_bound, num_rows);

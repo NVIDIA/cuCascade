@@ -917,6 +917,28 @@ TEST_CASE("read_rows_gpu reads only the offsets it needs", "[row_range_reader_gp
     expect_strings(str, 4, 0, 0, data, 0, kRows, false);
   }
 
+  SECTION("a second STRING request that fits one row bounds a huge request")
+  {
+    // Row 0 is empty and row 1 is "b1": a chars slot of one byte holds row 0 only.
+    REQUIRE(data.str[0].empty());
+    REQUIRE(data.str[1].size() > 1);
+    const std::size_t large = chars_bytes(data, 0, kRows, false);
+    dest_buffers a{filled_buffer(large, kFill), {}, filled_buffer((kRows + 1) * 4, kFill)};
+    dest_buffers b{filled_buffer(1, kFill), {}, filled_buffer((kRows + 1) * 4, kFill)};
+    const std::vector<std::size_t> both{kStringCol, kStringCol};
+    std::vector<column_destination> dst{a.slot(cudf::type_id::STRING),
+                                        b.slot(cudf::type_id::STRING)};
+    const auto result = read(source, both, 0, std::size_t{1} << 40, dst);
+    REQUIRE(result.rows_written == 1);
+    REQUIRE_FALSE(result.source_exhausted);
+    REQUIRE(result.data_bytes_written == std::vector<std::size_t>{0, 0});
+    expect_strings(a, 4, 0, 0, data, 0, 1, false);
+    expect_strings(b, 4, 0, 0, data, 0, 1, false);
+    // Only the two offsets of the delivered row were written.
+    REQUIRE(to_host<std::uint32_t>(a.offsets)[2] == 0x01010101U * kFill);
+    REQUIRE(to_host<std::uint32_t>(b.offsets)[2] == 0x01010101U * kFill);
+  }
+
   SECTION("two STRING requests with different chars capacities take the smaller fit")
   {
     const std::size_t small = chars_bytes(data, 0, 3000, false);

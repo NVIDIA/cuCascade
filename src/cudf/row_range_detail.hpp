@@ -204,6 +204,26 @@ std::size_t fit_rows(std::span<const fit_column> columns,
                      std::size_t num_rows);
 
 /**
+ * @brief Fetch just enough STRING offsets to decide how many of @p k_bound rows fit the chars
+ * slots (row_range_fit.cpp).
+ *
+ * For readers whose source offsets are not in host memory. Calls `fetch(rows)` with a row count
+ * that starts at @p first_chunk_rows and doubles, up to @p k_bound. After each call, offset_at of
+ * every STRING column must serve rows [row_begin, row_begin + rows]. Stops after the first chunk
+ * in which the chars of any STRING column overflow its data slot. All columns are probed
+ * together, so the offsets fetched are proportional to the rows that fit the tightest column, not
+ * to @p k_bound.
+ *
+ * @return The rows of the last fetch: @p k_bound if the chars of all of them fit, else an upper
+ *         bound of the rows that fit. fit_rows() over that many rows gives the exact count.
+ */
+std::size_t probe_offsets_for_fit(std::span<const fit_column> columns,
+                                  std::size_t row_begin,
+                                  std::size_t k_bound,
+                                  std::size_t first_chunk_rows,
+                                  const std::function<void(std::size_t)>& fetch);
+
+/**
  * @brief Refuse a STRING append whose rebased offsets do not fit 4-byte destination offsets
  * (row_range_fit.cpp).
  *
