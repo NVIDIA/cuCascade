@@ -83,6 +83,9 @@ struct host_offsets {
   std::vector<std::byte> bytes;  ///< The offsets read so far, `width` bytes each
   std::uint8_t width{4};         ///< 4 (INT32) or 8 (INT64)
   std::size_t file_offset{0};    ///< File offset of the offset of row_begin
+  /// False for a column without an offsets child. Such a column holds no chars (all its rows are
+  /// null), so every source offset is 0 and nothing is read from the file.
+  bool in_file{false};
 
   /// Offset number @p index of the run (0 is the offset of row_begin); throws past the read ones.
   [[nodiscard]] std::int64_t at(std::size_t index) const
@@ -330,11 +333,13 @@ row_range_result read_rows_disk(const idata_representation& source,
   // proportional to the rows delivered and not to k_bound.
   std::vector<host_offsets> offsets(num_columns);
   if (k_bound > 0) {
-    bool any_string = false;
+    bool any_offsets = false;
     for (std::size_t i = 0; i < num_columns; ++i) {
       if (!fit[i].is_string) { continue; }
       const auto& meta = *metas[i];
-      if (meta.children.empty()) { fail_layout(i, "STRING column has no offsets child"); }
+      // No offsets child: the first-pass stub already describes the column (see
+      // host_offsets::in_file).
+      if (meta.children.empty()) { continue; }
       const auto& child = meta.children.front();
       auto& host        = offsets[i];
       host.width        = static_cast<cudf::type_id>(child.type_id) == cudf::type_id::INT64 ? 8 : 4;
@@ -346,17 +351,18 @@ row_range_result read_rows_disk(const idata_representation& source,
       fit[i].offset_at = [&host, row_begin = request.row_begin](std::size_t row) {
         return host.at(row - row_begin);
       };
-      any_string = true;
+      host.in_file = true;
+      any_offsets  = true;
     }
-    std::size_t rows = any_string ? 0 : k_bound;
+    std::size_t rows = any_offsets ? 0 : k_bound;
     bool overflow    = false;
     while (rows < k_bound && !overflow) {
       rows = std::min(k_bound, std::max(first_offset_chunk_rows, rows * 2));
       // Every STRING column is read up to `rows`, also after one overflows: the fit below indexes
       // all of them.
       for (std::size_t i = 0; i < num_columns; ++i) {
-        if (!fit[i].is_string) { continue; }
         auto& host = offsets[i];
+        if (!host.in_file) { continue; }
         host.fetch_up_to(rows, ctx, file());
         const auto& out          = dst[i];
         const std::size_t avail  = out.data.capacity_bytes > out.dst_byte_offset
@@ -379,13 +385,16 @@ row_range_result read_rows_disk(const idata_representation& source,
   // destination untouched.
   for (std::size_t i = 0; i < num_columns; ++i) {
     if (!fit[i].is_string) { continue; }
-    const auto& meta         = *metas[i];
-    const std::int64_t begin = offsets[i].at(0);
-    const std::int64_t end   = offsets[i].at(k);
-    if (begin < 0 || end < begin) { fail_layout(i, "STRING offsets are not ascending"); }
-    const auto chars = static_cast<std::size_t>(end - begin);
-    if (chars > 0 && (!meta.has_data || static_cast<std::size_t>(end) > meta.data_size)) {
-      fail_layout(i, "STRING chars buffer is shorter than the requested rows");
+    std::size_t chars = 0;
+    if (offsets[i].in_file) {
+      const auto& meta         = *metas[i];
+      const std::int64_t begin = offsets[i].at(0);
+      const std::int64_t end   = offsets[i].at(k);
+      if (begin < 0 || end < begin) { fail_layout(i, "STRING offsets are not ascending"); }
+      chars = static_cast<std::size_t>(end - begin);
+      if (chars > 0 && (!meta.has_data || static_cast<std::size_t>(end) > meta.data_size)) {
+        fail_layout(i, "STRING chars buffer is shorter than the requested rows");
+      }
     }
     check_offsets_fit(dst[i], chars, i);
     result.data_bytes_written[i] = chars;
@@ -407,7 +416,15 @@ row_range_result read_rows_disk(const idata_representation& source,
     const auto& meta = *metas[i];
     const auto& out  = dst[i];
 
-    if (fit[i].is_string) {
+    if (fit[i].is_string && !offsets[i].in_file) {
+      // No chars to read: every destination offset is the append position.
+      fill_offsets(
+        static_cast<std::byte*>(out.offsets.data) + out.dst_row_offset * out.offset_width,
+        out.offset_width,
+        k + 1,
+        static_cast<std::int64_t>(out.dst_byte_offset),
+        stream);
+    } else if (fit[i].is_string) {
       const auto& host        = offsets[i];
       const std::size_t chars = result.data_bytes_written[i];
       if (chars > 0) {

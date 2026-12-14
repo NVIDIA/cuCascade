@@ -40,6 +40,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
@@ -1202,6 +1203,71 @@ TEST_CASE("disk row-range reader edge cases", "[row_range_reader_disk]")
 //===----------------------------------------------------------------------===//
 // 9. STRING offsets read from disk are proportional to the rows delivered
 //===----------------------------------------------------------------------===//
+
+TEST_CASE("disk row-range reader reads an all-null STRING column without an offsets child",
+          "[row_range_reader_disk]")
+{
+  constexpr std::size_t num_rows = 100;
+
+  // Host truth of the STRING column: no chars, every offset 0, every row null.
+  host_column strings;
+  strings.type = cudf::type_id::STRING;
+  strings.offsets.assign(num_rows + 1, 0);
+  strings.mask.assign((num_rows + 31) / 32, 0U);
+  strings.null_count = static_cast<cudf::size_type>(num_rows);
+
+  disk_source src;
+  src.num_rows = num_rows;
+  src.columns.push_back(make_fixed_column(cudf::type_id::INT32, 4, num_rows, true, 7));
+  src.columns.push_back(strings);
+
+  std::vector<std::unique_ptr<cudf::column>> cudf_columns;
+  cudf_columns.push_back(to_cudf_column(src.columns[0], num_rows));
+  // A STRING column of nulls only may come with a null mask and no children at all.
+  cudf_columns.push_back(std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::STRING},
+    static_cast<cudf::size_type>(num_rows),
+    cudf_compat::make_data_buffer(0, shared_stream(), rmm::mr::get_current_device_resource_ref()),
+    cudf::create_null_mask(
+      static_cast<cudf::size_type>(num_rows), cudf::mask_state::ALL_NULL, shared_stream()),
+    static_cast<cudf::size_type>(num_rows)));
+  shared_stream().sync();
+  REQUIRE(cudf_columns.back()->num_children() == 0);
+
+  representation_converter_registry registry;
+  register_builtin_converters(registry);
+  auto gpu_rep = std::make_unique<gpu_table_representation>(
+    std::make_unique<cudf::table>(std::move(cudf_columns)), *shared_gpu_space(), shared_stream());
+  src.rep = registry.convert<disk_data_representation>(
+    *gpu_rep, shared_disk_space().get(), shared_stream());
+  shared_stream().sync();
+  REQUIRE(src.rep->get_disk_table().columns.at(1).children.empty());
+
+  const std::uint8_t offset_width = GENERATE(std::uint8_t{4}, std::uint8_t{8});
+  CAPTURE(static_cast<int>(offset_width));
+
+  SECTION("a window next to a fixed-width column, at an unaligned append position")
+  {
+    constexpr std::size_t row_begin = 37;
+    constexpr std::size_t rows      = 50;
+    const std::vector<std::size_t> columns{0, 1};
+    std::vector<slot> slots;
+    slots.push_back(make_roomy_slot(src.columns[0], row_begin, rows, 3));
+    slots.push_back(make_roomy_slot(src.columns[1], row_begin, rows, 3, 9, offset_width));
+    const auto result = read_rows(src, columns, slots, row_begin, rows);
+    check_read(src, columns, slots, result, row_begin, rows);
+  }
+
+  SECTION("the column alone, to the end of the source")
+  {
+    constexpr std::size_t row_begin = 80;
+    const std::vector<std::size_t> columns{1};
+    std::vector<slot> slots;
+    slots.push_back(make_roomy_slot(src.columns[1], row_begin, 20, 0, 0, offset_width));
+    const auto result = read_rows(src, columns, slots, row_begin, 1000);
+    check_read(src, columns, slots, result, row_begin, 20);
+  }
+}
 
 TEST_CASE("disk row-range reader refuses offsets that do not fit 4-byte destination offsets",
           "[row_range_reader_disk]")
