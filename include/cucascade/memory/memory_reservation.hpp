@@ -24,6 +24,7 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <atomic>
 #include <concepts>
 #include <memory>
 #include <string>
@@ -191,10 +192,14 @@ struct reserved_arena {
 
   virtual void shrink_to_fit() = 0;
 
-  [[gnu::always_inline]] int64_t size() const noexcept { return _size; }
+  [[gnu::always_inline]] int64_t size() const noexcept
+  {
+    return _size.load(std::memory_order_relaxed);
+  }
 
  private:
-  int64_t _size;
+  /// Read without a lock (e.g. by size()); the owning resource serializes the writers.
+  std::atomic<int64_t> _size;
   const notify_on_exit _on_exit;
 };
 
