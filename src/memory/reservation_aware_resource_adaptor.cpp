@@ -513,10 +513,9 @@ void impl_type::restore_reservation(::cuda::stream_ref stream,
   _allocation_tracker->end_override(stream, replaced);
 }
 
-std::unique_ptr<reserved_arena> impl_type::reserve(
-  std::size_t bytes,
-  std::unique_ptr<event_notifier> release_notifer,
-  std::optional<std::size_t> expected_residual)
+std::unique_ptr<reserved_arena> impl_type::reserve(std::size_t bytes,
+                                                   std::unique_ptr<event_notifier> release_notifer,
+                                                   std::optional<std::size_t> expected_residual)
 {
   if (do_reserve(bytes, _memory_limit)) {
     auto const clamped_residual = std::min(expected_residual.value_or(bytes), bytes);
@@ -541,9 +540,8 @@ std::unique_ptr<reserved_arena> impl_type::reserve_upto(
   std::unique_ptr<event_notifier> release_notifer,
   std::optional<std::size_t> expected_residual)
 {
-  auto reserved_size = do_reserve_upto(bytes, _memory_limit);
-  auto const clamped_residual =
-    std::min(expected_residual.value_or(reserved_size), reserved_size);
+  auto reserved_size          = do_reserve_upto(bytes, _memory_limit);
+  auto const clamped_residual = std::min(expected_residual.value_or(reserved_size), reserved_size);
   _total_expected_residual_bytes.fetch_add(clamped_residual, std::memory_order_relaxed);
   _number_of_allocations.fetch_add(1);
   try {

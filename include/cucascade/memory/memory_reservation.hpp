@@ -186,9 +186,9 @@ struct reserved_arena {
                           std::unique_ptr<event_notifier> release_notifer = nullptr,
                           std::optional<std::size_t> expected_residual    = std::nullopt)
     : _size(len),
-      _expected_residual(std::min(
-        expected_residual.value_or(static_cast<std::size_t>(std::max<int64_t>(0, len))),
-        static_cast<std::size_t>(std::max<int64_t>(0, len)))),
+      _expected_residual(
+        std::min(expected_residual.value_or(static_cast<std::size_t>(std::max<int64_t>(0, len))),
+                 static_cast<std::size_t>(std::max<int64_t>(0, len)))),
       _on_exit(std::move(release_notifer))
   {
   }
