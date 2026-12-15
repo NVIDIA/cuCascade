@@ -936,6 +936,72 @@ TEST_CASE("row-range read refuses a stream that is capturing a graph", "[row_ran
   }
 }
 
+TEST_CASE("row-range read refuses a source whose writer event was recorded during a capture",
+          "[row_range_read]")
+{
+  // A writer that recorded its event on a capturing stream has not written the source yet: its
+  // work is in a graph. CUDA puts a stream that waits on such an event into the same capture, so
+  // a read ordered after it would be captured as well and return before any row is copied.
+  const auto tier = GENERATE(memory::Tier::GPU, memory::Tier::HOST);
+  CAPTURE(static_cast<int>(tier));
+
+  rmm::cuda_stream writer_stream;
+  rmm::cuda_stream reader_stream;
+  const ::cuda::stream_ref reader{reader_stream.value()};
+  cucascade::cuda::cuda_event writer_event;
+
+  row_range_reader_registry registry;
+  int calls = 0;
+  registry.register_reader<fake_row_range_representation>(
+    [&](const idata_representation&,
+        const row_range_request& request,
+        std::span<column_destination>,
+        ::cuda::stream_ref,
+        memory::reservation*,
+        std::unique_ptr<row_range_reader_state>*) -> row_range_result {
+      ++calls;
+      row_range_result result;
+      result.rows_written = request.max_rows;
+      return result;
+    });
+
+  std::vector<std::size_t> columns{0};
+  std::vector<column_destination> dst(1);
+  {
+    // Declared after the streams, so the capture ends before they are destroyed.
+    cucascade::test::stream_capture capture{writer_stream.value()};
+    REQUIRE(cudaEventRecord(writer_event.get(), writer_stream.value()) == cudaSuccess);
+
+    SECTION("through the registry")
+    {
+      fake_row_range_representation fake(tier, writer_event.get());
+      REQUIRE_THROWS_AS(registry.read(fake, {columns, 0, 4}, dst, reader), std::invalid_argument);
+      REQUIRE(calls == 0);
+    }
+
+    SECTION("through read_rows_into, which records no reader event")
+    {
+      auto batch = data_batch::make(
+        1, std::make_unique<fake_row_range_representation>(tier, writer_event.get()));
+      {
+        auto read_lock = batch->to_read_only();
+        REQUIRE_THROWS_AS(read_rows_into(registry, read_lock, {columns, 0, 4}, dst, reader),
+                          std::invalid_argument);
+      }
+      REQUIRE(calls == 0);
+      // No reader event was recorded on the batch. While the graph has not been launched, a
+      // writer gets in without waiting, and asking for mutable access does not fail.
+      REQUIRE(batch->try_to_mutable().has_value());
+      REQUIRE_NOTHROW(batch->to_mutable());
+    }
+  }
+
+  // The capture is over, and with it the reader's stream is out of it again.
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusActive;
+  REQUIRE(cudaStreamIsCapturing(reader_stream.value(), &status) == cudaSuccess);
+  REQUIRE(status == cudaStreamCaptureStatusNone);
+}
+
 TEST_CASE("row-range read runs the reader with the stream's device current",
           "[row_range_read][.multi-device]")
 {

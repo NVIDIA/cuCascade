@@ -140,6 +140,15 @@ row_range_result row_range_reader_registry::read(
 
   if (cudaEvent_t writer_event = source.get_writer_event(); writer_event != nullptr) {
     CUCASCADE_CUDA_TRY(::cudaStreamWaitEvent(stream.get(), writer_event, 0));
+    // A writer event that was recorded on a capturing stream stands for work that has not run,
+    // and CUDA puts a stream that waits on such an event into the same capture. Whatever the
+    // reader enqueued now would be captured, not run: the source cannot be read yet.
+    if (is_capturing(stream)) {
+      throw std::invalid_argument(
+        "row-range read: the source's writer event was recorded on a stream that is capturing a "
+        "CUDA graph, so the source has not been written yet; the wait on that event has put the "
+        "reader's stream into the same capture until it ends");
+    }
   } else if (source.get_current_tier() == memory::Tier::GPU) {
     // A GPU representation without a writer event has an unknown writer (see
     // idata_representation::get_writer_event()): its producing work may still be running on

@@ -94,6 +94,10 @@
  *    called directly. A read belongs to one run of the stream: it is ordered after work outside
  *    the graph, and the readers use a host callback that releases the pinned blocks once, device
  *    temporaries, a file read made by the call, and a wait for the stream.
+ *    A source whose writer event was recorded on a capturing stream has not been written yet,
+ *    and CUDA puts a stream that waits on such an event into the same capture. The registry
+ *    refuses that read too, with `std::invalid_argument`, after the wait and before the reader
+ *    is called. The stream stays in that capture until the capture ends.
  * 7. `scratch`: optional reservation on the destination GPU memory space for temporaries; allocate
  *    through `detail::allocate_scratch`. It may be nullptr.
  */
@@ -304,7 +308,9 @@ class row_range_reader_registry {
    * event (read_rows_into() does).
    *
    * A @p stream that is capturing a CUDA graph is refused before anything else is asked of it,
-   * so the graph captured so far stays usable (rule 6).
+   * so the graph captured so far stays usable (rule 6). The read is also refused, before the
+   * reader is called, when the wait on the writer event has put @p stream into a capture: the
+   * writer recorded that event on a capturing stream, so its work has not run.
    *
    * @param source The representation to read from
    * @param request The columns and row range to read
@@ -314,8 +320,9 @@ class row_range_reader_registry {
    *        be nullptr
    * @param state Optional slot for reader state kept between calls; may be nullptr
    * @return The rows delivered, the bytes written per column, and whether the source is exhausted
-   * @throws std::invalid_argument if `dst.size() != request.columns.size()`, or if @p stream is
-   *         capturing a CUDA graph
+   * @throws std::invalid_argument if `dst.size() != request.columns.size()`, if @p stream is
+   *         capturing a CUDA graph, or if the writer event of @p source was recorded on a
+   *         capturing stream
    * @throws row_range_unsupported_error if no reader is registered for the type of @p source
    */
   row_range_result read(const idata_representation& source,
@@ -344,7 +351,8 @@ class row_range_reader_registry {
  * A @p stream that is capturing a CUDA graph is refused by the registry, whatever the tier of
  * the batch, and no reader event is recorded for it. A reader event stands for one run of the
  * stream: captured, it would be recorded by each launch of the graph instead, without the batch
- * knowing, and by nothing before the first launch.
+ * knowing, and by nothing before the first launch. The same holds when the wait on the batch's
+ * writer event has put @p stream into a capture.
  *
  * @param registry The reader registry to dispatch through
  * @param batch Read lock on the source batch, held by the caller for the duration of the call
@@ -356,8 +364,9 @@ class row_range_reader_registry {
  * @param state Optional slot for reader state kept between calls; may be nullptr
  * @return The rows delivered, the bytes written per column, and whether the source is exhausted
  * @throws std::logic_error if `batch.get_data()` is nullptr
- * @throws std::invalid_argument if `dst.size() != request.columns.size()`, or if @p stream is
- *         capturing a CUDA graph
+ * @throws std::invalid_argument if `dst.size() != request.columns.size()`, if @p stream is
+ *         capturing a CUDA graph, or if the writer event of the batch's representation was
+ *         recorded on a capturing stream
  * @throws row_range_unsupported_error if no reader is registered for the batch's representation
  */
 row_range_result read_rows_into(const row_range_reader_registry& registry,
