@@ -88,6 +88,10 @@
  *    keeps the blocks allocated, not unchanged: only the reader event stops a later writer from
  *    overwriting them in place, so a caller that reads a HOST batch through the registry directly
  *    records one with `read_only_data_batch::record_reader_event_any_tier()`.
+ *    The host and disk readers refuse a `stream` that is capturing a CUDA graph with
+ *    `std::invalid_argument`, before they read or enqueue anything: their work belongs to one run
+ *    of the stream (a host callback that releases the pinned blocks once, device temporaries, a
+ *    file read made by the call) and cannot be replayed from a graph.
  * 7. `scratch`: optional reservation on the destination GPU memory space for temporaries; allocate
  *    through `detail::allocate_scratch`. It may be nullptr.
  */
@@ -297,6 +301,10 @@ class row_range_reader_registry {
    * then follows the reader contract in this file's header comment. The caller records the reader
    * event (read_rows_into() does).
    *
+   * A @p stream that is capturing a CUDA graph is passed to the reader, which may refuse it
+   * (rule 6). Some drivers do not report the device of a capturing stream; the call then fails
+   * with that CUDA error before the reader runs.
+   *
    * @param source The representation to read from
    * @param request The columns and row range to read
    * @param dst One destination per requested column
@@ -331,6 +339,11 @@ class row_range_reader_registry {
  * @p stream has run the copies. A DISK read has finished reading the file when it returns and
  * records nothing.
  *
+ * A @p stream that is capturing a CUDA graph is refused before the reader is called, whatever
+ * the tier of the batch. A reader event stands for one run of the stream: captured, it would be
+ * recorded by each launch of the graph instead, without the batch knowing, and by nothing before
+ * the first launch.
+ *
  * @param registry The reader registry to dispatch through
  * @param batch Read lock on the source batch, held by the caller for the duration of the call
  * @param request The columns and row range to read
@@ -341,7 +354,8 @@ class row_range_reader_registry {
  * @param state Optional slot for reader state kept between calls; may be nullptr
  * @return The rows delivered, the bytes written per column, and whether the source is exhausted
  * @throws std::logic_error if `batch.get_data()` is nullptr
- * @throws std::invalid_argument if `dst.size() != request.columns.size()`
+ * @throws std::invalid_argument if `dst.size() != request.columns.size()`, or if @p stream is
+ *         capturing a CUDA graph
  * @throws row_range_unsupported_error if no reader is registered for the batch's representation
  */
 row_range_result read_rows_into(const row_range_reader_registry& registry,

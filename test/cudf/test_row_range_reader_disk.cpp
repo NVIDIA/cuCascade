@@ -17,6 +17,7 @@
 
 #include "cudf/row_range_detail.hpp"
 #include "utils/column_buffer.hpp"
+#include "utils/cuda_test_utils.hpp"
 #include "utils/cudf_test_utils.hpp"
 
 #include <cucascade/cudf/builtin_converters.hpp>
@@ -1333,6 +1334,37 @@ TEST_CASE("disk row-range reader refuses an EMPTY column", "[row_range_reader_di
     const auto result = read_rows(src, columns, slots, 0, num_rows);
     check_read(src, columns, slots, result, 0, num_rows);
   }
+}
+
+TEST_CASE("disk row-range reader refuses a stream that is capturing a graph",
+          "[row_range_reader_disk]")
+{
+  constexpr std::size_t num_rows = 300;
+  const auto src                 = make_source(num_rows);
+  const auto backend             = make_recording_backend();
+  const std::vector<std::size_t> columns{col_int32, col_string};
+  std::vector<slot> slots;
+  for (const auto c : columns) {
+    slots.push_back(make_roomy_slot(src.columns[c], 0, num_rows));
+  }
+  shared_stream().sync();
+
+  {
+    cucascade::test::stream_capture capture{shared_stream().get()};
+    REQUIRE_THROWS_AS(read_rows(src, columns, slots, 0, num_rows, backend), std::invalid_argument);
+    // No node was captured: there is nothing a launch of the graph could run.
+    REQUIRE(capture.end() == 0);
+  }
+  // The file was not read either, and the destinations are as they were.
+  REQUIRE(backend->host_reads() == 0);
+  REQUIRE(backend->device_requests() == 0);
+  for (std::size_t i = 0; i < columns.size(); ++i) {
+    check_slot(src.columns[columns[i]], slots[i], 0, 0, 0, 0);
+  }
+
+  // The same read is served once the stream runs what is enqueued on it.
+  const auto result = read_rows(src, columns, slots, 0, num_rows, backend);
+  check_read(src, columns, slots, result, 0, num_rows);
 }
 
 TEST_CASE("disk row-range reader refuses offsets that do not fit 4-byte destination offsets",

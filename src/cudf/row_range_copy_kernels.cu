@@ -201,4 +201,16 @@ rmm::device_buffer allocate_scratch(memory::reservation* scratch,
   return rmm::device_buffer(bytes, stream, mr);
 }
 
+void refuse_stream_capture(::cuda::stream_ref stream, const char* reader)
+{
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  CUCASCADE_CUDA_TRY(cudaStreamIsCapturing(stream.get(), &status));
+  // An invalidated capture is still open: what is enqueued now does not run either.
+  if (status != cudaStreamCaptureStatusNone) {
+    throw std::invalid_argument(std::string{reader} +
+                                ": the stream is capturing a CUDA graph; this reader's work cannot "
+                                "be captured and replayed");
+  }
+}
+
 }  // namespace cucascade::detail

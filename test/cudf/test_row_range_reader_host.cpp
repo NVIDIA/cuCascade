@@ -17,6 +17,7 @@
 
 #include "cudf/row_range_detail.hpp"
 #include "utils/column_buffer.hpp"
+#include "utils/cuda_test_utils.hpp"
 #include "utils/cudf_test_utils.hpp"
 #include "utils/mixed_table.hpp"
 
@@ -64,6 +65,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace cucascade;
@@ -1218,4 +1220,82 @@ TEST_CASE("host row-range reader: a later writer waits for a read made through r
 
   // The destination holds what the batch held when it was read.
   verify_read(col, d, 0, rows, 0, 0);
+}
+
+TEST_CASE("host row-range reader: a stream that is capturing a graph is refused",
+          "[row_range_reader_host]")
+{
+  const auto& src            = source();
+  auto stream                = shared_stream();
+  const auto& col            = src.columns[kInt32];
+  constexpr std::size_t rows = 800;
+
+  // A source of its own, so the test can drop it and see its blocks go back to the pool.
+  representation_converter_registry converters;
+  register_builtin_converters(converters);
+  auto host =
+    converters.convert<host_data_representation>(*src.gpu, shared_host_space().get(), stream);
+  stream.sync();
+  const std::weak_ptr<memory::fixed_size_host_memory_resource::multiple_blocks_allocation> blocks =
+    host->get_host_table()->allocation;
+
+  // A fixed-width column without a mask slot: the read is copies out of the pinned blocks plus
+  // the host callback that releases them. Captured, that callback would run once per launch of
+  // the graph.
+  auto d = make_roomy_dst(col, rows, false);
+  std::vector<column_destination> dests{d.dest};
+  const std::size_t columns[] = {kInt32};
+  row_range_request request;
+  request.columns  = columns;
+  request.max_rows = rows;
+  stream.sync();
+
+  SECTION("by the reader, which captures nothing")
+  {
+    {
+      cucascade::test::stream_capture capture{stream.get()};
+      REQUIRE_THROWS_AS(detail::read_rows_host(*host, request, dests, stream, nullptr, nullptr),
+                        std::invalid_argument);
+      // No node: there is nothing a launch of the graph could run, once or twice.
+      REQUIRE(capture.end() == 0);
+    }
+    verify_read(col, d, 0, 0, 0, 0);
+
+    // The same read is served once the stream runs what is enqueued on it.
+    const auto result = detail::read_rows_host(*host, request, dests, stream, nullptr, nullptr);
+    REQUIRE(result.rows_written == rows);
+    verify_read(col, d, 0, rows, 0, 0);
+
+    // The refused read left no reference to the blocks behind: they go back with the source.
+    host.reset();
+    REQUIRE(blocks.expired());
+  }
+
+  SECTION("through read_rows_into")
+  {
+    row_range_reader_registry readers;
+    register_builtin_row_range_readers(readers);
+    auto batch = data_batch::make(1, std::move(host));
+    {
+      cucascade::test::stream_capture capture{stream.get()};
+      auto read_lock = batch->to_read_only();
+      std::ignore    = cudaGetLastError();
+      REQUIRE_THROWS_AS(read_rows_into(readers, read_lock, request, dests, stream),
+                        std::invalid_argument);
+      // The refusal leaves no CUDA error behind for a later check of the last error to find.
+      REQUIRE(cudaGetLastError() == cudaSuccess);
+    }
+    verify_read(col, d, 0, 0, 0, 0);
+    // No reader event is pending on the batch: a writer gets in without waiting.
+    REQUIRE(batch->try_to_mutable().has_value());
+
+    {
+      auto read_lock = batch->to_read_only();
+      REQUIRE(read_rows_into(readers, read_lock, request, dests, stream).rows_written == rows);
+    }
+    verify_read(col, d, 0, rows, 0, 0);
+
+    batch.reset();
+    REQUIRE(blocks.expired());
+  }
 }

@@ -153,6 +153,10 @@ void CUDART_CB release_blocks_reference(void* reference)
  *   would deadlock against a callback still queued on a stream.
  * - A caller that frees a HOST batch to make room sees its blocks back in the pool only once the
  *   stream has reached the callback.
+ *
+ * The stream must not be capturing a graph. A captured callback runs once per launch of the
+ * graph: never if the graph is not launched, which leaks the reference, and again on a second
+ * launch, which drops a reference that is already gone. read_rows_host() refuses such a stream.
  */
 class blocks_keepalive {
  public:
@@ -286,6 +290,11 @@ row_range_result read_rows_host(const idata_representation& source,
                                         " nulls but its destination has no null-mask slot");
     }
   }
+
+  // What this reader enqueues belongs to one run of the stream: the callback that drops the
+  // reference to the source's blocks (see blocks_keepalive), and device temporaries that are
+  // freed when this call returns. Neither survives being captured into a graph and replayed.
+  refuse_stream_capture(stream, "read_rows_host");
 
   const blocks_allocation* alloc = table->allocation.get();
   const std::size_t row_begin    = request.row_begin;

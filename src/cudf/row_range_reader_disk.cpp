@@ -309,6 +309,11 @@ row_range_result read_rows_disk(const idata_representation& source,
     }
   }
 
+  // A graph cannot replay this read: the file is read by this call and not by a graph node, and
+  // the device temporaries and host offsets that the enqueued work reads are gone when the call
+  // returns. Refused before the file is touched.
+  refuse_stream_capture(stream, "row-range read (disk)");
+
   row_range_result result;
   result.data_bytes_written.assign(num_columns, 0);
 

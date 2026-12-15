@@ -64,7 +64,8 @@ row_range_result read_rows_gpu(const idata_representation& source,
 /**
  * @brief Row-range reader for host_data_representation (row_range_reader_host.cpp).
  *
- * Implements the reader contract of row_range_read.hpp.
+ * Implements the reader contract of row_range_read.hpp. Refuses a @p stream that is capturing a
+ * CUDA graph with std::invalid_argument.
  */
 row_range_result read_rows_host(const idata_representation& source,
                                 const row_range_request& request,
@@ -77,7 +78,8 @@ row_range_result read_rows_host(const idata_representation& source,
  * @brief Row-range reader for disk_data_representation (row_range_reader_disk.cpp).
  *
  * Implements the reader contract of row_range_read.hpp. May synchronize @p stream only for the
- * host-side offset read.
+ * host-side offset read. Refuses a @p stream that is capturing a CUDA graph with
+ * std::invalid_argument.
  *
  * @param io_context io context to read with; nullptr means the io context of the source's DISK
  *        memory space (see resolve_disk_io_context() in cucascade/cudf/disk_io_context.hpp).
@@ -141,6 +143,19 @@ void fill_offsets(
 rmm::device_buffer allocate_scratch(memory::reservation* scratch,
                                     std::size_t bytes,
                                     ::cuda::stream_ref stream);
+
+/**
+ * @brief Refuse a stream that is capturing a CUDA graph.
+ *
+ * For a reader whose work belongs to one run of the stream and so cannot be replayed from a
+ * graph: a host callback that releases something once, device temporaries freed when the call
+ * returns, or a file read made by the call itself. Call it before anything is enqueued or read.
+ *
+ * @param stream The stream of the read.
+ * @param reader Name of the reader, for the message.
+ * @throws std::invalid_argument if @p stream is capturing a graph
+ */
+void refuse_stream_capture(::cuda::stream_ref stream, const char* reader);
 
 // ---- host-side offset decoding ----
 

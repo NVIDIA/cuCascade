@@ -867,6 +867,56 @@ TEST_CASE("row-range read of a GPU source with an unknown writer waits for the d
   REQUIRE(cudaStreamDestroy(writer_stream) == cudaSuccess);
 }
 
+TEST_CASE("read_rows_into refuses a stream that is capturing a graph", "[row_range_read]")
+{
+  // The reader event of a read cannot be captured into a graph, so the read is refused whatever
+  // the tier of the batch, before the reader runs and before anything is recorded on the batch.
+  const auto tier = GENERATE(memory::Tier::GPU, memory::Tier::HOST, memory::Tier::DISK);
+  CAPTURE(static_cast<int>(tier));
+
+  rmm::cuda_stream stream;
+  auto batch = data_batch::make(1, std::make_unique<fake_row_range_representation>(tier));
+
+  row_range_reader_registry registry;
+  int calls = 0;
+  registry.register_reader<fake_row_range_representation>(
+    [&](const idata_representation&,
+        const row_range_request& request,
+        std::span<column_destination>,
+        ::cuda::stream_ref,
+        memory::reservation*,
+        std::unique_ptr<row_range_reader_state>*) -> row_range_result {
+      ++calls;
+      row_range_result result;
+      result.rows_written = request.max_rows;
+      return result;
+    });
+
+  std::vector<std::size_t> columns{0};
+  std::vector<column_destination> dst(1);
+  const ::cuda::stream_ref reader_stream{stream.value()};
+  {
+    cucascade::test::stream_capture capture{stream.value()};
+    auto read_lock = batch->to_read_only();
+    std::ignore    = cudaGetLastError();
+    REQUIRE_THROWS_AS(read_rows_into(registry, read_lock, {columns, 0, 4}, dst, reader_stream),
+                      std::invalid_argument);
+    // The refusal leaves no CUDA error behind for a later check of the last error to find.
+    REQUIRE(cudaGetLastError() == cudaSuccess);
+  }
+  REQUIRE(calls == 0);
+  // No reader event is pending on the batch: a writer gets in without waiting.
+  REQUIRE(batch->try_to_mutable().has_value());
+
+  // The same read is served once the stream is no longer capturing.
+  {
+    auto read_lock    = batch->to_read_only();
+    const auto result = read_rows_into(registry, read_lock, {columns, 0, 4}, dst, reader_stream);
+    REQUIRE(result.rows_written == 4);
+  }
+  REQUIRE(calls == 1);
+}
+
 TEST_CASE("row-range read runs the reader with the stream's device current",
           "[row_range_read][.multi-device]")
 {

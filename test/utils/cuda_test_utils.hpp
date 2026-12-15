@@ -26,6 +26,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <mutex>
 #include <thread>
 
@@ -95,6 +96,45 @@ class stream_gate {
   bool _entered{false};
   bool _released{false};
   std::jthread _timer;
+};
+
+/// Captures what is enqueued on a stream into a CUDA graph instead of running it, until end() or
+/// destruction. The destructor ends a capture that is still open and destroys the graph, so a
+/// failed assertion does not leave the stream capturing.
+class stream_capture {
+ public:
+  explicit stream_capture(cudaStream_t stream) : _stream(stream)
+  {
+    // Relaxed mode: the capture does not make CUDA refuse this thread's other calls.
+    REQUIRE(cudaStreamBeginCapture(_stream, cudaStreamCaptureModeRelaxed) == cudaSuccess);
+    _capturing = true;
+  }
+  ~stream_capture()
+  {
+    if (_capturing) { (void)cudaStreamEndCapture(_stream, &_graph); }
+    if (_graph != nullptr) { (void)cudaGraphDestroy(_graph); }
+    // Ending a capture that CUDA invalidated fails. That failure is ignored here, so it must not
+    // stay behind as the thread's last CUDA error for a later check to find.
+    (void)cudaGetLastError();
+  }
+
+  stream_capture(stream_capture const&)            = delete;
+  stream_capture& operator=(stream_capture const&) = delete;
+
+  /// End the capture and return the number of nodes the graph holds.
+  std::size_t end()
+  {
+    _capturing = false;
+    REQUIRE(cudaStreamEndCapture(_stream, &_graph) == cudaSuccess);
+    std::size_t nodes = 0;
+    REQUIRE(cudaGraphGetNodes(_graph, nullptr, &nodes) == cudaSuccess);
+    return nodes;
+  }
+
+ private:
+  cudaStream_t _stream;
+  cudaGraph_t _graph{nullptr};
+  bool _capturing{false};
 };
 
 }  // namespace cucascade::test
