@@ -1269,6 +1269,17 @@ TEST_CASE("host row-range reader: a stream that is capturing a graph is refused"
     REQUIRE(blocks.expired());
   }
 
+  SECTION("by the reader on the default stream, while a blocking stream is capturing")
+  {
+    // CUDA takes any use of the default stream as an attempt to reach into that capture.
+    cucascade::test::raw_stream other{cudaStreamDefault};
+    const ::cuda::stream_ref default_stream{cudaStream_t{nullptr}};
+    cucascade::test::require_refused_and_capture_usable(other.get(), [&] {
+      std::ignore = detail::read_rows_host(*host, request, dests, default_stream, nullptr, nullptr);
+    });
+    verify_read(col, d, 0, 0, 0, 0);
+  }
+
   SECTION("through read_rows_into")
   {
     row_range_reader_registry readers;

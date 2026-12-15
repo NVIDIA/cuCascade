@@ -100,6 +100,25 @@ class stream_gate {
   std::jthread _timer;
 };
 
+/// A CUDA stream created with the given flags (cudaStreamDefault for a blocking stream,
+/// cudaStreamNonBlocking for a non-blocking one) and destroyed with the object.
+class raw_stream {
+ public:
+  explicit raw_stream(unsigned int flags)
+  {
+    REQUIRE(cudaStreamCreateWithFlags(&_stream, flags) == cudaSuccess);
+  }
+  ~raw_stream() { (void)cudaStreamDestroy(_stream); }
+
+  raw_stream(raw_stream const&)            = delete;
+  raw_stream& operator=(raw_stream const&) = delete;
+
+  [[nodiscard]] cudaStream_t get() const noexcept { return _stream; }
+
+ private:
+  cudaStream_t _stream{nullptr};
+};
+
 /// Captures what is enqueued on a stream into a CUDA graph instead of running it, until end() or
 /// destruction. The destructor ends a capture that is still open and destroys the graph, so a
 /// failed assertion does not leave the stream capturing.

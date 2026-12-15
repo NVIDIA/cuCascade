@@ -71,7 +71,8 @@ bool row_range_reader_registry::has_reader_impl(std::type_index type) const
 
 namespace {
 
-/// True when @p stream is capturing a CUDA graph.
+/// True when @p stream is capturing a CUDA graph, or is the default stream while a blocking
+/// stream is capturing one.
 ///
 /// The capture status is the first thing asked of the stream. With some drivers the query for
 /// the device of a capturing stream fails and invalidates the capture, which would lose what the
@@ -79,16 +80,21 @@ namespace {
 bool is_capturing(::cuda::stream_ref stream)
 {
   cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-  if (::cudaStreamIsCapturing(stream.get(), &status) != cudaSuccess) {
-    // CUDA did not take the stream as it is: it may belong to another device than the current
-    // one. Asked again with its own device current. The failed call is cleared, so the next
-    // check of CUDA's last error does not find it.
-    std::ignore       = ::cudaGetLastError();
-    int stream_device = -1;
-    CUCASCADE_CUDA_TRY(::cudaStreamGetDevice(stream.get(), &stream_device));
-    rmm::cuda_set_device_raii const stream_device_guard{rmm::cuda_device_id{stream_device}};
-    CUCASCADE_CUDA_TRY(::cudaStreamIsCapturing(stream.get(), &status));
-  }
+  const cudaError_t asked        = ::cudaStreamIsCapturing(stream.get(), &status);
+  if (asked == cudaSuccess) { return status != cudaStreamCaptureStatusNone; }
+  // The failed call is cleared, so the next check of CUDA's last error does not find it.
+  std::ignore = ::cudaGetLastError();
+  // The default stream stands for every blocking stream of its device. While one of them is
+  // capturing, CUDA answers for the default stream with this error, and takes any use of the
+  // default stream as an attempt to reach into that capture: asking for its device, like waiting
+  // or enqueueing on it, invalidates the capture.
+  if (asked == cudaErrorStreamCaptureImplicit) { return true; }
+  // CUDA did not take the stream as it is: it may belong to another device than the current
+  // one. Asked again with its own device current.
+  int stream_device = -1;
+  CUCASCADE_CUDA_TRY(::cudaStreamGetDevice(stream.get(), &stream_device));
+  rmm::cuda_set_device_raii const stream_device_guard{rmm::cuda_device_id{stream_device}};
+  CUCASCADE_CUDA_TRY(::cudaStreamIsCapturing(stream.get(), &status));
   return status != cudaStreamCaptureStatusNone;
 }
 
@@ -128,7 +134,9 @@ row_range_result row_range_reader_registry::read(
   // (see is_capturing()), so the caller's capture stays usable. The steps below cannot be captured
   // either: they order the read after work that ran, or runs, outside the graph.
   if (is_capturing(stream)) {
-    throw std::invalid_argument("row-range read: the stream is capturing a CUDA graph");
+    throw std::invalid_argument(
+      "row-range read: the stream is capturing a CUDA graph, or it is the default stream while a "
+      "blocking stream is capturing one");
   }
 
   // CUDA accepts `stream` only while the stream's device is current, in the wait below as in

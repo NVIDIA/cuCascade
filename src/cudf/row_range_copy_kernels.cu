@@ -204,12 +204,22 @@ rmm::device_buffer allocate_scratch(memory::reservation* scratch,
 void refuse_stream_capture(::cuda::stream_ref stream, const char* reader)
 {
   cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-  CUCASCADE_CUDA_TRY(cudaStreamIsCapturing(stream.get(), &status));
+  const cudaError_t asked        = cudaStreamIsCapturing(stream.get(), &status);
+  // CUDA answers with this error for the default stream while a blocking stream is capturing:
+  // any use of the default stream would reach into that capture and invalidate it.
+  const bool implicit = asked == cudaErrorStreamCaptureImplicit;
+  if (implicit) {
+    // Cleared, so the next check of CUDA's last error does not find it.
+    static_cast<void>(cudaGetLastError());
+  } else {
+    CUCASCADE_CUDA_TRY(asked);
+  }
   // An invalidated capture is still open: what is enqueued now does not run either.
-  if (status != cudaStreamCaptureStatusNone) {
+  if (implicit || status != cudaStreamCaptureStatusNone) {
     throw std::invalid_argument(std::string{reader} +
-                                ": the stream is capturing a CUDA graph; this reader's work cannot "
-                                "be captured and replayed");
+                                ": the stream is capturing a CUDA graph, or it is the default "
+                                "stream while a blocking stream is capturing one; this reader's "
+                                "work cannot be captured and replayed");
   }
 }
 

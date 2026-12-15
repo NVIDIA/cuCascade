@@ -91,13 +91,14 @@
  *    A `stream` that is capturing a CUDA graph is not accepted. The registry refuses it with
  *    `std::invalid_argument` before it asks anything else of the stream, so the graph the caller
  *    has captured so far stays usable; the built-in readers refuse it the same way when they are
- *    called directly. A read belongs to one run of the stream: it is ordered after work outside
- *    the graph, and the readers use a host callback that releases the pinned blocks once, device
- *    temporaries, a file read made by the call, and a wait for the stream.
- *    A source whose writer event was recorded on a capturing stream has not been written yet,
- *    and CUDA puts a stream that waits on such an event into the same capture. The registry
- *    refuses that read too, with `std::invalid_argument`, after the wait and before the reader
- *    is called. The stream stays in that capture until the capture ends.
+ *    called directly. The default stream is refused as well while a blocking stream is
+ *    capturing: CUDA takes any use of the default stream as part of that capture. A read belongs to
+ * one run of the stream: it is ordered after work outside the graph, and the readers use a host
+ * callback that releases the pinned blocks once, device temporaries, a file read made by the call,
+ * and a wait for the stream. A source whose writer event was recorded on a capturing stream has not
+ * been written yet, and CUDA puts a stream that waits on such an event into the same capture. The
+ * registry refuses that read too, with `std::invalid_argument`, after the wait and before the
+ * reader is called. The stream stays in that capture until the capture ends.
  * 7. `scratch`: optional reservation on the destination GPU memory space for temporaries; allocate
  *    through `detail::allocate_scratch`. It may be nullptr.
  */
