@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <format>
@@ -434,12 +435,31 @@ class host_reservation_ledger::impl : public std::enable_shared_from_this<impl> 
   template <typename Compute>
   void apply_decrease(Compute&& compute) noexcept;
 
+  static constexpr std::uint64_t idle_pending_bit = 1;
+  static constexpr std::uint64_t in_flight_one    = 2;
+
   pinned_host_pool_memory_resource _pool;
   std::shared_ptr<notification_channel> const _channel;
 
   mutable std::mutex _mutex;
   reservation_accounting _accounting;
-  std::optional<event_notifier> _active_notifier;  ///< Keeps @c _channel non-IDLE while active.
+
+  /**
+   * @brief Active notifier keeping @c _channel non-IDLE while the ledger is active or draining.
+   *
+   * Coordinated with @c _post_state = (in_flight_posts << 1) | idle_pending_bit so decrease paths
+   * never nest @c channel._mutex under @c _mutex and never heap-allocate:
+   * - Only a thread holding @c _mutex may mutate @c _active_notifier, increment
+   *   @c in_flight_posts, or set/clear @c idle_pending_bit.
+   * - @c _active_notifier is never moved-from, reset, or overwritten while @c in_flight_posts > 0,
+   *   pinning it in place for concurrent lock-free @c post() calls outside @c _mutex.
+   * - If the ledger becomes idle while @c in_flight_posts > 0, @c idle_pending_bit is set so the
+   *   last draining poster releases @c _active_notifier outside @c _mutex after its @c post().
+   * - Every thread running @c apply_decrease() retains @c std::shared_ptr<impl> (through the
+   *   ledger handle or arena), keeping @c _active_notifier alive for the duration of @c post().
+   */
+  event_notifier _active_notifier;
+  std::atomic<std::uint64_t> _post_state{0};
 };
 
 //===----------------------------------------------------------------------===//
@@ -498,26 +518,36 @@ std::unique_ptr<reserved_arena> host_reservation_ledger::impl::reserve(
   CUCASCADE_FUNC_RANGE();
   _accounting.validate_reserve_size(bytes, mode);
 
-  std::scoped_lock lock(_mutex);
-  auto const granted = _accounting.try_admit_reservation(bytes, mode);
-  if (!granted.has_value()) { return nullptr; }
+  // Declare rollback_notifier outside the lock scope so unwinding after an allocation failure
+  // releases it without nesting channel._mutex under _mutex.
+  event_notifier rollback_notifier;
+  {
+    std::scoped_lock lock(_mutex);
+    auto const granted = _accounting.try_admit_reservation(bytes, mode);
+    if (!granted.has_value()) { return nullptr; }
 
-  // Prepare all potentially throwing resources before mutating ledger state; emplacing
-  // _active_notifier before make_unique<arena> ensures ~arena() can never unwind while _mutex is
-  // held.
-  auto state          = std::make_shared<allocation_state>(shared_from_this(), *granted);
-  bool const emplaced = _channel != nullptr && !_active_notifier.has_value();
-  if (emplaced) { _active_notifier.emplace(*_channel); }
-  std::unique_ptr<arena> result;
-  try {
-    result = std::make_unique<arena>(*granted, std::move(state), std::move(on_release));
-  } catch (...) {
-    if (emplaced) { _active_notifier.reset(); }
-    throw;
+    // Prepare all potentially throwing resources before mutating ledger state; acquiring
+    // _active_notifier before make_unique<arena> ensures ~arena() can never unwind while _mutex is
+    // held.
+    auto state          = std::make_shared<allocation_state>(shared_from_this(), *granted);
+    bool const acquired = _channel != nullptr && !_active_notifier;
+    if (acquired) { _active_notifier = event_notifier(*_channel); }
+    std::unique_ptr<arena> result;
+    try {
+      result = std::make_unique<arena>(*granted, std::move(state), std::move(on_release));
+    } catch (...) {
+      if (acquired) { rollback_notifier = std::move(_active_notifier); }
+      throw;
+    }
+
+    _accounting.commit_reservation(*granted);
+    // Cancel any deferred idle release only after commit succeeds so a bad_alloc above leaves
+    // idle_pending_bit intact for the draining poster to release _active_notifier.
+    if ((_post_state.load(std::memory_order_relaxed) & idle_pending_bit) != 0) {
+      _post_state.fetch_and(~idle_pending_bit, std::memory_order_acq_rel);
+    }
+    return result;
   }
-
-  _accounting.commit_reservation(*granted);
-  return result;
 }
 
 host_reservation_ledger::charge_token host_reservation_ledger::impl::token_for(
@@ -542,9 +572,14 @@ void host_reservation_ledger::impl::charge(std::size_t bytes, charge_token const
 
   std::scoped_lock lock(_mutex);
   auto const increase = _accounting.validate_charge(bytes, state);
-  if ((_accounting.counted_bytes() + increase > 0 || _accounting.active_reservations() > 0) &&
-      _channel != nullptr && !_active_notifier.has_value()) {
-    _active_notifier.emplace(*_channel);
+  bool const will_be_active =
+    _accounting.counted_bytes() + increase > 0 || _accounting.active_reservations() > 0;
+  if (will_be_active && _channel != nullptr) {
+    if (!_active_notifier) {
+      _active_notifier = event_notifier(*_channel);
+    } else if ((_post_state.load(std::memory_order_relaxed) & idle_pending_bit) != 0) {
+      _post_state.fetch_and(~idle_pending_bit, std::memory_order_acq_rel);
+    }
   }
   _accounting.commit_charge(bytes, increase, state);
 }
@@ -628,26 +663,68 @@ template <typename Compute>
 void host_reservation_ledger::impl::apply_decrease(Compute&& compute) noexcept
 {
   static_assert(std::is_nothrow_invocable_r_v<std::size_t, Compute>);
-  std::optional<event_notifier> to_post;
+  event_notifier to_release;
+  event_notifier const* to_post_pinned = nullptr;
+  bool post_on_release                 = false;
+
   {
     std::scoped_lock lock(_mutex);
     std::size_t const counted_decrease = std::forward<Compute>(compute)();
-    // Acquire `to_post` before resetting `_active_notifier` so the channel's active-notifier count
-    // stays non-zero until `to_post->post()` delivers `NOTIFIED` outside `_mutex`.
-    if (counted_decrease > 0 && _channel != nullptr) {
-      try {
-        to_post.emplace(*_channel);
-      } catch (...) {
+    if (_active_notifier) {
+      bool const becomes_idle = !_accounting.is_active();
+      if (becomes_idle) {
+        if (_post_state.load(std::memory_order_acquire) == 0) {
+          // Fast path: no posters in flight (none can start while we hold _mutex) and no pending
+          // idle bit. Acquire load synchronizes-with the last poster's release fetch_sub.
+          to_release      = std::move(_active_notifier);
+          post_on_release = (counted_decrease > 0);
+        } else {
+          // Mark IDLE_PENDING and inspect in_flight atomically in one RMW.
+          auto const prev = _post_state.fetch_or(idle_pending_bit, std::memory_order_acq_rel);
+          if ((prev >> 1) == 0) {
+            // The last in-flight poster finished before our fetch_or.
+            _post_state.fetch_and(~idle_pending_bit, std::memory_order_relaxed);
+            to_release      = std::move(_active_notifier);
+            post_on_release = (counted_decrease > 0);
+          } else if (counted_decrease > 0) {
+            // Another poster is mid-post(); pin _active_notifier for our post too.
+            // IDLE_PENDING remains set so the last draining poster will release _active_notifier.
+            _post_state.fetch_add(in_flight_one, std::memory_order_acq_rel);
+            to_post_pinned = &_active_notifier;
+          }
+          // else: counted_decrease == 0 and another poster is in flight -> 0 channel locks here;
+          // the draining poster will deliver NOTIFIED before releasing _active_notifier (IDLE).
+        }
+      } else if (counted_decrease > 0) {
+        _post_state.fetch_add(in_flight_one, std::memory_order_acq_rel);
+        to_post_pinned = &_active_notifier;
       }
     }
-    if (!_accounting.is_active()) { _active_notifier.reset(); }
   }
 
-  if (to_post.has_value()) {
-    try {
-      to_post->post();
-      to_post.reset();
-    } catch (...) {
+  if (to_release) {
+    if (post_on_release) {
+      to_release.post_and_release();
+    } else {
+      to_release.reset();
+    }
+    return;
+  }
+
+  if (to_post_pinned != nullptr) {
+    to_post_pinned->post();
+    auto const prev = _post_state.fetch_sub(in_flight_one, std::memory_order_acq_rel);
+    if (prev == (in_flight_one | idle_pending_bit)) {
+      event_notifier deferred_release;
+      {
+        std::scoped_lock lock(_mutex);
+        if (!_accounting.is_active() && (_post_state.load(std::memory_order_acquire) >> 1) == 0 &&
+            _active_notifier) {
+          _post_state.fetch_and(~idle_pending_bit, std::memory_order_relaxed);
+          deferred_release = std::move(_active_notifier);
+        }
+      }
+      // deferred_release destructs outside _mutex -> release_notifier().
     }
   }
 }

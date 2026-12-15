@@ -1048,3 +1048,124 @@ TEST_CASE("Concurrent reserve, charge and credit leave the counter at 0",
   CHECK(ledger.get_total_reserved_bytes() == 0);
   CHECK(ledger.get_active_reservation_count() == 0);
 }
+
+TEST_CASE(
+  "Concurrent active-idle churn, size-0 releases, and reactivation preserve NOTIFIED-before-IDLE "
+  "and never leak active_notifier",
+  "[host_reservation_ledger]")
+{
+  auto channel = std::make_shared<notification_channel>();
+  host_reservation_ledger ledger{make_pool(), mem_limit, channel};
+  constexpr int n_cycles = 400;
+  auto const deadline    = std::chrono::steady_clock::now() + wait_timeout;
+
+  // Overlapping credit() + size-0 arena release + rapid reactivation via reserve/charge.
+  for (int i = 0; i < n_cycles; ++i) {
+    REQUIRE(std::chrono::steady_clock::now() <= deadline);
+    auto empty_arena = ledger.reserve(0);
+    REQUIRE(empty_arena != nullptr);
+    ledger.charge(mib);
+    ledger.charge(mib);
+
+    auto waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+    auto wait_f = cucascade::test::run_detached([waiter] { return waiter->wait(); });
+
+    auto sync = std::make_shared<std::barrier<>>(4);
+    auto t1   = cucascade::test::run_detached([ledger, sync]() mutable {
+      sync->arrive_and_wait();
+      ledger.credit(mib);
+    });
+    auto t2   = cucascade::test::run_detached([ledger, sync]() mutable {
+      sync->arrive_and_wait();
+      ledger.credit(mib);
+    });
+    auto t3   = cucascade::test::run_detached([ledger, sync, i]() mutable {
+      sync->arrive_and_wait();
+      if (i % 2 == 0) {
+        if (auto a = ledger.reserve(mib); a != nullptr) { a.reset(); }
+      } else {
+        ledger.charge(mib);
+        ledger.credit(mib);
+      }
+    });
+
+    sync->arrive_and_wait();
+    empty_arena.reset();
+
+    for (auto* f : {&t1, &t2, &t3}) {
+      if (!cucascade::test::becomes_ready(*f)) {
+        channel->shutdown();
+        FAIL("worker timed out in active-idle churn test");
+      }
+      f->get();
+    }
+
+    if (!cucascade::test::becomes_ready(wait_f)) {
+      channel->shutdown();
+      FAIL("waiter timed out in active-idle churn test");
+    }
+    REQUIRE(wait_f.get() == notification_channel::wait_status::NOTIFIED);
+
+    // After all work completes, the channel must settle cleanly to IDLE (no leaked notifier).
+    auto fresh_waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+    REQUIRE(wait_bounded(channel, fresh_waiter) == notification_channel::wait_status::IDLE);
+  }
+
+  CHECK(ledger.get_total_allocated_bytes() == 0);
+  CHECK(ledger.get_total_reserved_bytes() == 0);
+  CHECK(ledger.get_active_reservation_count() == 0);
+}
+
+TEST_CASE("bad_alloc in reserve racing an active-to-idle drain does not leak active_notifier",
+          "[host_reservation_ledger]")
+{
+  auto channel = std::make_shared<notification_channel>();
+  host_reservation_ledger ledger{make_pool(), mem_limit, channel};
+  constexpr int n_iterations = 300;
+  auto const deadline        = std::chrono::steady_clock::now() + wait_timeout;
+
+  for (int i = 0; i < n_iterations; ++i) {
+    REQUIRE(std::chrono::steady_clock::now() <= deadline);
+    auto empty_arena = ledger.reserve(0);
+    REQUIRE(empty_arena != nullptr);
+    ledger.charge(mib);
+
+    auto sync = std::make_shared<std::barrier<>>(3);
+
+    // Thread A credits while Thread B releases the size-0 arena -> triggers IDLE_PENDING drain.
+    auto crediter = cucascade::test::run_detached([ledger, sync]() mutable {
+      sync->arrive_and_wait();
+      ledger.credit(mib);
+    });
+
+    // Thread C attempts reserve() with injected std::bad_alloc at allocation 1 or 2 while the
+    // ledger is draining (idle_pending_bit potentially set).
+    std::size_t const fail_idx = static_cast<std::size_t>(i % 2) + 1;
+    auto failing_reserver      = cucascade::test::run_detached([ledger, sync, fail_idx]() mutable {
+      sync->arrive_and_wait();
+      scoped_allocation_counter counter;
+      counter.fail_at(fail_idx);
+      try {
+        auto a = ledger.reserve(mib);
+        (void)a;
+      } catch (std::bad_alloc const&) {
+      }
+    });
+
+    sync->arrive_and_wait();
+    empty_arena.reset();
+
+    for (auto* f : {&crediter, &failing_reserver}) {
+      if (!cucascade::test::becomes_ready(*f)) {
+        channel->shutdown();
+        FAIL("worker timed out in bad_alloc drain race test");
+      }
+      f->get();
+    }
+
+    REQUIRE(ledger.get_total_allocated_bytes() == 0);
+    REQUIRE(ledger.get_active_reservation_count() == 0);
+    auto waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+    REQUIRE(wait_bounded(channel, waiter) == notification_channel::wait_status::IDLE);
+  }
+}
