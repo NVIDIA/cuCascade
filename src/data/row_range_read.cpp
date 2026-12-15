@@ -98,6 +98,41 @@ bool is_capturing(::cuda::stream_ref stream)
   return status != cudaStreamCaptureStatusNone;
 }
 
+/// A read refused because of a graph capture, before the reader was called: nothing was enqueued
+/// on the stream. read_rows_into() tells it from a failure of the reader by this type.
+class capture_refusal : public std::invalid_argument {
+ public:
+  using std::invalid_argument::invalid_argument;
+};
+
+/// True for the default stream of the device, however it is named.
+bool is_default_stream(::cuda::stream_ref stream)
+{
+  return stream.get() == nullptr || stream.get() == cudaStreamLegacy;
+}
+
+/// True when @p event was last recorded on a stream that is capturing a CUDA graph.
+///
+/// CUDA has no query for this that leaves the capture alone: asking the event for its status
+/// invalidates the capture. A stream that waits on such an event is put into the capture,
+/// though, and does it no harm as long as nothing more is enqueued on it. So a stream made for
+/// the purpose waits on the event and is asked whether it is capturing. It is not a blocking
+/// stream: one of those, sitting in a capture, would make CUDA refuse the default stream.
+bool is_captured_event(cudaEvent_t event)
+{
+  cudaStream_t probe{};
+  CUCASCADE_CUDA_TRY(::cudaStreamCreateWithFlags(&probe, cudaStreamNonBlocking));
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  cudaError_t result             = ::cudaStreamWaitEvent(probe, event, 0);
+  if (result == cudaSuccess) { result = ::cudaStreamIsCapturing(probe, &status); }
+  // Destroyed in either case. CUDA releases a stream once the work on it is done, and one that
+  // sits in a capture leaves the graph as it is.
+  const cudaError_t destroyed = ::cudaStreamDestroy(probe);
+  CUCASCADE_CUDA_TRY(result);
+  CUCASCADE_CUDA_TRY(destroyed);
+  return status != cudaStreamCaptureStatusNone;
+}
+
 }  // namespace
 
 row_range_result row_range_reader_registry::read(
@@ -134,7 +169,7 @@ row_range_result row_range_reader_registry::read(
   // (see is_capturing()), so the caller's capture stays usable. The steps below cannot be captured
   // either: they order the read after work that ran, or runs, outside the graph.
   if (is_capturing(stream)) {
-    throw std::invalid_argument(
+    throw capture_refusal(
       "row-range read: the stream is capturing a CUDA graph, or it is the default stream while a "
       "blocking stream is capturing one");
   }
@@ -147,12 +182,21 @@ row_range_result row_range_reader_registry::read(
   rmm::cuda_set_device_raii const stream_device_guard{rmm::cuda_device_id{stream_device}};
 
   if (cudaEvent_t writer_event = source.get_writer_event(); writer_event != nullptr) {
+    // A writer event that was recorded on a capturing stream stands for work that has not run:
+    // the source cannot be read yet. CUDA puts a stream that waits on such an event into the same
+    // capture, and whatever the reader enqueued then would be captured, not run.
+    //
+    // The default stream cannot be put into a capture. A wait on such an event fails on it and
+    // invalidates the writer's graph, so for the default stream the event is tried on a stream
+    // of its own first, and the default stream is left alone.
+    if (is_default_stream(stream) && is_captured_event(writer_event)) {
+      throw capture_refusal(
+        "row-range read: the source's writer event was recorded on a stream that is capturing a "
+        "CUDA graph, so the source has not been written yet");
+    }
     CUCASCADE_CUDA_TRY(::cudaStreamWaitEvent(stream.get(), writer_event, 0));
-    // A writer event that was recorded on a capturing stream stands for work that has not run,
-    // and CUDA puts a stream that waits on such an event into the same capture. Whatever the
-    // reader enqueued now would be captured, not run: the source cannot be read yet.
     if (is_capturing(stream)) {
-      throw std::invalid_argument(
+      throw capture_refusal(
         "row-range read: the source's writer event was recorded on a stream that is capturing a "
         "CUDA graph, so the source has not been written yet; the wait on that event has put the "
         "reader's stream into the same capture until it ends");
@@ -205,17 +249,19 @@ row_range_result read_rows_into(const row_range_reader_registry& registry,
   row_range_result result;
   try {
     result = registry.read(*source, request, dst, stream, scratch, state);
+  } catch (const capture_refusal&) {
+    // Refused before the reader was called: nothing was enqueued, so there is nothing to record.
+    // A reader event must not be recorded on a stream that is in a capture in any case. It
+    // would be captured: each launch of the graph would record it, unknown to the batch, and
+    // nothing would before the first.
+    throw;
   } catch (...) {
     // A throwing read is recorded too: a reader may have enqueued copies that read the source
     // before it failed on a later column, and without an event a later writer of the batch could
     // free or change the source under them. If recording fails, wait for the stream instead (best
     // effort) and propagate the reader's error.
-    //
-    // Nothing is recorded on a stream that is capturing a graph. The read was refused for that
-    // and enqueued nothing, and a reader event recorded there would be captured: each launch of
-    // the graph would record it, unknown to the batch, and nothing would before the first.
     try {
-      if (!is_capturing(stream)) { record_read(batch, stream); }
+      record_read(batch, stream);
     } catch (...) {
       // Both calls may fail; neither failure may stay behind as CUDA's last error.
       std::ignore = ::cudaStreamSynchronize(stream.get());

@@ -92,13 +92,18 @@
  *    `std::invalid_argument` before it asks anything else of the stream, so the graph the caller
  *    has captured so far stays usable; the built-in readers refuse it the same way when they are
  *    called directly. The default stream is refused as well while a blocking stream is
- *    capturing: CUDA takes any use of the default stream as part of that capture. A read belongs to
- * one run of the stream: it is ordered after work outside the graph, and the readers use a host
- * callback that releases the pinned blocks once, device temporaries, a file read made by the call,
- * and a wait for the stream. A source whose writer event was recorded on a capturing stream has not
- * been written yet, and CUDA puts a stream that waits on such an event into the same capture. The
- * registry refuses that read too, with `std::invalid_argument`, after the wait and before the
- * reader is called. The stream stays in that capture until the capture ends.
+ *    capturing: CUDA takes any use of the default stream as part of that capture. A read belongs
+ *    to one run of the stream: it is ordered after work outside the graph, and the readers use a
+ *    host callback that releases the pinned blocks once, device temporaries, a file read made by
+ *    the call, and a wait for the stream.
+ *    A source whose writer event was recorded on a capturing stream has not been written yet,
+ *    and CUDA puts a stream that waits on such an event into the same capture. The registry
+ *    refuses that read too, with `std::invalid_argument`, after the wait and before the reader
+ *    is called. The stream stays in that capture until the capture ends, and the writer's graph
+ *    stays usable as long as nothing more is enqueued on the stream until then. The default
+ *    stream cannot be put into a capture, and a wait on such an event from it would invalidate
+ *    the writer's graph: for the default stream the registry finds the captured event with a
+ *    stream of its own first, and leaves the default stream untouched.
  * 7. `scratch`: optional reservation on the destination GPU memory space for temporaries; allocate
  *    through `detail::allocate_scratch`. It may be nullptr.
  */
