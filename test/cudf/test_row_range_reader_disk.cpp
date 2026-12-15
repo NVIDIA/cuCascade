@@ -1349,12 +1349,10 @@ TEST_CASE("disk row-range reader refuses a stream that is capturing a graph",
   }
   shared_stream().sync();
 
-  {
-    cucascade::test::stream_capture capture{shared_stream().get()};
-    REQUIRE_THROWS_AS(read_rows(src, columns, slots, 0, num_rows, backend), std::invalid_argument);
-    // No node was captured: there is nothing a launch of the graph could run.
-    REQUIRE(capture.end() == 0);
-  }
+  // The graph holds what the caller captured before the read and nothing of the read.
+  cucascade::test::require_refused_and_capture_usable(shared_stream().get(), [&] {
+    static_cast<void>(read_rows(src, columns, slots, 0, num_rows, backend));
+  });
   // The file was not read either, and the destinations are as they were.
   REQUIRE(backend->host_reads() == 0);
   REQUIRE(backend->device_requests() == 0);

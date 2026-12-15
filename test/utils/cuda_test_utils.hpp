@@ -28,7 +28,9 @@
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace cucascade::test {
 
@@ -103,10 +105,12 @@ class stream_gate {
 /// failed assertion does not leave the stream capturing.
 class stream_capture {
  public:
-  explicit stream_capture(cudaStream_t stream) : _stream(stream)
+  /// Relaxed mode by default: the capture does not make CUDA refuse this thread's other calls.
+  explicit stream_capture(cudaStream_t stream,
+                          cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed)
+    : _stream(stream)
   {
-    // Relaxed mode: the capture does not make CUDA refuse this thread's other calls.
-    REQUIRE(cudaStreamBeginCapture(_stream, cudaStreamCaptureModeRelaxed) == cudaSuccess);
+    REQUIRE(cudaStreamBeginCapture(_stream, mode) == cudaSuccess);
     _capturing = true;
   }
   ~stream_capture()
@@ -121,7 +125,8 @@ class stream_capture {
   stream_capture(stream_capture const&)            = delete;
   stream_capture& operator=(stream_capture const&) = delete;
 
-  /// End the capture and return the number of nodes the graph holds.
+  /// End the capture and return the number of nodes the graph holds. Fails the test when CUDA
+  /// has invalidated the capture.
   std::size_t end()
   {
     _capturing = false;
@@ -131,10 +136,82 @@ class stream_capture {
     return nodes;
   }
 
+  /// Run the captured graph once on the stream it was captured from and wait for it. After end().
+  void launch()
+  {
+    cudaGraphExec_t exec{};
+    REQUIRE(cudaGraphInstantiate(&exec, _graph, 0) == cudaSuccess);
+    cudaError_t const launched = cudaGraphLaunch(exec, _stream);
+    cudaError_t const finished = cudaStreamSynchronize(_stream);
+    (void)cudaGraphExecDestroy(exec);
+    REQUIRE(launched == cudaSuccess);
+    REQUIRE(finished == cudaSuccess);
+  }
+
  private:
   cudaStream_t _stream;
   cudaGraph_t _graph{nullptr};
   bool _capturing{false};
 };
+
+/// Device memory that starts as zeros and that fill() overwrites on a stream: tells whether the
+/// work a test captured before a refused call still runs when the graph is launched.
+class capture_witness {
+ public:
+  capture_witness()
+  {
+    REQUIRE(cudaMalloc(&_data, bytes) == cudaSuccess);
+    REQUIRE(cudaMemset(_data, 0, bytes) == cudaSuccess);
+  }
+  ~capture_witness() { (void)cudaFree(_data); }
+
+  capture_witness(capture_witness const&)            = delete;
+  capture_witness& operator=(capture_witness const&) = delete;
+
+  /// Enqueue the overwrite on @p stream.
+  void fill(cudaStream_t stream)
+  {
+    REQUIRE(cudaMemsetAsync(_data, fill_byte, bytes, stream) == cudaSuccess);
+  }
+
+  /// True when the overwrite has run.
+  [[nodiscard]] bool filled() const
+  {
+    std::vector<unsigned char> host(bytes);
+    REQUIRE(cudaMemcpy(host.data(), _data, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (unsigned char const byte : host) {
+      if (byte != fill_byte) { return false; }
+    }
+    return true;
+  }
+
+ private:
+  static constexpr std::size_t bytes = 4096;
+  static constexpr int fill_byte     = 0x5A;
+  void* _data{nullptr};
+};
+
+/// Check that @p read is refused on a capturing stream without harm to the capture: capture a
+/// memset on @p stream, call @p read, which must throw std::invalid_argument and leave no CUDA
+/// error behind, then end the capture and launch the graph. The graph must hold the memset and
+/// nothing of the read, and the memset must run.
+template <typename Read>
+void require_refused_and_capture_usable(cudaStream_t stream,
+                                        Read&& read,
+                                        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed)
+{
+  capture_witness witness;
+  {
+    stream_capture capture{stream, mode};
+    witness.fill(stream);
+    (void)cudaGetLastError();
+    REQUIRE_THROWS_AS(read(), std::invalid_argument);
+    REQUIRE(cudaGetLastError() == cudaSuccess);
+    REQUIRE(capture.end() == 1);
+    REQUIRE_FALSE(witness.filled());
+    capture.launch();
+  }
+  REQUIRE(witness.filled());
+}
 
 }  // namespace cucascade::test

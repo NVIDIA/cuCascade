@@ -52,7 +52,8 @@ namespace cucascade::detail {
  *
  * Implements the reader contract of row_range_read.hpp. May synchronize @p stream only for the
  * device-to-host read of STRING offsets, once per offsets chunk. The source must live on the
- * device of @p stream, else row_range_unsupported_error.
+ * device of @p stream, else row_range_unsupported_error. Refuses a @p stream that is capturing a
+ * CUDA graph with std::invalid_argument.
  */
 row_range_result read_rows_gpu(const idata_representation& source,
                                const row_range_request& request,
@@ -149,7 +150,9 @@ rmm::device_buffer allocate_scratch(memory::reservation* scratch,
  *
  * For a reader whose work belongs to one run of the stream and so cannot be replayed from a
  * graph: a host callback that releases something once, device temporaries freed when the call
- * returns, or a file read made by the call itself. Call it before anything is enqueued or read.
+ * returns, a file read made by the call itself, or a wait for the stream. Call it before
+ * anything is enqueued or read, and before anything else is asked of the stream: only the
+ * capture status is queried, so the caller's capture stays usable.
  *
  * @param stream The stream of the read.
  * @param reader Name of the reader, for the message.

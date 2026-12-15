@@ -69,6 +69,31 @@ bool row_range_reader_registry::has_reader_impl(std::type_index type) const
   return _readers.find(type) != _readers.end();
 }
 
+namespace {
+
+/// True when @p stream is capturing a CUDA graph.
+///
+/// The capture status is the first thing asked of the stream. With some drivers the query for
+/// the device of a capturing stream fails and invalidates the capture, which would lose what the
+/// caller has captured so far.
+bool is_capturing(::cuda::stream_ref stream)
+{
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  if (::cudaStreamIsCapturing(stream.get(), &status) != cudaSuccess) {
+    // CUDA did not take the stream as it is: it may belong to another device than the current
+    // one. Asked again with its own device current. The failed call is cleared, so the next
+    // check of CUDA's last error does not find it.
+    std::ignore       = ::cudaGetLastError();
+    int stream_device = -1;
+    CUCASCADE_CUDA_TRY(::cudaStreamGetDevice(stream.get(), &stream_device));
+    rmm::cuda_set_device_raii const stream_device_guard{rmm::cuda_device_id{stream_device}};
+    CUCASCADE_CUDA_TRY(::cudaStreamIsCapturing(stream.get(), &status));
+  }
+  return status != cudaStreamCaptureStatusNone;
+}
+
+}  // namespace
+
 row_range_result row_range_reader_registry::read(
   const idata_representation& source,
   const row_range_request& request,
@@ -97,6 +122,13 @@ row_range_result row_range_reader_registry::read(
     }
 
     reader = it->second;
+  }
+
+  // A stream that is capturing a CUDA graph is refused, and before anything else is asked of it
+  // (see is_capturing()), so the caller's capture stays usable. The steps below cannot be captured
+  // either: they order the read after work that ran, or runs, outside the graph.
+  if (is_capturing(stream)) {
+    throw std::invalid_argument("row-range read: the stream is capturing a CUDA graph");
   }
 
   // CUDA accepts `stream` only while the stream's device is current, in the wait below as in
@@ -140,25 +172,6 @@ void record_read(const read_only_data_batch& batch, ::cuda::stream_ref stream)
   }
 }
 
-/// True when @p stream is capturing a CUDA graph. The stream's device is made current for the
-/// question, as CUDA accepts a stream only then.
-bool is_capturing(::cuda::stream_ref stream)
-{
-  int stream_device               = -1;
-  const cudaError_t device_status = ::cudaStreamGetDevice(stream.get(), &stream_device);
-  if (device_status == cudaErrorStreamCaptureUnsupported) {
-    // Some drivers do not report the device of a capturing stream, which answers the question.
-    // The error is cleared, so the next check of CUDA's last error does not find it.
-    std::ignore = ::cudaGetLastError();
-    return true;
-  }
-  CUCASCADE_CUDA_TRY(device_status);
-  rmm::cuda_set_device_raii const stream_device_guard{rmm::cuda_device_id{stream_device}};
-  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-  CUCASCADE_CUDA_TRY(::cudaStreamIsCapturing(stream.get(), &status));
-  return status != cudaStreamCaptureStatusNone;
-}
-
 }  // namespace
 
 row_range_result read_rows_into(const row_range_reader_registry& registry,
@@ -172,15 +185,6 @@ row_range_result read_rows_into(const row_range_reader_registry& registry,
   const idata_representation* source = batch.get_data();
   if (source == nullptr) { throw std::logic_error("read_rows_into: the batch has no data"); }
 
-  // The reader event recorded below stands for one run of `stream`. Captured into a graph, the
-  // record would run at every launch instead, unknown to the batch, and not at all before the
-  // first: nothing would keep a writer off the batch while the graph can still read it.
-  if (is_capturing(stream)) {
-    throw std::invalid_argument(
-      "read_rows_into: the stream is capturing a CUDA graph, and the reader event of a read "
-      "cannot be captured");
-  }
-
   row_range_result result;
   try {
     result = registry.read(*source, request, dst, stream, scratch, state);
@@ -189,10 +193,16 @@ row_range_result read_rows_into(const row_range_reader_registry& registry,
     // before it failed on a later column, and without an event a later writer of the batch could
     // free or change the source under them. If recording fails, wait for the stream instead (best
     // effort) and propagate the reader's error.
+    //
+    // Nothing is recorded on a stream that is capturing a graph. The read was refused for that
+    // and enqueued nothing, and a reader event recorded there would be captured: each launch of
+    // the graph would record it, unknown to the batch, and nothing would before the first.
     try {
-      record_read(batch, stream);
+      if (!is_capturing(stream)) { record_read(batch, stream); }
     } catch (...) {
+      // Both calls may fail; neither failure may stay behind as CUDA's last error.
       std::ignore = ::cudaStreamSynchronize(stream.get());
+      std::ignore = ::cudaGetLastError();
     }
     throw;
   }

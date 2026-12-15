@@ -17,6 +17,7 @@
 
 #include "cudf/row_range_detail.hpp"
 #include "utils/column_buffer.hpp"
+#include "utils/cuda_test_utils.hpp"
 #include "utils/hardware_requirements.hpp"
 #include "utils/mixed_table.hpp"
 #include "utils/mock_test_utils.hpp"
@@ -1098,6 +1099,36 @@ TEST_CASE("read_rows_gpu refuses a source on another device than the stream",
   std::vector<column_destination> dst{i32.slot(cudf::type_id::INT32)};
   REQUIRE_THROWS_AS(read(source, columns, 0, 16, dst), row_range_unsupported_error);
   REQUIRE(to_host<std::uint32_t>(i32.data)[0] == 0x01010101U * kFill);
+}
+
+TEST_CASE("read_rows_gpu refuses a stream that is capturing a graph", "[row_range_reader_gpu]")
+{
+  constexpr std::size_t kRows = 100;
+  auto space                  = make_mock_memory_space(memory::Tier::GPU);
+  const auto data             = make_source_data(kRows);
+  gpu_table_representation source(make_table(data, false), *space, default_stream());
+  default_stream().sync();
+
+  rmm::cuda_stream stream;
+  dest_buffers i32{filled_buffer(kRows * 4, kFill), {}, {}};
+  const std::vector<std::size_t> columns{kInt32Col};
+  std::vector<column_destination> dst{i32.slot(cudf::type_id::INT32)};
+  row_range_request request;
+  request.columns   = columns;
+  request.row_begin = 0;
+  request.max_rows  = kRows;
+
+  // The graph holds what the caller captured before the read and nothing of the read.
+  cucascade::test::require_refused_and_capture_usable(stream.value(), [&] {
+    static_cast<void>(detail::read_rows_gpu(source, request, dst, stream, nullptr, nullptr));
+  });
+  REQUIRE(untouched(i32.data));
+
+  // The same read is served once the stream runs what is enqueued on it.
+  const auto result = detail::read_rows_gpu(source, request, dst, stream, nullptr, nullptr);
+  stream.synchronize();
+  REQUIRE(result.rows_written == kRows);
+  expect_fixed<std::int32_t>(i32.data, 0, data.i32, data, 0, kRows, false);
 }
 
 TEST_CASE("a GPU batch is read through the registry while another device is current",
