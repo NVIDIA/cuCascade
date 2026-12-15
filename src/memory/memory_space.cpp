@@ -164,7 +164,7 @@ memory_space::memory_space(const host_memory_space_config& config)
   // Register so cross-tier code paths (e.g. representation_converter's
   // peer-DMA-broken host-staging branch) can borrow blocks from this pool
   // instead of calling cudaHostAlloc per transfer.
-  register_host_pool(config.numa_id, host_allocator.get());
+  if (config.share_host_pool) { register_host_pool(config.numa_id, host_allocator.get()); }
 }
 
 memory_space::memory_space(const disk_memory_space_config& config)
