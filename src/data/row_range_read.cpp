@@ -98,13 +98,6 @@ bool is_capturing(::cuda::stream_ref stream)
   return status != cudaStreamCaptureStatusNone;
 }
 
-/// A read refused because of a graph capture, before the reader was called: nothing was enqueued
-/// on the stream. read_rows_into() tells it from a failure of the reader by this type.
-class capture_refusal : public std::invalid_argument {
- public:
-  using std::invalid_argument::invalid_argument;
-};
-
 /// True for the default stream of the device, however it is named.
 bool is_default_stream(::cuda::stream_ref stream)
 {
@@ -143,6 +136,19 @@ row_range_result row_range_reader_registry::read(
   memory::reservation* scratch,
   std::unique_ptr<row_range_reader_state>* state) const
 {
+  bool dispatched = false;
+  return read_reporting_dispatch(source, request, dst, stream, scratch, state, dispatched);
+}
+
+row_range_result row_range_reader_registry::read_reporting_dispatch(
+  const idata_representation& source,
+  const row_range_request& request,
+  std::span<column_destination> dst,
+  ::cuda::stream_ref stream,
+  memory::reservation* scratch,
+  std::unique_ptr<row_range_reader_state>* state,
+  bool& dispatched) const
+{
   if (dst.size() != request.columns.size()) {
     std::ostringstream oss;
     oss << "Row-range read needs one destination per requested column: got " << dst.size()
@@ -169,7 +175,7 @@ row_range_result row_range_reader_registry::read(
   // (see is_capturing()), so the caller's capture stays usable. The steps below cannot be captured
   // either: they order the read after work that ran, or runs, outside the graph.
   if (is_capturing(stream)) {
-    throw capture_refusal(
+    throw std::invalid_argument(
       "row-range read: the stream is capturing a CUDA graph, or it is the default stream while a "
       "blocking stream is capturing one");
   }
@@ -190,13 +196,13 @@ row_range_result row_range_reader_registry::read(
     // invalidates the writer's graph, so for the default stream the event is tried on a stream
     // of its own first, and the default stream is left alone.
     if (is_default_stream(stream) && is_captured_event(writer_event)) {
-      throw capture_refusal(
+      throw std::invalid_argument(
         "row-range read: the source's writer event was recorded on a stream that is capturing a "
         "CUDA graph, so the source has not been written yet");
     }
     CUCASCADE_CUDA_TRY(::cudaStreamWaitEvent(stream.get(), writer_event, 0));
     if (is_capturing(stream)) {
-      throw capture_refusal(
+      throw std::invalid_argument(
         "row-range read: the source's writer event was recorded on a stream that is capturing a "
         "CUDA graph, so the source has not been written yet; the wait on that event has put the "
         "reader's stream into the same capture until it ends");
@@ -214,6 +220,7 @@ row_range_result row_range_reader_registry::read(
     CUCASCADE_CUDA_TRY(::cudaDeviceSynchronize());
   }
 
+  dispatched = true;
   return reader(source, request, dst, stream, scratch, state);
 }
 
@@ -246,26 +253,27 @@ row_range_result read_rows_into(const row_range_reader_registry& registry,
   const idata_representation* source = batch.get_data();
   if (source == nullptr) { throw std::logic_error("read_rows_into: the batch has no data"); }
 
+  // A reader event is recorded when the reader was called, and only then. A call that failed
+  // before that enqueued nothing on the stream: arguments the registry refuses, no reader for
+  // the source, a stream in a graph capture.
+  bool dispatched = false;
   row_range_result result;
   try {
-    result = registry.read(*source, request, dst, stream, scratch, state);
-  } catch (const capture_refusal&) {
-    // Refused before the reader was called: nothing was enqueued, so there is nothing to record.
-    // A reader event must not be recorded on a stream that is in a capture in any case. It
-    // would be captured: each launch of the graph would record it, unknown to the batch, and
-    // nothing would before the first.
-    throw;
+    result =
+      registry.read_reporting_dispatch(*source, request, dst, stream, scratch, state, dispatched);
   } catch (...) {
-    // A throwing read is recorded too: a reader may have enqueued copies that read the source
-    // before it failed on a later column, and without an event a later writer of the batch could
-    // free or change the source under them. If recording fails, wait for the stream instead (best
-    // effort) and propagate the reader's error.
-    try {
-      record_read(batch, stream);
-    } catch (...) {
-      // Both calls may fail; neither failure may stay behind as CUDA's last error.
-      std::ignore = ::cudaStreamSynchronize(stream.get());
-      std::ignore = ::cudaGetLastError();
+    if (dispatched) {
+      // The reader threw. It may have enqueued copies that read the source before it failed on a
+      // later column, and without an event a later writer of the batch could free or change the
+      // source under them. If recording fails, wait for the stream instead (best effort) and
+      // propagate the reader's error.
+      try {
+        record_read(batch, stream);
+      } catch (...) {
+        // Both calls may fail; neither failure may stay behind as CUDA's last error.
+        std::ignore = ::cudaStreamSynchronize(stream.get());
+        std::ignore = ::cudaGetLastError();
+      }
     }
     throw;
   }

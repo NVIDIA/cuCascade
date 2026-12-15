@@ -339,6 +339,29 @@ class row_range_reader_registry {
                         std::unique_ptr<row_range_reader_state>* state = nullptr) const;
 
  private:
+  // read_rows_into() records a reader event only for a read that reached the reader.
+  friend row_range_result read_rows_into(const row_range_reader_registry& registry,
+                                         const read_only_data_batch& batch,
+                                         const row_range_request& request,
+                                         std::span<column_destination> dst,
+                                         ::cuda::stream_ref stream,
+                                         memory::reservation* scratch,
+                                         std::unique_ptr<row_range_reader_state>* state);
+
+  /**
+   * @brief read(), with a report of whether the reader was called.
+   *
+   * @param[out] dispatched Set to true right before the reader is called. Left as it is when the
+   *        call fails before that: nothing was enqueued on the stream then.
+   */
+  row_range_result read_reporting_dispatch(const idata_representation& source,
+                                           const row_range_request& request,
+                                           std::span<column_destination> dst,
+                                           ::cuda::stream_ref stream,
+                                           memory::reservation* scratch,
+                                           std::unique_ptr<row_range_reader_state>* state,
+                                           bool& dispatched) const;
+
   mutable std::shared_mutex _mutex;
   std::unordered_map<std::type_index, row_range_read_fn> _readers;
 };
@@ -347,18 +370,17 @@ class row_range_reader_registry {
  * @brief Read a row range of a locked batch into @p dst.
  *
  * Reads through a read lock the CALLER holds (@p batch), then records a reader event for
- * @p stream on the batch, also when the read throws, so the next mutable accessor of a GPU or
- * HOST batch waits for whatever this read enqueued. A HOST read is recorded with
- * read_only_data_batch::record_reader_event_any_tier(): the host reader enqueues copies out of
- * the batch's pinned blocks, and a writer that did not wait could change them in place before
- * @p stream has run the copies. A DISK read has finished reading the file when it returns and
- * records nothing.
+ * @p stream on the batch, so the next mutable accessor of a GPU or HOST batch waits for whatever
+ * this read enqueued. The event is recorded when the reader was called: after a read that
+ * succeeded, and after a reader that threw, which may have enqueued work before it failed. A
+ * call that fails before the reader is called enqueued nothing and records nothing: arguments
+ * the registry refuses, no reader for the batch's representation, a @p stream in a CUDA graph
+ * capture.
  *
- * A @p stream that is capturing a CUDA graph is refused by the registry, whatever the tier of
- * the batch, and no reader event is recorded for it. A reader event stands for one run of the
- * stream: captured, it would be recorded by each launch of the graph instead, without the batch
- * knowing, and by nothing before the first launch. The same holds when the wait on the batch's
- * writer event has put @p stream into a capture.
+ * A HOST read is recorded with read_only_data_batch::record_reader_event_any_tier(): the host
+ * reader enqueues copies out of the batch's pinned blocks, and a writer that did not wait could
+ * change them in place before @p stream has run the copies. A DISK read has finished reading the
+ * file when it returns and records nothing.
  *
  * @param registry The reader registry to dispatch through
  * @param batch Read lock on the source batch, held by the caller for the duration of the call

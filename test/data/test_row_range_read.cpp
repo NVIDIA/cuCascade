@@ -31,6 +31,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -633,6 +634,72 @@ TEST_CASE("read_rows_into records the reader event of a HOST read", "[row_range_
 
   REQUIRE(cudaStreamSynchronize(raw_stream) == cudaSuccess);
   REQUIRE(cudaFree(device_buffer) == cudaSuccess);
+}
+
+TEST_CASE("read_rows_into records no reader event for a read that did not reach the reader",
+          "[row_range_read]")
+{
+  // A read that fails before the reader is called enqueued nothing, so it leaves no reader event
+  // on the batch. The stream is parked behind a gate here: an event recorded on it would stay
+  // pending and keep a writer out.
+  const bool no_reader = GENERATE(false, true);
+  CAPTURE(no_reader);
+
+  rmm::cuda_stream reader_stream;
+  const cudaStream_t raw_stream = reader_stream.value();
+  auto batch =
+    no_reader
+      ? data_batch::make(1, std::make_unique<other_row_range_representation>(memory::Tier::HOST))
+      : data_batch::make(1, std::make_unique<fake_row_range_representation>(memory::Tier::HOST));
+  // Declared after the stream and the batch: its destructor releases the gate and drains the
+  // stream before they go away.
+  cucascade::test::stream_gate gate{raw_stream};
+
+  row_range_reader_registry registry;
+  int calls = 0;
+  registry.register_reader<fake_row_range_representation>(
+    [&](const idata_representation&,
+        const row_range_request& request,
+        std::span<column_destination>,
+        ::cuda::stream_ref,
+        memory::reservation*,
+        std::unique_ptr<row_range_reader_state>*) -> row_range_result {
+      ++calls;
+      row_range_result result;
+      result.rows_written = request.max_rows;
+      return result;
+    });
+
+  gate.arm();
+  REQUIRE(gate.wait_entered(std::chrono::seconds{30}));
+  // The gate holds: an event recorded on the stream now stays pending.
+  cucascade::cuda::cuda_event parked;
+  parked.record(::cuda::stream_ref{raw_stream});
+  REQUIRE(parked.query() == cucascade::cuda::event::query_result::in_progress);
+
+  std::vector<std::size_t> columns{0};
+  // With a reader registered, the request is refused for its destinations: two for one column.
+  std::vector<column_destination> dst(no_reader ? 1 : 2);
+  {
+    auto read_lock = batch->to_read_only();
+    if (no_reader) {
+      REQUIRE_THROWS_AS(
+        read_rows_into(registry, read_lock, {columns, 0, 4}, dst, ::cuda::stream_ref{raw_stream}),
+        row_range_unsupported_error);
+    } else {
+      REQUIRE_THROWS_AS(
+        read_rows_into(registry, read_lock, {columns, 0, 4}, dst, ::cuda::stream_ref{raw_stream}),
+        std::invalid_argument);
+    }
+  }
+  REQUIRE(calls == 0);
+
+  // The stream is still parked, and a writer gets in at once: no reader event is pending.
+  REQUIRE(parked.query() == cucascade::cuda::event::query_result::in_progress);
+  REQUIRE(batch->try_to_mutable().has_value());
+
+  gate.release();
+  REQUIRE(cudaStreamSynchronize(raw_stream) == cudaSuccess);
 }
 
 TEST_CASE("row-range reader registry serves lookups and reads during concurrent registration",
