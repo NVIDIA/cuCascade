@@ -192,6 +192,18 @@ class io_object : public std::enable_shared_from_this<io_object> {
   /// for read-only objects.
   virtual void note_written(std::size_t /*end*/) const noexcept {}
 
+  /// Whether a host read of [@p offset, @p offset + @p size) is served from bytes this object
+  /// already holds, such as a footer its open saved, so that it needs no request. Default false.
+  [[nodiscard]] virtual bool host_read_is_local(std::size_t /*offset*/,
+                                                std::size_t /*size*/) const noexcept
+  {
+    return false;
+  }
+
+  /// Bytes of the object's data that this object holds in memory, such as a footer its open saved.
+  /// Default 0.
+  [[nodiscard]] virtual std::size_t retained_bytes() const noexcept { return 0; }
+
  private:
   friend class ioctx;
   friend class cache::metadata_store;
