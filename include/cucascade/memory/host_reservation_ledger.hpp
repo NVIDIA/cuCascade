@@ -17,16 +17,6 @@
 
 #pragma once
 
-/**
- * @file host_reservation_ledger.hpp
- * @brief Public header for @c cucascade::memory::host_reservation_ledger together with the complete
- * @c cucascade::memory::reserved_arena, @c cucascade::memory::notification_channel, and
- * @c cucascade::memory::pinned_host_pool_memory_resource definitions needed to construct a ledger
- * and manage the @c std::unique_ptr<reserved_arena> handles returned by @c reserve() and
- * @c reserve_upto().
- */
-
 #include <cucascade/memory/detail/host_reservation_ledger_decl.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/notification_channel.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>

@@ -16,6 +16,18 @@ find_dependency(rmm REQUIRED CONFIG)
 set(cuCascade_cudf_FOUND @CUCASCADE_BUILD_CUDF@)
 if(cuCascade_cudf_FOUND AND "cudf" IN_LIST cuCascade_FIND_COMPONENTS)
   find_dependency(cudf REQUIRED CONFIG)
+  if(cudf_VERSION VERSION_LESS 26.12)
+    set(cuCascade_cudf_FOUND FALSE)
+    set(_cucascade_cudf_message
+        "cuCascade::cucascade_cudf requires cudf 26.12 or newer; found ${cudf_VERSION}")
+    if(cuCascade_FIND_REQUIRED_cudf)
+      set(cuCascade_FOUND FALSE)
+      set(cuCascade_NOT_FOUND_MESSAGE "${_cucascade_cudf_message}")
+      return()
+    endif()
+    message(STATUS "${_cucascade_cudf_message}")
+    unset(_cucascade_cudf_message)
+  endif()
 endif()
 
 # The optional cucascade-io library (uring/rest reactors, prefetching cache) is

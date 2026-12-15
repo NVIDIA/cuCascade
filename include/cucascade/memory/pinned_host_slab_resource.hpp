@@ -30,11 +30,6 @@ namespace cucascade {
 namespace memory {
 
 class pinned_host_pool_memory_resource;
-struct reserved_arena;
-
-namespace detail {
-struct ledger_allocation_state;
-}  // namespace detail
 
 /// GLOSSARY:
 /// - slab: a fixed-size block allocator for pinned host memory layered on a
@@ -120,6 +115,9 @@ class pinned_host_slab_resource {
   class impl;
 
  public:
+  /// Identifies the ledger balance charged for a group of blocks.
+  using charge_token = host_reservation_ledger::charge_token;
+
   //===--------------------------------------------------------------------------------------===//
   // pinned_host_slab_resource::block_handle
   //===--------------------------------------------------------------------------------------===//
@@ -171,8 +169,8 @@ class pinned_host_slab_resource {
    * block bytes without heap allocation. Every @c allocation returned by @c allocate_blocks
    * (including @c allocate_blocks(0) and after @c release_blocks) retains shared ownership of the
    * slab, its backing @c pinned_host_pool_memory_resource, any configured @c
-   * host_reservation_ledger, and the shared allocation state of any @c reserved_arena passed to @c
-   * allocate_blocks, so a reservation may be destroyed before the @c allocation that drew from it.
+   * host_reservation_ledger, and the charge token. The reservation may therefore be destroyed
+   * before the allocation that drew from it.
    * Default-constructed and moved-from instances hold no slab reference and report a block size of
    * 0.
    */
@@ -266,6 +264,8 @@ class pinned_host_slab_resource {
      * individually via @c pinned_host_slab_resource::return_blocks.
      *
      * Leaves this @c allocation empty while retaining its slab reference and @c block_size().
+     * Keep the token passed to @c allocate_blocks for every detached return, even after the
+     * reservation has been destroyed. Individual handles carry no accounting information.
      *
      * @return Vector of detached block handles.
      */
@@ -275,12 +275,12 @@ class pinned_host_slab_resource {
     friend class pinned_host_slab_resource;
 
     allocation(std::shared_ptr<impl> slab,
-               std::shared_ptr<detail::ledger_allocation_state> arena_state,
+               charge_token token,
                std::size_t block_size,
                std::vector<block_handle> blocks) noexcept;
 
     std::shared_ptr<impl> _slab;
-    std::shared_ptr<detail::ledger_allocation_state> _arena_state;
+    charge_token _token;
     std::size_t _block_size{0};
     std::vector<block_handle> _blocks;
   };
@@ -315,26 +315,19 @@ class pinned_host_slab_resource {
    * @brief Allocates @c ceil(total_bytes / block_size()) blocks, growing chunks from the backing
    * pool as needed.
    *
-   * Validates @p arena first. When @c pinned_host_slab_options::ledger is configured and @p
-   * total_bytes > 0, rounds @p total_bytes up to @c needed_blocks * @c block_size() and charges the
-   * @c host_reservation_ledger before taking blocks (charging only overflow past @p arena when @p
-   * arena is non-null, or all rounded bytes when @p arena is @c nullptr). Draws free blocks from
-   * the lowest-indexed non-full chunk first so higher-indexed chunks drain toward idle. With a
-   * valid @p arena, @c allocate_blocks(0, arena) returns an empty @c allocation retaining this slab
-   * without locking, charging, allocating on the heap, or touching CUDA. If chunk growth fails
-   * partway through a request, blocks already popped during the call are returned to the slab under
-   * the slab lock and any ledger charge made for the call is credited back (posting to the ledger's
-   * @c notification_channel) after releasing the slab lock before propagating the exception; chunks
-   * committed earlier in the same call remain free in the slab while @c allocated_blocks() and @c
-   * peak_allocated_blocks() stay unchanged.
+   * When a ledger is configured, the slab charges whole blocks before taking them. Only bytes
+   * beyond the live reservation increase the counter. An empty token or a token whose reservation
+   * has been released charges the full rounded size. The allocation keeps a copy of the token.
+   * Zero bytes returns an empty owner without heap allocation, slab locking or CUDA calls.
+   *
+   * On failure the slab returns any blocks already taken and credits any successful charge after
+   * unlocking. Newly committed chunks remain free. Live and peak allocation counts are unchanged.
    *
    * @param total_bytes Minimum usable byte capacity required across the returned blocks.
-   * @param arena Live @c reserved_arena from this slab's @c host_reservation_ledger, or @c nullptr
-   * for an unreserved allocation.
-   * @return RAII @c allocation owning the allocated blocks.
-   * @throws cucascade::logic_error if @p arena is non-null and either this slab has no @c
-   * host_reservation_ledger or @p arena was not reserved from this slab's @c
-   * host_reservation_ledger.
+   * @param token Token from this slab's ledger, or an empty token for unreserved bytes.
+   * @return RAII allocation owning the blocks.
+   * @throws cucascade::logic_error if a non-empty token is supplied without a ledger or belongs
+   * to a different ledger.
    * @throws rmm::out_of_memory if the rounded block byte count exceeds @c pool.max_pool_bytes(),
    * charging the @c host_reservation_ledger would exceed its capacity, or the backing pool or host
    * pinned memory is exhausted during chunk growth.
@@ -343,38 +336,26 @@ class pinned_host_slab_resource {
    * @throws std::bad_alloc if host bookkeeping or handle-vector reservation runs out of heap
    * memory.
    */
-  [[nodiscard]] allocation allocate_blocks(std::size_t total_bytes,
-                                           reserved_arena* arena = nullptr);
+  [[nodiscard]] allocation allocate_blocks(std::size_t total_bytes, charge_token const& token = {});
 
   /**
    * @brief Returns detached @c block_handle tokens to their originating chunks in O(1) time per
    * block with zero heap allocations.
    *
-   * An empty span returns no blocks and posts no notification. Handles may be returned in any
-   * order and grouped across allocations and chunks, provided that on a slab wired to a @c
-   * host_reservation_ledger all handles in a single call share the same credit target @p arena (do
-   * not combine handles belonging to two different live reservations, or mix handles from a live
-   * reservation with unreserved or released-reservation handles, in one call). When this slab is
-   * wired to a @c host_reservation_ledger and @p blocks is non-empty, credits @c blocks.size() * @c
-   * block_size() bytes to the ledger after releasing the slab lock: pass the live @c reserved_arena
-   * under which the blocks were allocated while that reservation is alive, or @c nullptr if they
-   * were allocated without a reservation or after the reservation was destroyed. Passing a non-null
-   * @p arena to a slab without a ledger triggers @c assert in debug builds (including when @p
-   * blocks is empty) and is ignored in release builds (returning the blocks with no ledger to
-   * credit). On a slab wired to a @c host_reservation_ledger, passing a @p arena not belonging to
-   * that ledger triggers @c assert in debug builds (including when @p blocks is empty) and credits
-   * all returned bytes as unreserved in release builds. Each detached block must be returned once:
-   * because @c block_handle is trivially copyable, returning any copy invalidates all copies of
-   * that handle for further use, and returning a block more than once is undefined behavior (not
-   * diagnosed in any build).
+   * Each handle must be returned exactly once, before the last slab owner is destroyed.
+   * Returning a handle invalidates all copies. Handles from different allocations and chunks
+   * may be combined in any order if they were charged to the same token on this slab.
    *
-   * @param blocks Span of handles previously detached from this slab via @c
-   * allocation::release_blocks, grouped by the @p arena to credit.
-   * @param arena Live @c reserved_arena under which all @p blocks were allocated, or @c nullptr if
-   * unreserved or after the reservation has been destroyed.
+   * The slab credits the ledger after unlocking. The ledger posts only when counted bytes drop.
+   * A token from a different ledger asserts in debug builds. In release builds the blocks are
+   * returned but the ledger logs the error and ignores the credit. The slab cannot detect a
+   * different reservation on the same ledger or a missing token.
+   *
+   * @param blocks Handles detached from this slab by @c allocation::release_blocks.
+   * @param token The token used to allocate every block, even after its reservation is gone.
+   * Use the empty token only for unreserved blocks.
    */
-  void return_blocks(std::span<block_handle const> blocks,
-                     reserved_arena* arena = nullptr) noexcept;
+  void return_blocks(std::span<block_handle const> blocks, charge_token const& token = {}) noexcept;
 
   /**
    * @brief Returns the fixed byte size of each block.

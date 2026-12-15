@@ -60,6 +60,7 @@ class reservation_aware_resource_adaptor
   using stream_ordered_tracker_state = impl_type::stream_ordered_tracker_state;
   using allocation_tracker_iface     = impl_type::allocation_tracker_iface;
   using AllocationTrackingScope      = impl_type::AllocationTrackingScope;
+  using reservation_override         = impl_type::reservation_override;
 
   friend void get_property(reservation_aware_resource_adaptor const&,
                            ::cuda::mr::device_accessible) noexcept
@@ -229,6 +230,52 @@ class reservation_aware_resource_adaptor
    * @param stream The CUDA stream to query
    */
   void reset_stream_reservation(::cuda::stream_ref stream);
+
+  /**
+   * @brief Charges a tracker key to another reservation, or to none, until the result is
+   * destroyed
+   *
+   * The key is the calling thread under per-thread tracking and @p stream under per-stream
+   * tracking. While the returned object lives, allocations and deallocations of the key are
+   * charged to @p reserved_bytes in place of the reservation the key had, if any. With a null
+   * @p reserved_bytes they are charged to the resource's total alone, as for an untracked key.
+   *
+   * Use it for memory that outlives the work that allocates it. Allocate under an override that
+   * holds a reservation of its own, so the surrounding reservation and its peak do not include
+   * the memory. Free under an override with no reservation, so the bytes leave the total at once
+   * and are not credited to a reservation that never held them.
+   *
+   * Unlike `attach_reservation_to_tracker`, this succeeds on a key that already has a
+   * reservation: that reservation is set aside, untouched, and put back when the result is
+   * destroyed. Destroying the result also releases the unused part of @p reserved_bytes. Memory
+   * still allocated under it stays counted in the total, held by no reservation.
+   *
+   * Attaching and resetting act on the override while it lives. A `reset_stream_reservation` of
+   * the key drops the overriding reservation only: the one set aside is still put back. An
+   * `attach_reservation_to_tracker` succeeds only under an override with no reservation. The
+   * attached reservation and its policies then take the place of the override's OOM policy, and
+   * are released when the result is destroyed; the reservation set aside is put back.
+   *
+   * Under per-stream tracking another thread may be allocating on @p stream when the result is
+   * destroyed; that allocation finishes against the overriding reservation and its policies,
+   * which live until it returns.
+   *
+   * @param stream The CUDA stream whose key is overridden
+   * @param reserved_bytes The reservation to charge, made by this resource, or null for none
+   * @param stream_reservation_policy The policy when @p reserved_bytes is exceeded, or null for
+   *        this resource's default policy (see `set_default_policy`), which must then be safe to
+   *        call from several threads at once. Unused when @p reserved_bytes is null
+   * @param stream_oom_policy The OOM policy while overridden, also when @p reserved_bytes is
+   *        null, or null for this resource's default OOM policy
+   * @return The override. Destroy it on the creating thread, before this resource, and in
+   *         reverse order of creation when overrides of one key nest
+   * @throws std::invalid_argument if @p reserved_bytes was not made by this resource
+   */
+  [[nodiscard]] reservation_override override_reservation(
+    ::cuda::stream_ref stream,
+    std::unique_ptr<reservation> reserved_bytes,
+    std::unique_ptr<reservation_limit_policy> stream_reservation_policy = nullptr,
+    std::unique_ptr<oom_handling_policy> stream_oom_policy              = nullptr);
 
   /**
    * @brief Sets the default reservation policy for new streams.

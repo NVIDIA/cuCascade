@@ -31,22 +31,27 @@ namespace {
 }
 }  // namespace
 
+#include "log/log_test_utils.hpp"
 #include "utils/allocation_counter.hpp"
 #include "utils/cuda_device_utils.hpp"
 #include "utils/detached_task.hpp"
 
 #include <cucascade/error.hpp>
+#include <cucascade/log/logging.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/notification_channel.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
 #include <cucascade/memory/pinned_host_slab_resource.hpp>
 #include <cucascade/utils/cleanup_utils.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
 
 #include <catch2/catch_all.hpp>
 
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -57,6 +62,8 @@ namespace {
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using cucascade::memory::host_reservation_ledger;
@@ -118,6 +125,23 @@ void expect_blocks_until_notified(std::shared_ptr<notification_channel> const& c
   CHECK(result.get() == notification_channel::wait_status::NOTIFIED);
 }
 
+/** @brief Waits for worker futures up to @p deadline + @c wait_timeout, exiting rather than
+ * hanging if a worker is wedged on a mutex. */
+void join_workers_or_exit(std::vector<std::future<void>>& workers,
+                          std::chrono::steady_clock::time_point deadline,
+                          char const* stuck_message)
+{
+  for (auto& worker : workers) {
+    if (worker.wait_until(deadline + wait_timeout) != std::future_status::ready) {
+      std::fputs(stuck_message, stderr);
+      std::_Exit(EXIT_FAILURE);
+    }
+  }
+  for (auto& worker : workers) {
+    CHECK_NOTHROW(worker.get());
+  }
+}
+
 /**
  * @brief Blocks on @p waiter on a detached thread until woken, then reserves @p bytes on @p ledger
  * and allocates @p bytes from @p slab under that reservation.
@@ -136,7 +160,7 @@ void expect_blocks_until_notified(std::shared_ptr<notification_channel> const& c
                                         expected_blocks]() mutable {
     while (waiter->wait() == notification_channel::wait_status::NOTIFIED) {
       if (auto reserved = ledger.reserve(bytes); reserved != nullptr) {
-        auto claimed = slab.allocate_blocks(bytes, reserved.get());
+        auto claimed = slab.allocate_blocks(bytes, ledger.token_for(reserved.get()));
         return claimed.size() == expected_blocks;
       }
     }
@@ -155,9 +179,16 @@ TEST_CASE("mem_limit must be between 1 and the pool's capacity", "[host_reservat
   CHECK_NOTHROW(host_reservation_ledger(pool, capacity));
 }
 
-TEST_CASE("A new ledger counts nothing", "[host_reservation_ledger]")
+TEST_CASE("A new ledger counts nothing and exposes its backing pool", "[host_reservation_ledger]")
 {
-  host_reservation_ledger ledger{make_pool(), mem_limit};
+  auto pool    = make_pool();
+  auto another = make_pool();
+  host_reservation_ledger ledger{pool, mem_limit};
+  static_assert(noexcept(ledger.get_available_memory()));
+  static_assert(noexcept(ledger.pool()));
+
+  CHECK(ledger.pool() == pool);
+  CHECK_FALSE(ledger.pool() == another);
   CHECK(ledger.get_total_reserved_bytes() == 0);
   CHECK(ledger.get_active_reservation_count() == 0);
   CHECK(ledger.get_total_allocated_bytes() == 0);
@@ -242,14 +273,14 @@ TEST_CASE("reserve_upto clamps to the room left and never returns null",
 TEST_CASE("reserve_upto is clamped to 0 when charges pass mem_limit", "[host_reservation_ledger]")
 {
   host_reservation_ledger ledger{make_pool(), mem_limit};
-  ledger.charge(40 * mib, nullptr);
+  ledger.charge(40 * mib);
 
   auto arena = ledger.reserve_upto(1 * mib);
   REQUIRE(arena != nullptr);
   CHECK(arena->size() == 0);
   CHECK(ledger.reserve(1 * mib) == nullptr);
 
-  ledger.credit(40 * mib, nullptr);
+  ledger.credit(40 * mib);
 }
 
 TEST_CASE("Copies share one counter and arenas keep the ledger alive", "[host_reservation_ledger]")
@@ -261,9 +292,9 @@ TEST_CASE("Copies share one counter and arenas keep the ledger alive", "[host_re
     arena                        = copy.reserve(10 * mib);
     REQUIRE(arena != nullptr);
     CHECK(ledger.get_total_reserved_bytes() == 10 * mib);
-    ledger.charge(1 * mib, nullptr);
+    ledger.charge(1 * mib);
     CHECK(copy.get_total_allocated_bytes() == 11 * mib);
-    copy.credit(1 * mib, nullptr);
+    copy.credit(1 * mib);
   }
   // Both handles are gone; the arena still resizes and releases through the ledger it holds.
   CHECK(arena->grow_by(1 * mib));
@@ -301,21 +332,29 @@ TEST_CASE("A refused reservation does not post its notifier", "[host_reservation
   CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::IDLE);
 }
 
+template <typename T>
+concept has_arena_charge_overload =
+  requires(T& ledger, std::size_t bytes, reserved_arena* arena) { ledger.charge(bytes, arena); };
+
 TEST_CASE("Charges outside a reservation count every byte", "[host_reservation_ledger]")
 {
+  static_assert(!has_arena_charge_overload<host_reservation_ledger>);
+  static_assert(
+    std::is_same_v<decltype(std::declval<host_reservation_ledger&>().charge(std::size_t{})), void>);
+
   host_reservation_ledger ledger{make_pool(), mem_limit};
 
   // Charges are bounded by capacity, not by mem_limit.
-  ledger.charge(40 * mib, nullptr);
+  ledger.charge(40 * mib);
   CHECK(ledger.get_total_allocated_bytes() == 40 * mib);
   CHECK(ledger.get_total_reserved_bytes() == 0);
   CHECK(ledger.get_available_memory() == 24 * mib);
 
-  // Exact bytes, no rounding.
-  ledger.charge(3, nullptr);
+  // Exact bytes, no rounding; brace-initialized empty charge_token is unambiguous.
+  ledger.charge(3, {});
   CHECK(ledger.get_total_allocated_bytes() == 40 * mib + 3);
 
-  ledger.credit(40 * mib + 3, nullptr);
+  ledger.credit(40 * mib + 3, {});
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
 
@@ -324,27 +363,29 @@ TEST_CASE("A charge past capacity throws and changes nothing", "[host_reservatio
   host_reservation_ledger ledger{make_pool(), mem_limit};
   auto arena = ledger.reserve(8 * mib);
   REQUIRE(arena != nullptr);
-  ledger.charge(4 * mib, arena.get());
-  ledger.charge(50 * mib, nullptr);
+  auto const tok = ledger.token_for(arena.get());
+  REQUIRE_FALSE(tok.empty());
+  ledger.charge(4 * mib, tok);
+  ledger.charge(50 * mib);
   REQUIRE(ledger.get_total_allocated_bytes() == 58 * mib);
 
   // 6 MiB are left. Under the arena 4 MiB fit inside the reservation and 7 MiB overflow it.
   constexpr auto max_bytes = std::numeric_limits<std::size_t>::max();
-  CHECK_THROWS_AS(ledger.charge(11 * mib, arena.get()), rmm::out_of_memory);
-  CHECK_THROWS_AS(ledger.charge(max_bytes - 2 * mib, arena.get()), rmm::out_of_memory);
-  CHECK_THROWS_AS(ledger.charge(7 * mib, nullptr), rmm::out_of_memory);
-  CHECK_THROWS_AS(ledger.charge(capacity * 4, nullptr), rmm::out_of_memory);
-  CHECK_THROWS_AS(ledger.charge(max_bytes, nullptr), rmm::out_of_memory);
+  CHECK_THROWS_AS(ledger.charge(11 * mib, tok), rmm::out_of_memory);
+  CHECK_THROWS_AS(ledger.charge(max_bytes - 2 * mib, tok), rmm::out_of_memory);
+  CHECK_THROWS_AS(ledger.charge(7 * mib), rmm::out_of_memory);
+  CHECK_THROWS_AS(ledger.charge(capacity * 4), rmm::out_of_memory);
+  CHECK_THROWS_AS(ledger.charge(max_bytes), rmm::out_of_memory);
   CHECK(ledger.get_total_allocated_bytes() == 58 * mib);
 
   // The arena's own state is unchanged too: 4 MiB still fit inside it at no charge.
-  ledger.charge(4 * mib, arena.get());
+  ledger.charge(4 * mib, tok);
   CHECK(ledger.get_total_allocated_bytes() == 58 * mib);
-  ledger.charge(6 * mib, nullptr);
+  ledger.charge(6 * mib);
   CHECK(ledger.get_total_allocated_bytes() == capacity);
 
-  ledger.credit(56 * mib, nullptr);
-  ledger.credit(8 * mib, arena.get());
+  ledger.credit(56 * mib);
+  ledger.credit(8 * mib, tok);
   arena.reset();
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
@@ -356,16 +397,19 @@ TEST_CASE("Bytes inside a reservation are not charged again; overflow is",
   auto arena = ledger.reserve(10 * mib);
   REQUIRE(arena != nullptr);
 
-  ledger.charge(6 * mib, arena.get());
+  auto const tok1 = ledger.token_for(arena.get());
+  ledger.charge(6 * mib, tok1);
   CHECK(ledger.get_total_allocated_bytes() == 10 * mib);
-  ledger.charge(6 * mib, arena.get());  // 2 MiB past the reservation
+  auto const tok2 = ledger.token_for(arena.get());
+  ledger.charge(6 * mib, tok2);  // 2 MiB past the reservation
+  CHECK(tok1 == tok2);
   CHECK(ledger.get_total_allocated_bytes() == 12 * mib);
   CHECK(ledger.get_total_reserved_bytes() == 10 * mib);
 
   // Credits mirror the charges: the overflow goes first, then the reservation's own bytes.
-  ledger.credit(3 * mib, arena.get());
+  ledger.credit(3 * mib, tok1);
   CHECK(ledger.get_total_allocated_bytes() == 10 * mib);
-  ledger.credit(9 * mib, arena.get());
+  ledger.credit(9 * mib, tok2);
   CHECK(ledger.get_total_allocated_bytes() == 10 * mib);
 
   arena.reset();
@@ -381,7 +425,8 @@ TEST_CASE("Growing a reservation over bytes charged past it does not charge them
   REQUIRE(arena != nullptr);
 
   // Two MiB inside the reservation and two past it, already charged.
-  ledger.charge(4 * mib, arena.get());
+  auto const tok = ledger.token_for(arena.get());
+  ledger.charge(4 * mib, tok);
   REQUIRE(ledger.get_total_allocated_bytes() == 4 * mib);
 
   // The grown reservation covers exactly the bytes in use: nothing new is charged.
@@ -390,7 +435,7 @@ TEST_CASE("Growing a reservation over bytes charged past it does not charge them
   CHECK(ledger.get_total_allocated_bytes() == 4 * mib);
   CHECK(ledger.get_total_reserved_bytes() == 4 * mib);
 
-  ledger.credit(4 * mib, arena.get());
+  ledger.credit(4 * mib, tok);
   CHECK(ledger.get_total_allocated_bytes() == 4 * mib);  // the reservation stays counted
 
   arena.reset();
@@ -406,12 +451,13 @@ TEST_CASE("Growing a reservation partly over bytes charged past it charges only 
   REQUIRE(arena != nullptr);
 
   // One MiB past the reservation; growing by two covers it and reserves one new MiB.
-  ledger.charge(3 * mib, arena.get());
+  auto const tok = ledger.token_for(arena.get());
+  ledger.charge(3 * mib, tok);
   REQUIRE(ledger.get_total_allocated_bytes() == 3 * mib);
   REQUIRE(arena->grow_by(2 * mib));
   CHECK(ledger.get_total_allocated_bytes() == 4 * mib);
 
-  ledger.credit(3 * mib, arena.get());
+  ledger.credit(3 * mib, tok);
   arena.reset();
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
@@ -437,26 +483,53 @@ TEST_CASE("grow_by is refused past mem_limit and changes nothing", "[host_reserv
 TEST_CASE("grow_by is refused when charges push the counter past mem_limit",
           "[host_reservation_ledger]")
 {
-  host_reservation_ledger ledger{make_pool(), mem_limit};
-  auto arena = ledger.reserve(20 * mib);
-  REQUIRE(arena != nullptr);
+  SECTION("single arena exceeding mem_limit")
+  {
+    host_reservation_ledger ledger{make_pool(), mem_limit};
+    auto arena = ledger.reserve(20 * mib);
+    REQUIRE(arena != nullptr);
 
-  // Charges are bounded by capacity, raising the counter above mem_limit.
-  ledger.charge(40 * mib, arena.get());
-  REQUIRE(ledger.get_total_allocated_bytes() == 40 * mib);
+    // Charges are bounded by capacity, raising the counter above mem_limit.
+    auto const tok = ledger.token_for(arena.get());
+    ledger.charge(40 * mib, tok);
+    REQUIRE(ledger.get_total_allocated_bytes() == 40 * mib);
 
-  // Even though the overflow bytes are already charged, growing the reservation while the counter
-  // exceeds mem_limit (or past mem_limit itself) is refused.
-  CHECK_FALSE(arena->grow_by(20 * mib));
-  CHECK_FALSE(arena->grow_by(1 * mib));
-  CHECK(arena->grow_by(0));
-  CHECK(static_cast<std::size_t>(arena->size()) == 20 * mib);
-  CHECK(ledger.get_total_reserved_bytes() == 20 * mib);
+    // Even though the overflow bytes are already charged, growing the reservation while the
+    // counter exceeds mem_limit (or past mem_limit itself) is refused.
+    CHECK_FALSE(arena->grow_by(20 * mib));
+    CHECK_FALSE(arena->grow_by(1 * mib));
+    CHECK(arena->grow_by(0));
+    CHECK(static_cast<std::size_t>(arena->size()) == 20 * mib);
+    CHECK(ledger.get_total_reserved_bytes() == 20 * mib);
 
-  ledger.credit(40 * mib, arena.get());
-  CHECK(ledger.get_total_allocated_bytes() == 20 * mib);
-  arena.reset();
-  CHECK(ledger.get_total_allocated_bytes() == 0);
+    ledger.credit(40 * mib, tok);
+    CHECK(ledger.get_total_allocated_bytes() == 20 * mib);
+    arena.reset();
+    CHECK(ledger.get_total_allocated_bytes() == 0);
+  }
+
+  SECTION("refusing zero-increase grow_by prevents laundering overflow above mem_limit")
+  {
+    host_reservation_ledger ledger{make_pool(), mem_limit};
+    auto first  = ledger.reserve(20 * mib);
+    auto second = ledger.reserve(12 * mib);
+    REQUIRE(first != nullptr);
+    REQUIRE(second != nullptr);
+
+    // 5 MiB overflow on `first` pushes counted bytes to 37 MiB > 32 MiB mem_limit.
+    auto const tok = ledger.token_for(first.get());
+    ledger.charge(25 * mib, tok);
+    REQUIRE(ledger.get_total_allocated_bytes() == 37 * mib);
+
+    // Growing `first` by 5 MiB would add 0 to counted bytes right now, but would leave 37 MiB
+    // permanently reserved once `tok` is credited back.
+    CHECK_FALSE(first->grow_by(5 * mib));
+    CHECK(ledger.get_total_reserved_bytes() == 32 * mib);
+
+    ledger.credit(25 * mib, tok);
+    CHECK(ledger.get_total_reserved_bytes() == 32 * mib);
+    CHECK(ledger.get_total_allocated_bytes() == 32 * mib);
+  }
 }
 
 TEST_CASE("shrink_to_fit shrinks the reservation to the bytes charged under it",
@@ -465,7 +538,8 @@ TEST_CASE("shrink_to_fit shrinks the reservation to the bytes charged under it",
   host_reservation_ledger ledger{make_pool(), mem_limit};
   auto arena = ledger.reserve(10 * mib);
   REQUIRE(arena != nullptr);
-  ledger.charge(3 * mib, arena.get());
+  auto const tok = ledger.token_for(arena.get());
+  ledger.charge(3 * mib, tok);
 
   arena->shrink_to_fit();
   CHECK(static_cast<std::size_t>(arena->size()) == 3 * mib);
@@ -473,31 +547,38 @@ TEST_CASE("shrink_to_fit shrinks the reservation to the bytes charged under it",
   CHECK(ledger.get_total_allocated_bytes() == 3 * mib);
 
   // Past the reservation, shrinking does nothing.
-  ledger.charge(2 * mib, arena.get());
+  ledger.charge(2 * mib, tok);
   arena->shrink_to_fit();
   CHECK(static_cast<std::size_t>(arena->size()) == 3 * mib);
   CHECK(ledger.get_total_allocated_bytes() == 5 * mib);
 
-  ledger.credit(5 * mib, arena.get());
+  ledger.credit(5 * mib, tok);
   arena.reset();
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
 
-TEST_CASE("Releasing a reservation in use credits only its unused part",
+TEST_CASE("Releasing a reservation in use credits only its unused part and keeps charge_token live",
           "[host_reservation_ledger]")
 {
   host_reservation_ledger ledger{make_pool(), mem_limit};
   auto arena = ledger.reserve(10 * mib);
   REQUIRE(arena != nullptr);
-  ledger.charge(4 * mib, arena.get());
+  auto const tok = ledger.token_for(arena.get());
+  REQUIRE_FALSE(tok.empty());
+  ledger.charge(4 * mib, tok);
 
   arena.reset();
+  CHECK_FALSE(tok.empty());
   CHECK(ledger.get_total_reserved_bytes() == 0);
   CHECK(ledger.get_active_reservation_count() == 0);
   CHECK(ledger.get_total_allocated_bytes() == 4 * mib);
 
-  // With the arena gone, its bytes come back without it.
-  ledger.credit(4 * mib, nullptr);
+  // Charging more against a token whose arena was destroyed counts every byte against capacity.
+  ledger.charge(3 * mib, tok);
+  CHECK(ledger.get_total_allocated_bytes() == 7 * mib);
+
+  // With the arena gone, its token still credits back all bytes charged under it.
+  ledger.credit(7 * mib, tok);
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
 
@@ -507,49 +588,74 @@ TEST_CASE("Releasing a reservation with bytes past it keeps them all counted",
   host_reservation_ledger ledger{make_pool(), mem_limit};
   auto arena = ledger.reserve(2 * mib);
   REQUIRE(arena != nullptr);
-  ledger.charge(5 * mib, arena.get());
+  auto const tok = ledger.token_for(arena.get());
+  ledger.charge(5 * mib, tok);
   REQUIRE(ledger.get_total_allocated_bytes() == 5 * mib);
 
   arena.reset();
   CHECK(ledger.get_total_allocated_bytes() == 5 * mib);
-  ledger.credit(5 * mib, nullptr);
+  ledger.credit(5 * mib, tok);
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
 
-TEST_CASE("charge rejects arenas from elsewhere", "[host_reservation_ledger]")
+TEST_CASE("token_for and charge reject arenas and tokens from elsewhere",
+          "[host_reservation_ledger]")
 {
   auto pool = make_pool();
   host_reservation_ledger ledger{pool, mem_limit};
   host_reservation_ledger other{pool, mem_limit};
   auto other_arena = other.reserve(1 * mib);
   REQUIRE(other_arena != nullptr);
+  auto const other_tok = other.token_for(other_arena.get());
+  REQUIRE_FALSE(other_tok.empty());
   foreign_arena foreign;
 
-  CHECK_THROWS_AS(ledger.charge(1 * mib, other_arena.get()), cucascade::logic_error);
-  CHECK_THROWS_AS(ledger.charge(1 * mib, &foreign), cucascade::logic_error);
+  CHECK(ledger.token_for(nullptr).empty());
+  CHECK_THROWS_AS(ledger.token_for(other_arena.get()), cucascade::logic_error);
+  CHECK_THROWS_AS(ledger.token_for(&foreign), cucascade::logic_error);
+  CHECK_THROWS_AS(ledger.charge(1 * mib, other_tok), cucascade::logic_error);
+  CHECK_THROWS_AS(ledger.charge(0, other_tok), cucascade::logic_error);
   CHECK(ledger.get_total_allocated_bytes() == 0);
   CHECK(other.get_total_allocated_bytes() == 1 * mib);
 }
 
-TEST_CASE("Available memory drops when a contiguous pool allocation is made",
+TEST_CASE("Available memory uses exact pool allocated_bytes and reflects optimistic bound",
           "[host_reservation_ledger]")
 {
   auto pool = make_pool();
   host_reservation_ledger ledger{pool, mem_limit};
-  ledger.charge(4 * mib, nullptr);
+  ledger.charge(4 * mib);
   REQUIRE(ledger.get_available_memory() == 60 * mib);
 
-  // The contiguous allocation is not counted, but available memory sees the pool's use.
+  // Sync contiguous allocation updates pool.allocated_bytes() exactly without driver rounding.
   void* contiguous = pool.allocate_sync(16 * mib, pool_alignment);
   CHECK(ledger.get_total_allocated_bytes() == 4 * mib);
-  CHECK(ledger.get_available_memory() <= 48 * mib);
+  CHECK(ledger.get_available_memory() == 48 * mib);
+
+  // Stream-ordered allocation updates pool.allocated_bytes() immediately upon enqueue.
+  {
+    rmm::cuda_stream const stream{rmm::cuda_stream::flags::non_blocking};
+    void* stream_alloc = pool.allocate(stream, 8 * mib, pool_alignment);
+    CHECK(ledger.get_available_memory() == 40 * mib);
+    pool.deallocate(stream, stream_alloc, 8 * mib, pool_alignment);
+    CHECK(ledger.get_available_memory() == 48 * mib);
+    stream.synchronize();
+  }
 
   pool.deallocate_sync(contiguous, 16 * mib, pool_alignment);
   CHECK(ledger.get_available_memory() == 60 * mib);
-  ledger.credit(4 * mib, nullptr);
+  ledger.credit(4 * mib);
+
+  // Unmaterialized reservations and contiguous pool allocations combine via max (optimistic bound).
+  auto arena       = ledger.reserve(30 * mib);
+  void* thirty_mib = pool.allocate_sync(30 * mib, pool_alignment);
+  CHECK(ledger.get_available_memory() == 34 * mib);
+  pool.deallocate_sync(thirty_mib, 30 * mib, pool_alignment);
+  arena.reset();
+  CHECK(ledger.get_available_memory() == capacity);
 }
 
-TEST_CASE("The channel is posted after every credit and idles when the ledger is empty",
+TEST_CASE("The channel is posted iff counted bytes decrease and idles when the ledger is empty",
           "[host_reservation_ledger]")
 {
   auto channel = std::make_shared<notification_channel>();
@@ -559,28 +665,45 @@ TEST_CASE("The channel is posted after every credit and idles when the ledger is
   // With nothing reserved or charged, no notifier is active on the channel.
   CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::IDLE);
 
-  ledger.charge(1 * mib, nullptr);
-  ledger.credit(1 * mib, nullptr);
+  // A size-0 arena keeps the channel non-IDLE while live, then idles without posting NOTIFIED.
+  auto empty_arena = ledger.reserve(0);
+  REQUIRE(empty_arena != nullptr);
+  auto empty_waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  auto empty_wait = cucascade::test::run_detached([empty_waiter] { return empty_waiter->wait(); });
+  CHECK(cucascade::test::stays_blocked(empty_wait));
+  empty_arena.reset();
+  REQUIRE(cucascade::test::becomes_ready(empty_wait));
+  CHECK(empty_wait.get() == notification_channel::wait_status::IDLE);
+
+  // Unreserved zero-byte credit does not post; non-zero credit posts NOTIFIED and then idles.
+  ledger.charge(1 * mib);
+  auto zero_credit_waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  ledger.credit(0);
+  expect_blocks_until_notified(
+    channel, std::move(zero_credit_waiter), [&] { ledger.credit(1 * mib); });
   CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::NOTIFIED);
   CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::IDLE);
 
   auto arena = ledger.reserve(4 * mib);
   REQUIRE(arena != nullptr);
-  ledger.charge(2 * mib, arena.get());
+  auto const tok = ledger.token_for(arena.get());
+  ledger.charge(3 * mib, tok);
 
-  // shrink_to_fit posts when it releases unused bytes, and stays silent when nothing is freed.
-  expect_blocks_until_notified(channel,
-                               std::make_shared<notification_channel::scoped_waiter>(*channel),
-                               [&] { arena->shrink_to_fit(); });
-  CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::NOTIFIED);
-
-  auto noop_shrink_waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  arena->shrink_to_fit();
+  // Crediting bytes absorbed inside a live reservation does not lower counted bytes and stays
+  // silent.
+  auto absorbed_waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  ledger.credit(1 * mib, tok);  // 2 MiB charged <= 4 MiB reserved
   expect_blocks_until_notified(
-    channel, std::move(noop_shrink_waiter), [&] { ledger.credit(2 * mib, arena.get()); });
+    channel, std::move(absorbed_waiter), [&] { arena->shrink_to_fit(); });
   CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::NOTIFIED);
 
-  arena.reset();
+  // No-op shrink_to_fit and releasing an arena whose reservation is fully covered by charges stay
+  // silent, while keeping the channel non-IDLE until those charged bytes are credited.
+  auto full_release_waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  arena->shrink_to_fit();
+  arena.reset();  // 2 MiB reserved == 2 MiB charged -> unused_bytes() == 0
+  expect_blocks_until_notified(
+    channel, std::move(full_release_waiter), [&] { ledger.credit(2 * mib, tok); });
   CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::NOTIFIED);
   CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::IDLE);
 }
@@ -615,17 +738,28 @@ TEST_CASE("A receiver woken by a credit can call back into the ledger", "[host_r
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
 
-TEST_CASE("credit, shrink_to_fit, arena destruction and refused reserve do not allocate",
-          "[host_reservation_ledger]")
+TEST_CASE(
+  "token_for, charge, credit, shrink_to_fit, arena destruction and refused reserve do not "
+  "allocate",
+  "[host_reservation_ledger]")
 {
   auto ledger_channel  = std::make_shared<notification_channel>();
   auto release_channel = std::make_shared<notification_channel>();
   host_reservation_ledger ledger{make_pool(), mem_limit, ledger_channel};
 
+  // Cold idle-to-active charge and return-to-idle credit on a channel-backed ledger do not allocate
+  // on the heap.
+  {
+    scoped_allocation_counter counter;
+    counter.fail_from(1);
+    ledger.charge(4 * mib);
+    ledger.credit(4 * mib);
+    CHECK(counter.count() == 0);
+  }
+  REQUIRE(ledger.get_total_allocated_bytes() == 0);
+
   auto arena = ledger.reserve(8 * mib, release_channel->get_notifier());
   REQUIRE(arena != nullptr);
-  ledger.charge(4 * mib, arena.get());
-  ledger.charge(2 * mib, nullptr);
   auto rest = ledger.reserve(22 * mib);
   REQUIRE(rest != nullptr);
 
@@ -633,13 +767,18 @@ TEST_CASE("credit, shrink_to_fit, arena destruction and refused reserve do not a
   std::unique_ptr<reserved_arena> refused;
   {
     scoped_allocation_counter counter;
+    auto const tok_from_arena = ledger.token_for(arena.get());
+    auto const tok_second     = ledger.token_for(arena.get());
+    ledger.charge(2 * mib, tok_second);
+    ledger.charge(2 * mib, tok_from_arena);
+    ledger.charge(2 * mib);
     refused = ledger.reserve(3 * mib);
     arena->shrink_to_fit();
     arena->shrink_to_fit();  // no-op path
-    ledger.credit(2 * mib, arena.get());
+    ledger.credit(2 * mib, tok_second);
     arena.reset();
-    ledger.credit(2 * mib, nullptr);
-    ledger.credit(2 * mib, nullptr);
+    ledger.credit(2 * mib, tok_from_arena);
+    ledger.credit(2 * mib);
     rest.reset();
     allocations = counter.count();
   }
@@ -702,9 +841,11 @@ TEST_CASE("A failed allocation in reserve or reserve_upto leaves the ledger unch
     CHECK(wait_bounded(release_channel, release_waiter) == notification_channel::wait_status::IDLE);
 
     if (has_existing) {
-      // Wake the detached waiter cleanly without shutting down the channel by crediting 0 bytes.
-      expect_blocks_until_notified(
-        ledger_channel, ledger_waiter, [&] { ledger.credit(0, nullptr); });
+      // Confirm `anchor` kept the channel non-IDLE across the failed reserve.
+      expect_blocks_until_notified(ledger_channel, ledger_waiter, [&] {
+        ledger.charge(1);
+        ledger.credit(1);
+      });
     } else {
       CHECK(wait_bounded(ledger_channel, ledger_waiter) == notification_channel::wait_status::IDLE);
     }
@@ -716,6 +857,203 @@ TEST_CASE("A failed allocation in reserve or reserve_upto leaves the ledger unch
   CHECK(ledger.get_active_reservation_count() == base_count + 1);
 }
 
+TEST_CASE("Concurrent credit and non-notifying idle transition never drop NOTIFIED before IDLE",
+          "[host_reservation_ledger]")
+{
+  auto channel = std::make_shared<notification_channel>();
+  host_reservation_ledger ledger{make_pool(), mem_limit, channel};
+  constexpr int n_iterations = 500;
+  auto const deadline        = std::chrono::steady_clock::now() + wait_timeout;
+
+  for (int i = 0; i < n_iterations; ++i) {
+    REQUIRE(std::chrono::steady_clock::now() <= deadline);
+    auto empty_arena = ledger.reserve(0);
+    REQUIRE(empty_arena != nullptr);
+    ledger.charge(mem_limit);
+
+    auto waiter     = std::make_shared<notification_channel::scoped_waiter>(*channel);
+    auto first_wait = cucascade::test::run_detached([waiter] { return waiter->wait(); });
+
+    auto sync_point = std::make_shared<std::barrier<>>(2);
+    auto crediter   = cucascade::test::run_detached([ledger, sync_point]() mutable {
+      sync_point->arrive_and_wait();
+      ledger.credit(mem_limit);
+    });
+    sync_point->arrive_and_wait();
+    empty_arena.reset();
+    if (!cucascade::test::becomes_ready(crediter)) {
+      channel->shutdown();
+      FAIL("crediter timed out in concurrent credit/idle test");
+    }
+    crediter.get();
+
+    if (!cucascade::test::becomes_ready(first_wait)) {
+      channel->shutdown();
+      FAIL("existing waiter timed out waiting for NOTIFIED");
+    }
+    REQUIRE(first_wait.get() == notification_channel::wait_status::NOTIFIED);
+
+    // Without any intervening reserve() or charge(), the active notifier must have retired so
+    // both the existing waiter and a freshly created waiter immediately observe IDLE.
+    REQUIRE(wait_bounded(channel, waiter) == notification_channel::wait_status::IDLE);
+    auto fresh_waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+    REQUIRE(wait_bounded(channel, fresh_waiter) == notification_channel::wait_status::IDLE);
+  }
+
+  CHECK(ledger.get_total_allocated_bytes() == 0);
+  CHECK(ledger.get_active_reservation_count() == 0);
+}
+
+#ifdef NDEBUG
+TEST_CASE("In release builds, foreign tokens are ignored and over-credits clamp with error logs",
+          "[host_reservation_ledger]")
+{
+  auto pool    = make_pool();
+  auto channel = std::make_shared<notification_channel>();
+  host_reservation_ledger ledger{pool, mem_limit, channel};
+  host_reservation_ledger other{pool, mem_limit};
+
+  auto error_records = std::make_shared<std::atomic<std::size_t>>(0);
+  auto sink = cucascade::log::make_sink([ledger, error_records](cucascade::log::record const& rec) {
+    // Querying the ledger inside write() catches any regression that logs while holding _mutex.
+    (void)ledger.get_total_allocated_bytes();
+    if (rec.lvl == cucascade::log::level::error && !rec.message.empty()) {
+      error_records->fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  cucascade::test::scoped_sink const installed{sink, cucascade::log::level::error};
+
+  auto credit_bounded = [&](std::size_t bytes, host_reservation_ledger::charge_token tok = {}) {
+    auto fut = cucascade::test::run_detached(
+      [ledger, bytes, tok = std::move(tok)]() mutable { ledger.credit(bytes, tok); });
+    if (!cucascade::test::becomes_ready(fut)) {
+      channel->shutdown();
+      std::fputs(
+        "host_reservation_ledger release credit test: credit() timed out (possible deadlock)\n",
+        stderr);
+      std::_Exit(EXIT_FAILURE);
+    }
+    fut.get();
+  };
+
+  auto live_arena = ledger.reserve(10 * mib);
+  REQUIRE(live_arena != nullptr);
+  ledger.charge(6 * mib);  // 6 MiB unreserved + 10 MiB reserved = 16 MiB counted
+
+  auto other_arena = other.reserve(4 * mib);
+  REQUIRE(other_arena != nullptr);
+  auto const other_tok = other.token_for(other_arena.get());
+  other.charge(4 * mib, other_tok);
+
+  // 1. Foreign charge_token is a no-op on `ledger` (does not touch unreserved bytes or post).
+  auto waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  credit_bounded(4 * mib, other_tok);
+  CHECK(ledger.get_total_allocated_bytes() == 16 * mib);
+  CHECK(ledger.get_total_reserved_bytes() == 10 * mib);
+  CHECK(other.get_total_allocated_bytes() == 4 * mib);
+
+  // 2. Unreserved over-credit clamps to the 6 MiB unreserved charge without eating into live_arena
+  //    or wrapping std::size_t.
+  expect_blocks_until_notified(channel, waiter, [&] { credit_bounded(9 * mib); });
+  CHECK(ledger.get_total_allocated_bytes() == 10 * mib);
+  CHECK(ledger.get_total_reserved_bytes() == 10 * mib);
+  CHECK_THROWS_AS(ledger.charge(capacity), rmm::out_of_memory);
+
+  // 3. Token over-credit clamps to the token's charged bytes both while the arena is live and
+  //    after it is destroyed.
+  auto const live_tok = ledger.token_for(live_arena.get());
+  ledger.charge(12 * mib, live_tok);  // 2 MiB overflow -> 12 MiB counted
+  credit_bounded(20 * mib, live_tok);
+  CHECK(ledger.get_total_allocated_bytes() == 10 * mib);
+  CHECK(ledger.get_total_reserved_bytes() == 10 * mib);
+
+  ledger.charge(3 * mib, live_tok);
+  live_arena.reset();
+  REQUIRE(ledger.get_total_allocated_bytes() == 3 * mib);
+  credit_bounded(8 * mib, live_tok);
+  CHECK(ledger.get_total_allocated_bytes() == 0);
+  CHECK(ledger.get_total_reserved_bytes() == 0);
+
+  // 4. All diagnostic paths in credit() format on the stack with zero heap allocations.
+  host_reservation_ledger no_channel_ledger{pool, mem_limit};
+  auto zero_alloc_arena = no_channel_ledger.reserve(2 * mib);
+  REQUIRE(zero_alloc_arena != nullptr);
+  auto const zero_alloc_tok = no_channel_ledger.token_for(zero_alloc_arena.get());
+  no_channel_ledger.charge(1 * mib, zero_alloc_tok);
+  no_channel_ledger.charge(1 * mib);
+  std::size_t diagnostic_allocs = 0;
+  {
+    scoped_allocation_counter counter;
+    counter.fail_from(1);
+    no_channel_ledger.credit(4 * mib, other_tok);       // foreign-token diagnostic
+    no_channel_ledger.credit(2 * mib);                  // unreserved over-credit diagnostic
+    no_channel_ledger.credit(2 * mib, zero_alloc_tok);  // token over-credit diagnostic
+    diagnostic_allocs = counter.count();
+  }
+  CHECK(diagnostic_allocs == 0);
+  zero_alloc_arena.reset();
+  CHECK(no_channel_ledger.get_total_allocated_bytes() == 0);
+
+#if CUCASCADE_MIN_LOG_LEVEL <= 4
+  CHECK(error_records->load(std::memory_order_relaxed) == 7);
+#else
+  CHECK(error_records->load(std::memory_order_relaxed) == 0);
+#endif
+
+  other.credit(4 * mib, other_tok);
+  other_arena.reset();
+}
+#endif
+
+TEST_CASE("Concurrent credit via charge_token racing arena destruction leaves the counter at 0",
+          "[host_reservation_ledger]")
+{
+  auto channel = std::make_shared<notification_channel>();
+  host_reservation_ledger ledger{make_pool(), mem_limit, channel};
+  constexpr int n_pairs      = 4;
+  constexpr int n_iterations = 1500;
+  auto const deadline        = std::chrono::steady_clock::now() + wait_timeout;
+
+  std::vector<std::future<void>> pair_tasks;
+  pair_tasks.reserve(n_pairs);
+  for (int p = 0; p < n_pairs; ++p) {
+    pair_tasks.push_back(std::async(std::launch::async, [&, p] {
+      for (int i = 0; i < n_iterations; ++i) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          throw std::runtime_error{"arena/credit race worker timed out"};
+        }
+        std::size_t const res_bytes = static_cast<std::size_t>((p + i) % 3 + 1) * mib;
+        auto arena                  = ledger.reserve_upto(res_bytes);
+        auto const tok1             = ledger.token_for(arena.get());
+        auto const tok2             = ledger.token_for(arena.get());
+        ledger.charge(mib, tok1);
+        ledger.charge(2 * mib, tok2);
+
+        auto sync_point = std::make_shared<std::barrier<>>(2);
+        auto crediter = std::async(std::launch::async, [ledger, tok1, tok2, sync_point]() mutable {
+          sync_point->arrive_and_wait();
+          ledger.credit(mib, tok1);
+          ledger.credit(2 * mib, tok2);
+        });
+
+        sync_point->arrive_and_wait();
+        if (i % 3 == 0) { arena->shrink_to_fit(); }
+        arena.reset();
+        crediter.get();
+      }
+    }));
+  }
+
+  join_workers_or_exit(
+    pair_tasks, deadline, "host_reservation_ledger arena/credit race test: a worker is stuck\n");
+
+  CHECK(ledger.get_total_allocated_bytes() == 0);
+  CHECK(ledger.get_total_reserved_bytes() == 0);
+  CHECK(ledger.get_active_reservation_count() == 0);
+  auto waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::IDLE);
+}
+
 TEST_CASE("Concurrent reserve, charge and credit leave the counter at 0",
           "[host_reservation_ledger]")
 {
@@ -725,51 +1063,34 @@ TEST_CASE("Concurrent reserve, charge and credit leave the counter at 0",
   constexpr int n_iterations = 2000;
   auto const deadline        = std::chrono::steady_clock::now() + wait_timeout;
 
-  auto aborted = std::make_shared<std::atomic<bool>>(false);
   std::vector<std::future<void>> workers;
   workers.reserve(n_threads);
-  auto const await_workers = cucascade::utils::on_scope_exit([&]() noexcept {
-    aborted->store(true, std::memory_order_release);
-    cucascade::test::await_detached_workers(
-      std::span{workers},
-      deadline + wait_timeout,
-      "host_reservation_ledger concurrency test: a worker is stuck\n");
-  });
-
   for (int t = 0; t < n_threads; ++t) {
-    workers.push_back(cucascade::test::run_detached([ledger, aborted, deadline, t]() mutable {
+    workers.push_back(std::async(std::launch::async, [&, t] {
       for (int i = 0; i < n_iterations; ++i) {
-        if (aborted->load(std::memory_order_acquire)) { return; }
         if (std::chrono::steady_clock::now() > deadline) {
           throw std::runtime_error{"the worker did not finish in time"};
         }
         std::size_t const bytes = static_cast<std::size_t>((t + i) % 3 + 1) * mib;
         auto arena              = (i % 2 == 0) ? ledger.reserve(bytes) : ledger.reserve_upto(bytes);
-        ledger.charge(bytes / 2, arena.get());
-        ledger.charge(bytes, arena.get());  // past the reservation when the arena is short
-        ledger.charge(mib, nullptr);
+        auto const tok          = ledger.token_for(arena.get());
+        ledger.charge(bytes / 2, tok);
+        ledger.charge(bytes, tok);  // past the reservation when the arena is short
+        ledger.charge(mib);
         if (arena != nullptr && i % 3 == 0) { arena->grow_by(mib); }
         if (arena != nullptr && i % 5 == 0) { arena->shrink_to_fit(); }
-        ledger.credit(mib, nullptr);
-        ledger.credit(bytes / 2, arena.get());
+        ledger.credit(mib);
+        ledger.credit(bytes / 2, tok);
         if (i % 4 == 0) {
-          // Release the reservation first; the rest is credited without it.
+          // Release the reservation first; the remaining charge is credited through `tok`.
           arena.reset();
-          ledger.credit(bytes, nullptr);
-        } else {
-          ledger.credit(bytes, arena.get());
         }
+        ledger.credit(bytes, tok);
       }
     }));
   }
-  // A worker stuck on the ledger's mutex can never be joined, so stop the process rather than hang.
-  cucascade::test::await_detached_workers(
-    std::span{workers},
-    deadline + wait_timeout,
-    "host_reservation_ledger concurrency test: a worker is stuck\n");
-  for (auto& worker : workers) {
-    CHECK_NOTHROW(worker.get());
-  }
+  join_workers_or_exit(
+    workers, deadline, "host_reservation_ledger concurrency test: a worker is stuck\n");
 
   CHECK(ledger.get_total_allocated_bytes() == 0);
   CHECK(ledger.get_total_reserved_bytes() == 0);
@@ -829,14 +1150,16 @@ TEST_CASE("Slab allocate_blocks rounds to whole blocks and charges reserved and 
   host_reservation_ledger ledger{pool, mem_limit, channel};
   pinned_host_slab_resource slab{pool, block_size, {.blocks_per_chunk = 8, .ledger = ledger}};
 
-  // Zero bytes under an arena or without one charges nothing, does not allocate, and stays IDLE.
+  // Zero bytes under an arena or without one charges nothing, does not allocate, and leaves the
+  // counter unchanged.
   auto arena = ledger.reserve(3 * block_size);
   REQUIRE(arena != nullptr);
+  auto const token = ledger.token_for(arena.get());
   {
     scoped_allocation_counter counter;
     counter.fail_from(1);
     auto empty_unreserved = slab.allocate_blocks(0);
-    auto empty_reserved   = slab.allocate_blocks(0, arena.get());
+    auto empty_reserved   = slab.allocate_blocks(0, token);
     CHECK(empty_unreserved.empty());
     CHECK(empty_reserved.empty());
     CHECK(counter.count() == 0);
@@ -853,16 +1176,16 @@ TEST_CASE("Slab allocate_blocks rounds to whole blocks and charges reserved and 
 
   // Reserved allocation: 2 blocks (rounded from 4097) fit inside the 3-block reservation (0 extra);
   // a second allocation of 3 blocks overflows by 2 blocks and charges only the 2-block overflow.
-  auto inside = slab.allocate_blocks(block_size + 1, arena.get());
+  auto inside = slab.allocate_blocks(block_size + 1, token);
   CHECK(inside.size() == 2);
   CHECK(ledger.get_total_allocated_bytes() == 3 * block_size);
 
-  auto overflow = slab.allocate_blocks(2 * block_size + 1, arena.get());
+  auto overflow = slab.allocate_blocks(2 * block_size + 1, token);
   CHECK(overflow.size() == 3);
   CHECK(ledger.get_total_allocated_bytes() == 5 * block_size);
 
   // Move-assigning over a non-empty allocation returns and credits its blocks first.
-  overflow = slab.allocate_blocks(block_size, nullptr);
+  overflow = slab.allocate_blocks(block_size);
   CHECK(ledger.get_total_allocated_bytes() == 4 * block_size);
 
   inside   = {};
@@ -873,7 +1196,7 @@ TEST_CASE("Slab allocate_blocks rounds to whole blocks and charges reserved and 
   CHECK(ledger.get_total_allocated_bytes() == 0);
 }
 
-TEST_CASE("Slab allocate_blocks rejects wrong-wiring arenas with logic_error",
+TEST_CASE("Slab allocate_blocks rejects tokens from incompatible ledgers with logic_error",
           "[host_reservation_ledger]")
 {
   auto pool   = make_pool();
@@ -886,15 +1209,15 @@ TEST_CASE("Slab allocate_blocks rejects wrong-wiring arenas with logic_error",
   auto other_arena = other.reserve(4096);
   REQUIRE(own_arena != nullptr);
   REQUIRE(other_arena != nullptr);
-  foreign_arena foreign;
 
   constexpr auto max_bytes = std::numeric_limits<std::size_t>::max();
   for (std::size_t bytes : {std::size_t{0}, std::size_t{4096}, max_bytes}) {
     INFO("bytes = " << bytes);
-    CHECK_THROWS_AS((void)unwired.allocate_blocks(bytes, own_arena.get()), cucascade::logic_error);
-    CHECK_THROWS_AS((void)unwired.allocate_blocks(bytes, &foreign), cucascade::logic_error);
-    CHECK_THROWS_AS((void)wired.allocate_blocks(bytes, other_arena.get()), cucascade::logic_error);
-    CHECK_THROWS_AS((void)wired.allocate_blocks(bytes, &foreign), cucascade::logic_error);
+    CHECK_THROWS_AS((void)unwired.allocate_blocks(bytes, ledger.token_for(own_arena.get())),
+                    cucascade::logic_error);
+
+    CHECK_THROWS_AS((void)wired.allocate_blocks(bytes, other.token_for(other_arena.get())),
+                    cucascade::logic_error);
   }
 
   CHECK(wired.allocated_blocks() == 0);
@@ -921,8 +1244,9 @@ TEST_CASE("Slab allocations outlive their reservation and keep slab, ledger and 
     REQUIRE(arena != nullptr);
 
     std::size_t const alloc_blocks = overflow ? 6 : 3;
-    auto first                     = slab.allocate_blocks(2 * block_size, arena.get());
-    auto second = slab.allocate_blocks((alloc_blocks - 2) * block_size, arena.get());
+    auto first = slab.allocate_blocks(2 * block_size, ledger.token_for(arena.get()));
+    auto second =
+      slab.allocate_blocks((alloc_blocks - 2) * block_size, ledger.token_for(arena.get()));
     CHECK(ledger.get_total_allocated_bytes() ==
           std::max<std::size_t>(4, alloc_blocks) * block_size);
 
@@ -956,7 +1280,7 @@ TEST_CASE("Slab allocations outlive their reservation and keep slab, ledger and 
       pinned_host_slab_resource slab{pool, block_size, {.blocks_per_chunk = 4, .ledger = ledger}};
       auto arena = ledger.reserve(2 * block_size);
       REQUIRE(arena != nullptr);
-      lone_owner = slab.allocate_blocks(block_size, arena.get());
+      lone_owner = slab.allocate_blocks(block_size, ledger.token_for(arena.get()));
       arena.reset();
     }
     REQUIRE(lone_owner.size() == 1);
@@ -966,12 +1290,41 @@ TEST_CASE("Slab allocations outlive their reservation and keep slab, ledger and 
   }
 }
 
+TEST_CASE("Slabs charge new allocations in full after the original arena is released",
+          "[host_reservation_ledger]")
+{
+  constexpr std::size_t block_size = 4096;
+  auto pool                        = make_pool();
+  host_reservation_ledger ledger{pool, mem_limit};
+  pinned_host_slab_resource slab{pool, block_size, {.blocks_per_chunk = 4, .ledger = ledger}};
+  auto arena = ledger.reserve(4 * block_size);
+  REQUIRE(arena != nullptr);
+  auto const token = ledger.token_for(arena.get());
+  auto first       = slab.allocate_blocks(block_size, token);
+  arena.reset();
+  CHECK(ledger.get_total_allocated_bytes() == block_size);
+  auto unreserved = slab.allocate_blocks(block_size);
+  auto second     = slab.allocate_blocks(block_size + 1, token);
+  CHECK(ledger.get_total_allocated_bytes() == 4 * block_size);
+  CHECK(ledger.get_total_reserved_bytes() == 0);
+
+  auto a = first.release_blocks();
+  auto b = second.release_blocks();
+  std::array const mixed{b[1], a[0]};
+  slab.return_blocks(mixed, token);
+  CHECK(ledger.get_total_allocated_bytes() == 2 * block_size);
+  slab.return_blocks(std::span{b}.first(1), token);
+  CHECK(ledger.get_total_allocated_bytes() == block_size);
+  unreserved = {};
+  CHECK(ledger.get_total_allocated_bytes() == 0);
+}
+
 TEST_CASE("return_blocks credits live or released reservations without allocating",
           "[host_reservation_ledger]")
 {
   constexpr std::size_t block_size = 4096;
 
-  SECTION("detached blocks returned under a live arena or with nullptr after arena release")
+  SECTION("the same token credits detached blocks before and after arena release")
   {
     bool const owned_returns_first = GENERATE(true, false);
     auto pool                      = make_pool();
@@ -980,18 +1333,18 @@ TEST_CASE("return_blocks credits live or released reservations without allocatin
 
     auto arena = ledger.reserve(4 * block_size);
     REQUIRE(arena != nullptr);
+    auto const token = ledger.token_for(arena.get());
 
     // Allocate 6 blocks across 2 chunks (2 blocks past the 4-block reservation): keep 2 owned and
     // detach 4 so both return paths interact on the same reservation.
-    auto owned                  = slab.allocate_blocks(2 * block_size, arena.get());
-    auto to_detach              = slab.allocate_blocks(4 * block_size, arena.get());
+    auto owned                  = slab.allocate_blocks(2 * block_size, token);
+    auto to_detach              = slab.allocate_blocks(4 * block_size, token);
     auto detached               = to_detach.release_blocks();
     std::size_t next_unreturned = 0;
     auto const return_remaining = cucascade::utils::on_scope_exit([&]() noexcept {
       if (next_unreturned < detached.size()) {
         slab.return_blocks(
-          std::span{detached.data() + next_unreturned, detached.size() - next_unreturned},
-          arena.get());
+          std::span{detached.data() + next_unreturned, detached.size() - next_unreturned}, token);
       }
     });
     REQUIRE(detached.size() == 4);
@@ -999,13 +1352,13 @@ TEST_CASE("return_blocks credits live or released reservations without allocatin
     CHECK(ledger.get_total_allocated_bytes() == 6 * block_size);
 
     // Return 1 detached block while the arena is still alive -> lowers overflow from 2 to 1 block.
-    slab.return_blocks(std::span{detached.data(), 1}, arena.get());
+    slab.return_blocks(std::span{detached.data(), 1}, token);
     next_unreturned = 1;
     CHECK(ledger.get_total_allocated_bytes() == 5 * block_size);
 
     // Return 2 more detached blocks while the arena is still alive -> drops inside the 4-block
     // reservation, so counted bytes clamp at the 4-block reservation size.
-    slab.return_blocks(std::span{detached.data() + 1, 2}, arena.get());
+    slab.return_blocks(std::span{detached.data() + 1, 2}, token);
     next_unreturned = 3;
     CHECK(ledger.get_total_allocated_bytes() == 4 * block_size);
 
@@ -1021,10 +1374,10 @@ TEST_CASE("return_blocks credits live or released reservations without allocatin
     if (owned_returns_first) {
       owned = {};
       CHECK(ledger.get_total_allocated_bytes() == block_size);
-      slab.return_blocks(std::span{detached.data() + 3, 1}, nullptr);
+      slab.return_blocks(std::span{detached.data() + 3, 1}, token);
       next_unreturned = 4;
     } else {
-      slab.return_blocks(std::span{detached.data() + 3, 1}, nullptr);
+      slab.return_blocks(std::span{detached.data() + 3, 1}, token);
       next_unreturned = 4;
       CHECK(ledger.get_total_allocated_bytes() == 2 * block_size);
       owned = {};
@@ -1034,7 +1387,8 @@ TEST_CASE("return_blocks credits live or released reservations without allocatin
   }
 
 #ifdef NDEBUG
-  SECTION("in release builds, a wrong-ledger or foreign arena in return_blocks credits all bytes")
+  SECTION(
+    "in release builds a wrong-ledger token returns the blocks without crediting either ledger")
   {
     auto pool   = make_pool();
     auto ledger = host_reservation_ledger{pool, mem_limit};
@@ -1043,17 +1397,17 @@ TEST_CASE("return_blocks credits live or released reservations without allocatin
 
     auto other_arena = other.reserve(2 * block_size);
     REQUIRE(other_arena != nullptr);
-    foreign_arena foreign;
 
     auto batch   = slab.allocate_blocks(2 * block_size);
     auto handles = batch.release_blocks();
     REQUIRE(handles.size() == 2);
     CHECK(ledger.get_total_allocated_bytes() == 2 * block_size);
 
-    slab.return_blocks(std::span{handles.data(), 1}, other_arena.get());
-    CHECK(ledger.get_total_allocated_bytes() == block_size);
+    slab.return_blocks(handles, other.token_for(other_arena.get()));
+    CHECK(slab.allocated_blocks() == 0);
+    CHECK(ledger.get_total_allocated_bytes() == 2 * block_size);
 
-    slab.return_blocks(std::span{handles.data() + 1, 1}, &foreign);
+    ledger.credit(2 * block_size);  // Repair the deliberately invalid return.
     CHECK(ledger.get_total_allocated_bytes() == 0);
     CHECK(other.get_total_allocated_bytes() == 2 * block_size);
   }
@@ -1072,13 +1426,13 @@ TEST_CASE("return_blocks credits live or released reservations without allocatin
 
     auto arena = ledger.reserve(2 * block_size);
     REQUIRE(arena != nullptr);
+    auto const token = ledger.token_for(arena.get());
 
     std::optional<pinned_host_slab_resource::allocation> owned_a{
-      slab->allocate_blocks(block_size, arena.get())};
-    std::optional<pinned_host_slab_resource::allocation> owned_b{
-      slab->allocate_blocks(block_size, nullptr)};
+      slab->allocate_blocks(block_size, token)};
+    std::optional<pinned_host_slab_resource::allocation> owned_b{slab->allocate_blocks(block_size)};
     std::optional<pinned_host_slab_resource::allocation> to_detach{
-      slab->allocate_blocks(2 * block_size, arena.get())};
+      slab->allocate_blocks(2 * block_size, token)};
     std::vector<pinned_host_slab_resource::block_handle> handles;
 
     std::size_t alloc_count = 0;
@@ -1087,11 +1441,11 @@ TEST_CASE("return_blocks credits live or released reservations without allocatin
       counter.fail_from(1);
 
       handles = to_detach->release_blocks();
-      slab->return_blocks(std::span{handles.data(), 1}, arena.get());
-      slab->return_blocks(std::span<pinned_host_slab_resource::block_handle const>{}, arena.get());
+      slab->return_blocks(std::span{handles.data(), 1}, token);
+      slab->return_blocks(std::span<pinned_host_slab_resource::block_handle const>{}, token);
       arena->shrink_to_fit();
       arena.reset();
-      slab->return_blocks(std::span{handles.data() + 1, 1}, nullptr);
+      slab->return_blocks(std::span{handles.data() + 1, 1}, token);
 
       auto moved_ctor = std::move(*owned_a);
       *owned_b        = std::move(moved_ctor);
@@ -1125,17 +1479,18 @@ TEST_CASE(
 
     auto arena = ledger.reserve(8 * block_size);
     REQUIRE(arena != nullptr);
+    auto const token = ledger.token_for(arena.get());
 
     // Pre-charge 52 blocks on the ledger directly so 60 of 64 blocks of capacity are counted
     // (well past small_lim = 16 blocks), while the slab still has 0 chunks grown.
-    ledger.charge(52 * block_size, nullptr);
+    ledger.charge(52 * block_size);
     REQUIRE(ledger.get_total_allocated_bytes() == 60 * block_size);
     REQUIRE(slab.total_blocks() == 0);
 
     // Under the 8-block arena, 13 blocks overflow by 5 > 4 remaining blocks of capacity -> throws
     // rmm::out_of_memory before growing any chunk in the slab or pool.
-    CHECK_THROWS_AS((void)slab.allocate_blocks(13 * block_size, arena.get()), rmm::out_of_memory);
-    CHECK_THROWS_AS((void)slab.allocate_blocks(5 * block_size, nullptr), rmm::out_of_memory);
+    CHECK_THROWS_AS((void)slab.allocate_blocks(13 * block_size, token), rmm::out_of_memory);
+    CHECK_THROWS_AS((void)slab.allocate_blocks(5 * block_size), rmm::out_of_memory);
     CHECK(slab.total_blocks() == 0);
     CHECK(slab.allocated_blocks() == 0);
     CHECK(slab.peak_allocated_blocks() == 0);
@@ -1143,13 +1498,13 @@ TEST_CASE(
     CHECK(ledger.get_total_allocated_bytes() == 60 * block_size);
 
     // The arena's own state is unchanged: 8 blocks inside it + 4 overflow blocks fit in capacity.
-    auto fits = slab.allocate_blocks(12 * block_size, arena.get());
+    auto fits = slab.allocate_blocks(12 * block_size, token);
     CHECK(fits.size() == 12);
     CHECK(ledger.get_total_allocated_bytes() == small_cap);
 
     fits = {};
     CHECK(ledger.get_total_allocated_bytes() == 60 * block_size);
-    ledger.credit(52 * block_size, nullptr);
+    ledger.credit(52 * block_size);
     arena.reset();
     CHECK(ledger.get_total_allocated_bytes() == 0);
   }
@@ -1185,7 +1540,8 @@ TEST_CASE(
     auto const baseline_counted = ledger.get_total_allocated_bytes();
     auto waiter                 = std::make_shared<notification_channel::scoped_waiter>(*channel);
 
-    CHECK_THROWS_AS((void)slab.allocate_blocks(8 * block_size, arena.get()), rmm::out_of_memory);
+    CHECK_THROWS_AS((void)slab.allocate_blocks(8 * block_size, ledger.token_for(arena.get())),
+                    rmm::out_of_memory);
 
     CHECK(slab.total_blocks() == 4);
     CHECK(slab.free_blocks() == 4);
@@ -1200,7 +1556,7 @@ TEST_CASE(
 
     // If an arena was used, its 2-block reservation is still intact and uncharged.
     if (use_arena) {
-      auto ok = slab.allocate_blocks(2 * block_size, arena.get());
+      auto ok = slab.allocate_blocks(2 * block_size, ledger.token_for(arena.get()));
       CHECK(ok.size() == 2);
       CHECK(ledger.get_total_allocated_bytes() == baseline_counted);
     }
@@ -1269,7 +1625,7 @@ TEST_CASE(
         scoped_allocation_counter counter;
         counter.fail_from(n);
         try {
-          result.emplace(slab.allocate_blocks(12 * block_size, arena.get()));
+          result.emplace(slab.allocate_blocks(12 * block_size, ledger.token_for(arena.get())));
         } catch (std::bad_alloc const&) {
           injected = true;
         }
@@ -1293,7 +1649,7 @@ TEST_CASE(
       CHECK(ledger.get_total_allocated_bytes() == baseline_counted);
 
       if (slab.total_blocks() > 0) {
-        // Chunk 0 already grew, so charge_state ran and rolled back via credit_state.
+        // Chunk 0 already grew, so the ledger charge was rolled back via credit.
         CHECK(wait_bounded(channel, waiter) == notification_channel::wait_status::NOTIFIED);
         ++notified_rollbacks;
         if (!use_arena) {
@@ -1327,9 +1683,10 @@ TEST_CASE(
   {
     auto arena = ledger.reserve(2 * block_size);
     REQUIRE(arena != nullptr);
+    auto const token = ledger.token_for(arena.get());
 
     // 2 blocks inside the reservation and 2 blocks past it, already charged.
-    auto alloc = slab.allocate_blocks(4 * block_size, arena.get());
+    auto alloc = slab.allocate_blocks(4 * block_size, token);
     REQUIRE(alloc.size() == 4);
     REQUIRE(ledger.get_total_allocated_bytes() == 4 * block_size);
 
@@ -1350,9 +1707,10 @@ TEST_CASE(
   {
     auto arena = ledger.reserve(2 * block_size);
     REQUIRE(arena != nullptr);
+    auto const token = ledger.token_for(arena.get());
 
     // 1 block past the reservation; growing by 2 blocks covers it and adds 1 newly reserved block.
-    auto alloc = slab.allocate_blocks(3 * block_size, arena.get());
+    auto alloc = slab.allocate_blocks(3 * block_size, token);
     REQUIRE(alloc.size() == 3);
     REQUIRE(ledger.get_total_allocated_bytes() == 3 * block_size);
 
@@ -1369,7 +1727,7 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("Returning slab blocks posts to the notification channel and allows callbacks",
+TEST_CASE("Slab returns notify only when counted bytes decrease and allow callbacks",
           "[host_reservation_ledger]")
 {
   bool const detach_handles        = GENERATE(false, true);
@@ -1379,21 +1737,19 @@ TEST_CASE("Returning slab blocks posts to the notification channel and allows ca
   host_reservation_ledger ledger{pool, 8 * block_size, channel};
   pinned_host_slab_resource slab{pool, block_size, {.blocks_per_chunk = 8, .ledger = ledger}};
 
-  // Returning blocks inside a live reservation still posts a notification.
+  // A return covered by a live reservation does not decrease the counter or wake a waiter.
   auto arena = ledger.reserve(4 * block_size);
   REQUIRE(arena != nullptr);
-  auto inside = slab.allocate_blocks(2 * block_size, arena.get());
+  auto const token = ledger.token_for(arena.get());
+  auto inside      = slab.allocate_blocks(2 * block_size, token);
+  auto absorbed    = std::make_shared<notification_channel::scoped_waiter>(*channel);
   if (detach_handles) {
     auto handles = inside.release_blocks();
-    expect_blocks_until_notified(channel,
-                                 std::make_shared<notification_channel::scoped_waiter>(*channel),
-                                 [&] { slab.return_blocks(handles, arena.get()); });
+    slab.return_blocks(handles, token);
   } else {
-    expect_blocks_until_notified(channel,
-                                 std::make_shared<notification_channel::scoped_waiter>(*channel),
-                                 [&] { inside = {}; });
+    inside = {};
   }
-  arena.reset();
+  expect_blocks_until_notified(channel, absorbed, [&] { arena.reset(); });
 
   // Hold all 8 blocks unreserved so ledger.reserve(2 * block_size) is refused until blocks return.
   auto blocking_alloc        = slab.allocate_blocks(8 * block_size);
@@ -1401,7 +1757,7 @@ TEST_CASE("Returning slab blocks posts to the notification channel and allows ca
                                               : std::vector<pinned_host_slab_resource::block_handle>{};
   auto const return_blocking = cucascade::utils::on_scope_exit([&]() noexcept {
     if (!blocking_handles.empty()) {
-      slab.return_blocks(blocking_handles, nullptr);
+      slab.return_blocks(blocking_handles);
       blocking_handles.clear();
     }
   });
@@ -1412,7 +1768,7 @@ TEST_CASE("Returning slab blocks posts to the notification channel and allows ca
   CHECK(cucascade::test::stays_blocked(receiver));
 
   if (detach_handles) {
-    slab.return_blocks(blocking_handles, nullptr);
+    slab.return_blocks(blocking_handles);
     blocking_handles.clear();
   } else {
     blocking_alloc = {};
@@ -1445,13 +1801,14 @@ TEST_CASE("Two slabs on one pool share one ledger and scripted sequences end at 
   // 2 small blocks (8 KiB) + 1 large block (16 KiB) = 24 KiB fit inside the 32 KiB reservation.
   auto arena = ledger.reserve(8 * small_block);
   REQUIRE(arena != nullptr);
+  auto const token = ledger.token_for(arena.get());
 
-  auto s1 = small_slab.allocate_blocks(small_block + 1, arena.get());  // 2 small blocks = 8 KiB
-  auto l1 = large_slab.allocate_blocks(large_block, arena.get());      // 1 large block  = 16 KiB
+  auto s1 = small_slab.allocate_blocks(small_block + 1, token);  // 2 small blocks = 8 KiB
+  auto l1 = large_slab.allocate_blocks(large_block, token);      // 1 large block  = 16 KiB
   CHECK(ledger.get_total_allocated_bytes() == 8 * small_block);
 
   // Another large block (16 KiB) brings arena allocations to 40 KiB -> 8 KiB overflow -> 40 KiB.
-  auto l2 = large_slab.allocate_blocks(large_block, arena.get());
+  auto l2 = large_slab.allocate_blocks(large_block, token);
   CHECK(ledger.get_total_allocated_bytes() == 10 * small_block);
   REQUIRE(large_slab.total_blocks() == 2);
 
@@ -1470,7 +1827,7 @@ TEST_CASE("Two slabs on one pool share one ledger and scripted sequences end at 
 
   // Scripted unwind across detached handles, shrink_to_fit, move-assignment, and post-arena return.
   auto l2_handles = l2.release_blocks();
-  large_slab.return_blocks(l2_handles, arena.get());  // drops from 40 KiB back to 32 KiB reserved
+  large_slab.return_blocks(l2_handles, token);  // drops from 40 KiB back to 32 KiB reserved
   CHECK(ledger.get_total_allocated_bytes() == 60 * small_block);
 
   arena->shrink_to_fit();  // shrinks 32 KiB reservation down to 24 KiB (s1 + l1)
@@ -1539,8 +1896,9 @@ TEST_CASE("Concurrent reserve, allocate_blocks and return_blocks across slabs en
           auto const bs     = slab.block_size();
           auto const res_sz = static_cast<std::size_t>((t + i) % 3 + 1) * bs;
           auto arena        = (i % 2 == 0) ? ledger.reserve(res_sz) : ledger.reserve_upto(res_sz);
-          auto owned        = slab.allocate_blocks(bs, arena.get());
-          auto second       = slab.allocate_blocks(2 * bs, arena.get());
+          auto const token  = ledger.token_for(arena.get());
+          auto owned        = slab.allocate_blocks(bs, token);
+          auto second       = slab.allocate_blocks(2 * bs, token);
           auto unreserved   = slab.allocate_blocks(bs);
 
           if (arena != nullptr && (i % 3 == 0)) { (void)arena->grow_by(bs); }
@@ -1548,12 +1906,8 @@ TEST_CASE("Concurrent reserve, allocate_blocks and return_blocks across slabs en
 
           if (i % 2 == 0) {
             auto handles = second.release_blocks();
-            if (i % 4 == 0) {
-              arena.reset();
-              slab.return_blocks(handles, nullptr);
-            } else {
-              slab.return_blocks(handles, arena.get());
-            }
+            if (i % 4 == 0) { arena.reset(); }
+            slab.return_blocks(handles, token);
           } else if (i % 3 == 0) {
             arena.reset();
           }

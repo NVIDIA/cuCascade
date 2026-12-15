@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cucascade/cuda/stream.hpp>
 #include <cucascade/exec/invocable.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -25,22 +26,14 @@
 
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/text/byte_range_info.hpp>
-#include <cudf/version_config.hpp>
-
-#if CUDF_VERSION_MAJOR < 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR < 10)
-#include <rmm/cuda_stream_view.hpp>
-#endif
 
 #include <exception>
 #include <span>
 
 namespace cucascade::io {
 
-#if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 10)
+/// Stream type of the `cudf::io::datasource` device-read overrides.
 using cudf_stream_type = ::cuda::stream_ref;
-#else
-using cudf_stream_type = rmm::cuda_stream_view;
-#endif
 
 // ---------------------------------------------------------------------------
 // datasource

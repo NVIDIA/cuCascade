@@ -22,17 +22,17 @@
 #endif
 
 // Verify pinned_host_slab_resource.hpp is self-contained for options, allocations, and opaque
-// reserved_arena* forwarding without pulling CUDA headers.
+// charge_token forwarding without pulling CUDA headers.
 namespace {
 [[maybe_unused]] void verify_slab_header_self_contained(
   cucascade::memory::pinned_host_slab_resource& slab,
   cucascade::memory::host_reservation_ledger const& ledger,
-  cucascade::memory::reserved_arena* arena)
+  cucascade::memory::host_reservation_ledger::charge_token const& token)
 {
   cucascade::memory::pinned_host_slab_options opts{.ledger = ledger};
-  auto owned   = slab.allocate_blocks(4096, arena);
+  auto owned   = slab.allocate_blocks(4096, token);
   auto handles = owned.release_blocks();
-  slab.return_blocks(handles, arena);
+  slab.return_blocks(handles, token);
   (void)opts;
 }
 }  // namespace

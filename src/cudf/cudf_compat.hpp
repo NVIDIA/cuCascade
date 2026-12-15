@@ -21,19 +21,14 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/null_mask.hpp>
-#include <cudf/version_config.hpp>
 
-#define CUCASCADE_CUDF_NEW_NULL_MASK \
-  (CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12))
-
-#if CUCASCADE_CUDF_NEW_NULL_MASK
-#include <cuda/buffer>
-#include <cuda/memory_resource>
-#include <cuda/std/execution>
-#endif
 #include <rmm/aligned.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/buffer>
+#include <cuda/memory_resource>
+#include <cuda/std/execution>
 
 #include <cstddef>
 #include <type_traits>
@@ -42,26 +37,16 @@
 /**
  * @brief Compatibility helpers for cuDF owning column buffers.
  *
- * cudf 26.12 changed null masks from `rmm::device_buffer` to
- * `cuda::device_buffer<cudf::bitmask_type>`. `CUCASCADE_CUDF_NEW_NULL_MASK` is
- * set from `CUDF_VERSION_MAJOR` and `CUDF_VERSION_MINOR` and selects the
- * matching type.
- *
- * Column data buffers are detected independently because their migration to
- * `cuda::device_buffer<std::byte>` followed the null-mask migration.
+ * Null masks are `cuda::device_buffer<cudf::bitmask_type>`. Column data buffers moved
+ * from `rmm::device_buffer` to `cuda::device_buffer<std::byte>` after cudf 26.12, so
+ * their type is detected from the installed cuDF.
  *
  * TODO(https://github.com/rapidsai/build-planning/issues/321): retire these helpers
- * once all supported cuDF versions use CUDA buffers for both data and null masks.
+ * once all supported cuDF versions use CUDA buffers for column data.
  */
 namespace cucascade::cudf_compat {
-#if CUCASCADE_CUDF_NEW_NULL_MASK
-using null_mask_buffer       = ::cuda::device_buffer<cudf::bitmask_type>;
-using null_mask_size_element = cudf::bitmask_type;
-#else
-using null_mask_buffer       = rmm::device_buffer;
-using null_mask_size_element = std::byte;
-#endif
-/// Owning data buffer selected by the installed cuDF, including pre-migration nightlies.
+using null_mask_buffer = ::cuda::device_buffer<cudf::bitmask_type>;
+/// Owning column data buffer of the installed cuDF.
 using data_buffer = typename decltype(cudf::column::contents::data)::element_type;
 
 /** @brief Allocate column data in bytes, preserving RMM's alignment guarantee. */
@@ -72,9 +57,7 @@ template <typename Buffer = data_buffer>
 {
   if constexpr (std::is_same_v<Buffer, rmm::device_buffer>) {
     return Buffer(bytes, stream, mr);
-  }
-#if CUCASCADE_CUDF_NEW_NULL_MASK
-  else {
+  } else {
     return Buffer(
       stream,
       mr,
@@ -82,7 +65,6 @@ template <typename Buffer = data_buffer>
       ::cuda::no_init,
       ::cuda::std::execution::prop{::cuda::allocation_alignment, rmm::CUDA_ALLOCATION_ALIGNMENT});
   }
-#endif
 }
 
 /** @brief Transfer character-buffer ownership without copying the allocation. */
@@ -96,9 +78,9 @@ template <typename Buffer>
   }
 }
 
-/** @brief Return the null-mask allocation size in bytes across cudf buffer types. */
+/** @brief Return the null-mask allocation size in bytes. */
 [[nodiscard]] inline std::size_t get_null_mask_size_bytes(null_mask_buffer const& mask) noexcept
 {
-  return mask.size() * sizeof(null_mask_size_element);
+  return mask.size() * sizeof(cudf::bitmask_type);
 }
 }  // namespace cucascade::cudf_compat

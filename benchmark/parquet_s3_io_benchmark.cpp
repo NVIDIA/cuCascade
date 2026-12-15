@@ -35,6 +35,8 @@
 // (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
 // AWS_DEFAULT_REGION, AWS_ENDPOINT_URL).
 
+#include "parquet_metadata_compat.hpp"
+
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/rest/authorizer.hpp>
@@ -408,8 +410,9 @@ int main(int argc, char** argv)
     }
 
     cudf::io::parquet::experimental::hybrid_scan_reader scanner{
-      cudf::host_span<uint8_t const>{footer_buf.data(), footer_buf.size()}, scan_opts};
-    auto file_metadata = scanner.parquet_metadata();
+      {footer_buf.data(), footer_buf.size()}, scan_opts};
+    auto const metadata_holder = scanner.parquet_metadata();
+    auto const& file_metadata  = cucascade::bench::file_metadata(metadata_holder);
 
     std::vector<cudf::size_type> selected_row_groups;
     if (num_rows == 0) {

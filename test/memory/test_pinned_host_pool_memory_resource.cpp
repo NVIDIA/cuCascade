@@ -1036,7 +1036,7 @@ namespace {
 
 [[nodiscard]] int require_multi_device()
 {
-  auto const device_count = visible_device_count();
+  auto const device_count = cucascade::test::cuda_device_count();
   if (device_count < 2) {
     CUCASCADE_SKIP_MISSING_HARDWARE("needs at least two GPUs, found " << device_count);
   }
