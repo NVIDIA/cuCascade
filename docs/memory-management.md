@@ -33,6 +33,12 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Guarantees](#guarantees)
   - [Use as cudf's Pinned Provider](#use-as-cudfs-pinned-provider)
   - [Benchmark](#benchmark)
+- [Host Reservation Ledger](#host-reservation-ledger)
+  - [What a Reservation Promises](#what-a-reservation-promises)
+  - [The Counter](#the-counter)
+  - [Reserving](#reserving)
+  - [Charging and Crediting](#charging-and-crediting)
+  - [Notification](#notification)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -610,6 +616,65 @@ Performance is reported, not enforced. The baselines below were taken from a raw
 
 ---
 
+## Host Reservation Ledger
+
+**File**: `include/cucascade/memory/host_reservation_ledger.hpp`
+
+`host_reservation_ledger` is per-pool admission-control accounting for block bytes taken from a `pinned_host_pool_memory_resource`. It does not allocate blocks, own block allocations, or set physical memory aside; it retains a handle to the backing pool for authoritative capacity, resource identity, lifetime, and `allocated_bytes()` observation. It is part of the cudf-free core and is not yet used by `memory_space`.
+
+| Constructor parameter | Type | Rule |
+|---|---|---|
+| `pool` | `pinned_host_pool_memory_resource` | The pool whose block bytes are accounted for. Its `max_pool_bytes()` is the ledger's capacity, and `ledger.pool()` returns a `const&` to this handle. |
+| `mem_limit` | `std::size_t` | From 1 to the capacity; otherwise `cucascade::logic_error`. Bounds reservations. |
+| `channel` | `std::shared_ptr<notification_channel>` | Optional. Posted to whenever counted bytes decrease (see [Notification](#notification)). |
+
+The ledger is a copyable handle: copies share one counter. Every arena and non-empty `charge_token` retains the shared ledger state, so the ledger outlives its arenas and tokens, and the ledger holds a copy of the pool handle. Reserving, charging, crediting and reading the counters are thread-safe across copies or on a single handle that is not concurrently moved from, assigned to or destroyed.
+
+### What a Reservation Promises
+
+A reservation is admission control only. It bounds how much block memory callers may claim; it sets no memory aside. A block allocation made under a reservation can still throw `rmm::out_of_memory` when the pool is physically full. Contiguous pool allocations (for example cudf's pinned requests) are outside the accounting; only the pool's own limit bounds them.
+
+### The Counter
+
+The ledger keeps one byte counter: the sizes of the live reservations plus the block bytes charged outside them. It does not count free blocks cached by a slab, chunk slack or contiguous pool allocations. It counts exact bytes and never rounds; callers that hand out whole blocks round before they charge (so multiple slabs with different block sizes may share one per-pool ledger).
+
+| Getter | Returns |
+|---|---|
+| `pool()` | `pinned_host_pool_memory_resource const&` (`noexcept`) |
+| `get_total_reserved_bytes()` | The sum of the sizes of the live reservations (`noexcept`) |
+| `get_active_reservation_count()` | The number of live arenas, size-0 arenas included (`noexcept`) |
+| `get_total_allocated_bytes()` | The counter (`noexcept`) |
+| `get_available_memory()` | `capacity - max(counter, pool().allocated_bytes())` (`noexcept`, clamped at 0) |
+
+There are no peak getters. Contiguous allocations update `pool().allocated_bytes()` immediately (without querying CUDA or lagging behind stream execution). They reduce reported availability when `pool().allocated_bytes()` exceeds the ledger's counted bytes. Because outstanding reservations and pool allocations can overlap (combined via `max` rather than summed), reported availability is an **optimistic estimate of headroom** (for example, a 30 MiB reservation with nothing drawn yet plus a 30 MiB contiguous allocation in a 64 MiB pool reports 34 MiB available). `reserve` and `reserve_upto` check only the counter.
+
+### Reserving
+
+- `reserve(bytes, on_release = nullptr)` returns a `reserved_arena` of `bytes` if they fit under `mem_limit` now (`reserved_arena::size()` saturates at `INT64_MAX` if `bytes` exceeds it), null if they do not, and throws `cucascade::logic_error` if `bytes` alone is above `mem_limit`. Zero bytes gives a size-0 arena.
+- `reserve_upto(bytes, on_release = nullptr)` reserves the smaller of `bytes` and `max(mem_limit - counter, 0)` (0 when charges have raised the counter to or above `mem_limit`, with `reserved_arena::size()` saturating at `INT64_MAX` if the granted size exceeds it). It never returns null and never throws for size; the arena may have size 0.
+- Size-0 arenas count as active reservations. `on_release` is an `event_notifier` posted once when the arena is destroyed, after the ledger has released the reservation. A refused reservation does not post it.
+- Arenas implement `reserved_arena`. `grow_by(0)` is a no-op returning `true`; a non-zero `grow_by` is admitted against `mem_limit`: both the grown reservation and the resulting counter must stay within `mem_limit` (so non-zero `grow_by` is refused while temporary overflow charges keep the counter above `mem_limit`, even when `increase == 0`, preventing temporary overflow from being laundered into permanent reservations exceeding `mem_limit`). `shrink_to_fit` shrinks the arena down to the bytes charged under it, or leaves its size unchanged when charged bytes already meet or exceed the reservation.
+
+### Charging and Crediting
+
+`token_for`, `charge` and `credit` account for bytes handed out and given back through a lightweight, copyable `noexcept` `host_reservation_ledger::charge_token` handle. Default-constructed `charge_token{}` represents unreserved accounting (`empty() == true`); a non-empty token retains the shared allocation state of one reservation (and its owning ledger) without heap allocation on copy, successful charge, or credit. While the arena is live with size `S` and `A` bytes charged under it, its state adds `max(S, A)` to the counter.
+
+- `token_for(arena)` (`[[nodiscard]]`) validates `arena` (`nullptr` returns `charge_token{}`; an arena not from this ledger throws `cucascade::logic_error`) and returns its `charge_token`.
+- `charge(bytes, token = {})` charges `bytes` against `token` (or as unreserved bytes when `token` is empty), throwing `cucascade::logic_error` if `token` is non-empty and from another ledger. A successful `charge` does not allocate on the heap.
+- With a live reservation, bytes that fit inside the reservation are not charged again; only the overflow past it is. Without one (or if a token's `reserved_arena` was already destroyed), every byte is charged.
+- Charges are bounded by the capacity, not by `mem_limit`. A charge that would pass it throws `rmm::out_of_memory` and changes nothing.
+- A reservation need not outlive the bytes charged under it. Releasing the `reserved_arena` credits only its unused part and sets the state's reserved size to 0; bytes still charged stay counted on the state until credited back via `credit(bytes, token)`. Because `credit` takes a `charge_token` rather than `reserved_arena*`, crediting on one thread while another thread destroys the `reserved_arena` is race-free.
+- `credit(bytes, token = {})` is `noexcept`:
+  - Passing a `charge_token` created by another ledger triggers `assert` in debug builds, and in release builds leaves this ledger untouched (no subtraction, no channel post) and logs an error outside the ledger lock.
+  - Crediting more bytes than are charged on `token` (or more unreserved bytes than are charged when `token.empty()`) triggers `assert` in debug builds, and in release builds clamps the credit to the charged amount (never wrapping `std::size_t` or eating into live reservations) and logs an error outside the ledger lock.
+- `grow_by` over bytes already charged past the reservation charges nothing extra for them, provided the counter is within `mem_limit`.
+
+### Notification
+
+Whenever a lowering operation actually decreases the counter (`credit` when counted bytes drop, releasing a reservation with unused bytes, and `shrink_to_fit` when it releases unused bytes), the ledger posts to its channel after releasing its lock, so a receiver woken by it may call back into the ledger. Credits absorbed inside a live reservation, zero-byte credits, and releases with no unused bytes do not lower the counter and do not post. While at least one reservation is live (including size-0 arenas) or the counter is non-zero, the ledger keeps an active `event_notifier` on the channel; once both reach 0 (and any in-flight `post()` started before the idle transition finishes), no notifier remains active so `notification_channel::scoped_waiter::wait()` returns `IDLE`.
+
+---
+
 ## Disk Memory Management
 
 **File**: `include/cucascade/memory/disk_access_limiter.hpp`
@@ -679,8 +744,8 @@ tier allocator (GPU/HOST/DISK)              memory_space::make_reservation()
          | reservation released                       |
          | -> arena destructor                        |
          | -> notify_on_exit::~notify_on_exit()       |
-         | -> event_notifier::post()                  |
-         | -> notification_channel::notify()          |
+         | -> event_notifier::post_and_release()      |
+         | -> notification_channel::notify_and_release()
          |                                  --------> | every waiter wakes up
          |                                            | retries reservation request
 ```
@@ -690,10 +755,10 @@ of each candidate space; it returns `nullptr` when the strategy yields no candid
 candidate shuts down.
 
 Key types:
-- `notification_channel` -- shared channel with mutex/CV; `notify()` wakes every waiter, `shutdown()` stops the channel
+- `notification_channel` -- shared channel with mutex/CV; wakes every waiter on notification, idle transition, or `shutdown()`
 - `notification_channel::scoped_waiter` -- a blocking caller's handle: create it before checking for memory, then call `wait()` after each failed check
-- `event_notifier` -- lightweight handle whose `post()` calls `notify()` on the channel; it counts as an active notifier until destroyed
-- `notify_on_exit` -- RAII wrapper that calls the notifier's `post()` in its destructor
+- `event_notifier` -- move-only RAII registration keeping a channel non-`IDLE` while engaged; supports `post()`, coalesced `post_and_release()`, and no-post `reset()`
+- `notify_on_exit` -- non-copyable, non-movable RAII guard that calls `event_notifier::post_and_release()` in its destructor
 - `wait_status` -- `IDLE` (no outstanding reservation can notify), `NOTIFIED` (reservation freed), `SHUTDOWN` (system stopping)
 
 ---
@@ -736,6 +801,7 @@ auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::
 | `include/cucascade/memory/fixed_size_host_memory_resource.hpp` | Block-based pinned host allocator |
 | `include/cucascade/memory/pinned_host_pool_memory_resource.hpp` | The HostNuma pinned pool handle |
 | `include/cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp` | Shared state behind the pinned host pool handle |
+| `include/cucascade/memory/host_reservation_ledger.hpp` | Admission-control accounting for block bytes over a pinned host pool |
 | `include/cucascade/memory/disk_access_limiter.hpp` | Disk tier reservation tracker |
 | `include/cucascade/memory/notification_channel.hpp` | Cross-reservation signaling |
 | `include/cucascade/memory/stream_pool.hpp` | `exclusive_stream_pool` with RAII borrowing |
