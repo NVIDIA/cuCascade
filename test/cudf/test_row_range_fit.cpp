@@ -520,7 +520,11 @@ TEST_CASE("validate_request", "[row_range_fit]")
   }
   SECTION("unsupported source types")
   {
-    for (auto type : {cudf::type_id::LIST, cudf::type_id::STRUCT, cudf::type_id::DICTIONARY32}) {
+    for (auto type : {cudf::type_id::EMPTY,
+                      cudf::type_id::LIST,
+                      cudf::type_id::STRUCT,
+                      cudf::type_id::DICTIONARY32}) {
+      CAPTURE(static_cast<int>(type));
       types[0]       = static_cast<std::int32_t>(type);
       dst[0].type_id = types[0];
       CHECK_THROWS_AS(validate_request(request, dst, types, 100), row_range_unsupported_error);

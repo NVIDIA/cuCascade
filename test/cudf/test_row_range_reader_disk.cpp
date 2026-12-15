@@ -1269,6 +1269,72 @@ TEST_CASE("disk row-range reader reads an all-null STRING column without an offs
   }
 }
 
+TEST_CASE("disk row-range reader refuses an EMPTY column", "[row_range_reader_disk]")
+{
+  constexpr std::size_t num_rows = 4;
+
+  disk_source src;
+  src.num_rows = num_rows;
+  src.columns.push_back(make_fixed_column(cudf::type_id::INT32, 4, num_rows, false, 11));
+  // Host truth of the EMPTY column: its type and nothing else.
+  src.columns.emplace_back();
+  REQUIRE(src.columns[1].type == cudf::type_id::EMPTY);
+
+  std::vector<std::unique_ptr<cudf::column>> cudf_columns;
+  cudf_columns.push_back(to_cudf_column(src.columns[0], num_rows));
+  // An EMPTY column has neither a data buffer nor a null mask; all its rows are null.
+  cudf_columns.push_back(std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::EMPTY},
+    static_cast<cudf::size_type>(num_rows),
+    cudf_compat::make_data_buffer(0, shared_stream(), rmm::mr::get_current_device_resource_ref()),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, shared_stream()),
+    static_cast<cudf::size_type>(num_rows)));
+  shared_stream().sync();
+
+  // The column spills like any other; only the row-range read refuses it.
+  representation_converter_registry registry;
+  register_builtin_converters(registry);
+  auto gpu_rep = std::make_unique<gpu_table_representation>(
+    std::make_unique<cudf::table>(std::move(cudf_columns)), *shared_gpu_space(), shared_stream());
+  src.rep = registry.convert<disk_data_representation>(
+    *gpu_rep, shared_disk_space().get(), shared_stream());
+  shared_stream().sync();
+  REQUIRE(src.rep->get_disk_table().columns.at(1).type_id ==
+          static_cast<std::int32_t>(cudf::type_id::EMPTY));
+
+  slot_spec empty_spec;
+  empty_spec.data_bytes = 64;
+  empty_spec.mask_words = 2;
+
+  SECTION("alone")
+  {
+    const std::vector<std::size_t> columns{1};
+    std::vector<slot> slots;
+    slots.push_back(make_slot(src.columns[1], empty_spec));
+    REQUIRE_THROWS_AS(read_rows(src, columns, slots, 0, num_rows), row_range_unsupported_error);
+  }
+
+  SECTION("next to a supported column, which is not written")
+  {
+    const std::vector<std::size_t> columns{0, 1};
+    std::vector<slot> slots;
+    slots.push_back(make_roomy_slot(src.columns[0], 0, num_rows));
+    slots.push_back(make_slot(src.columns[1], empty_spec));
+    REQUIRE_THROWS_AS(read_rows(src, columns, slots, 0, num_rows), row_range_unsupported_error);
+    shared_stream().sync();
+    check_slot(src.columns[0], slots[0], 0, 0, 0, 0);
+  }
+
+  SECTION("the supported column of the same file still reads")
+  {
+    const std::vector<std::size_t> columns{0};
+    std::vector<slot> slots;
+    slots.push_back(make_roomy_slot(src.columns[0], 0, num_rows));
+    const auto result = read_rows(src, columns, slots, 0, num_rows);
+    check_read(src, columns, slots, result, 0, num_rows);
+  }
+}
+
 TEST_CASE("disk row-range reader refuses offsets that do not fit 4-byte destination offsets",
           "[row_range_reader_disk]")
 {

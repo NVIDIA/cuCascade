@@ -16,6 +16,7 @@
  */
 
 #include "cudf/row_range_detail.hpp"
+#include "utils/column_buffer.hpp"
 #include "utils/cudf_test_utils.hpp"
 #include "utils/mixed_table.hpp"
 
@@ -34,7 +35,9 @@
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/numa_region_pinned_host_allocator.hpp>
 
+#include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -958,6 +961,56 @@ TEST_CASE("host row-range reader: empty source", "[row_range_reader_host]")
   REQUIRE(result.source_exhausted);
   verify_read(src.columns[kInt32], fixed, 0, 0, 0, 0);
   verify_read(src.columns[kString32Nulls], str, 0, 0, 0, 0);
+}
+
+TEST_CASE("host row-range reader: an EMPTY column is unsupported", "[row_range_reader_host]")
+{
+  auto stream                    = shared_stream();
+  constexpr cudf::size_type rows = 4;
+  std::vector<std::unique_ptr<cudf::column>> cudf_columns;
+  cudf_columns.push_back(
+    cudf::test::fixed_width_column_wrapper<std::int32_t>{1, 2, 3, 4}.release());
+  // An EMPTY column has neither a data buffer nor a null mask; all its rows are null.
+  cudf_columns.push_back(std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::EMPTY},
+    rows,
+    cudf_compat::make_data_buffer(0, stream, rmm::mr::get_current_device_resource_ref()),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+    rows));
+  CUCASCADE_CUDA_TRY(cudaDeviceSynchronize());
+  gpu_table_representation gpu(
+    std::make_unique<cudf::table>(std::move(cudf_columns)), *shared_gpu_space(), stream);
+  // The column converts like any other; only the row-range read refuses it.
+  representation_converter_registry registry;
+  register_builtin_converters(registry);
+  auto host = registry.convert<host_data_representation>(gpu, shared_host_space().get(), stream);
+  stream.sync();
+
+  const auto& src    = source();
+  auto fixed         = make_roomy_dst(src.columns[kInt32], 4, true);
+  auto empty         = make_roomy_dst(src.columns[kInt32], 4, true);
+  empty.dest.type_id = static_cast<std::int32_t>(cudf::type_id::EMPTY);
+  row_range_request request;
+  request.max_rows = 4;
+
+  SECTION("alone")
+  {
+    const std::size_t columns[] = {1};
+    request.columns             = columns;
+    std::vector<column_destination> dests{empty.dest};
+    REQUIRE_THROWS_AS(detail::read_rows_host(*host, request, dests, stream, nullptr, nullptr),
+                      row_range_unsupported_error);
+  }
+
+  SECTION("next to a supported column, which is not written")
+  {
+    const std::size_t columns[] = {0, 1};
+    request.columns             = columns;
+    std::vector<column_destination> dests{fixed.dest, empty.dest};
+    REQUIRE_THROWS_AS(detail::read_rows_host(*host, request, dests, stream, nullptr, nullptr),
+                      row_range_unsupported_error);
+    verify_read(src.columns[kInt32], fixed, 0, 0, 0, 0);
+  }
 }
 
 namespace {

@@ -176,8 +176,10 @@ void validate_request(const row_range_request& request,
   for (std::size_t i = 0; i < dst.size(); ++i) {
     const auto column = "row-range read: requested column " + std::to_string(i);
     const auto type   = static_cast<cudf::type_id>(source_type_ids[i]);
-    if (type == cudf::type_id::LIST || type == cudf::type_id::STRUCT ||
-        type == cudf::type_id::DICTIONARY32) {
+    // EMPTY is refused here too: it has no element width, and cudf's type dispatch, which the
+    // readers use on every type that passes, throws an exception of its own for it.
+    if (type == cudf::type_id::EMPTY || type == cudf::type_id::LIST ||
+        type == cudf::type_id::STRUCT || type == cudf::type_id::DICTIONARY32) {
       throw row_range_unsupported_error(column + " has an unsupported type (id " +
                                         std::to_string(source_type_ids[i]) + ")");
     }

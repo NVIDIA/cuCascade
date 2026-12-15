@@ -693,6 +693,13 @@ TEST_CASE("read_rows_gpu refuses unsupported requests", "[row_range_reader_gpu]"
   table_columns.push_back(cudf::test::fixed_width_column_wrapper<std::int32_t>{1, 2, 3}.release());
   table_columns.push_back(
     cudf::test::lists_column_wrapper<std::int32_t>{{1, 2}, {3}, {4, 5, 6}}.release());
+  // An EMPTY column: three null rows without a data buffer or a null mask.
+  table_columns.push_back(std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::EMPTY},
+    3,
+    cudf_compat::make_data_buffer(0, default_stream(), rmm::mr::get_current_device_resource_ref()),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+    3));
   default_stream().sync();
   gpu_table_representation source(
     std::make_unique<cudf::table>(std::move(table_columns)), *space, default_stream());
@@ -704,6 +711,23 @@ TEST_CASE("read_rows_gpu refuses unsupported requests", "[row_range_reader_gpu]"
     const std::vector<std::size_t> columns{1};
     std::vector<column_destination> dst{buffers.slot(cudf::type_id::LIST)};
     REQUIRE_THROWS_AS(read(source, columns, 0, 3, dst), row_range_unsupported_error);
+  }
+
+  SECTION("an EMPTY column is unsupported")
+  {
+    const std::vector<std::size_t> columns{2};
+    std::vector<column_destination> dst{buffers.slot(cudf::type_id::EMPTY)};
+    REQUIRE_THROWS_AS(read(source, columns, 0, 3, dst), row_range_unsupported_error);
+  }
+
+  SECTION("an EMPTY column next to a supported one is unsupported and writes nothing")
+  {
+    dest_buffers i32{filled_buffer(64, kFill), {}, {}};
+    const std::vector<std::size_t> columns{0, 2};
+    std::vector<column_destination> dst{i32.slot(cudf::type_id::INT32),
+                                        buffers.slot(cudf::type_id::EMPTY)};
+    REQUIRE_THROWS_AS(read(source, columns, 0, 3, dst), row_range_unsupported_error);
+    REQUIRE(untouched(i32.data));
   }
 
   SECTION("a LIST column next to a supported one is unsupported and writes nothing")

@@ -72,9 +72,9 @@
  *    source (no source mask, or null_count == 0) writes 1s without reading a source mask. If the
  *    null_mask slot is absent and the source range may contain nulls (source null_count > 0) →
  *    `row_range_unsupported_error`.
- * 5. Types: all fixed-width cudf types and STRING (INT32/INT64 offsets). LIST/STRUCT/DICTIONARY32
- *    in the requested columns → `row_range_unsupported_error`. `dst.type_id` must equal the source
- *    column's type id, else `std::invalid_argument`.
+ * 5. Types: all fixed-width cudf types and STRING (INT32/INT64 offsets).
+ *    EMPTY/LIST/STRUCT/DICTIONARY32 in the requested columns → `row_range_unsupported_error`.
+ *    `dst.type_id` must equal the source column's type id, else `std::invalid_argument`.
  * 6. **Stream ordering:** all device work is enqueued on `stream`. The registry runs the reader
  *    with the device of `stream` current, whatever device the caller had current, and has already
  *    ordered `stream` after the source's writer: it waits on the representation's writer event
@@ -168,7 +168,7 @@ struct row_range_result {
  * @brief Thrown when a row-range read cannot be served for this source.
  *
  * Raised when no reader is registered for the source's representation type, when a requested
- * column has an unsupported type (LIST/STRUCT/DICTIONARY32), or when the destination has no
+ * column has an unsupported type (EMPTY/LIST/STRUCT/DICTIONARY32), or when the destination has no
  * null-mask slot but the source range may contain nulls.
  */
 class row_range_unsupported_error : public std::runtime_error {
