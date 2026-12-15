@@ -140,9 +140,6 @@ struct column_destination {
   std::size_t dst_row_offset{0};
   /// Append position in bytes within `data`. Used by variable-width columns only.
   std::size_t dst_byte_offset{0};
-  /// Child destinations for LIST/STRUCT. Readers of this version refuse nested types with
-  /// row_range_unsupported_error (rule 5).
-  std::vector<column_destination> children;
 };
 
 /**
