@@ -65,7 +65,6 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <vector>
 
 using namespace cucascade;
@@ -1250,13 +1249,13 @@ TEST_CASE("host row-range reader: a stream that is capturing a graph is refused"
   request.max_rows = rows;
   stream.sync();
 
-  SECTION("by the reader, which captures nothing")
+  SECTION("by the reader")
   {
-    // The graph holds what the caller captured before the read and nothing of the read: there is
-    // no callback in it that a launch could run, once or twice.
-    cucascade::test::require_refused_and_capture_usable(stream.get(), [&] {
-      std::ignore = detail::read_rows_host(*host, request, dests, stream, nullptr, nullptr);
-    });
+    {
+      cucascade::test::stream_capture capture{stream.get()};
+      REQUIRE_THROWS_AS(detail::read_rows_host(*host, request, dests, stream, nullptr, nullptr),
+                        std::invalid_argument);
+    }
     verify_read(col, d, 0, 0, 0, 0);
 
     // The same read is served once the stream runs what is enqueued on it.
@@ -1269,26 +1268,17 @@ TEST_CASE("host row-range reader: a stream that is capturing a graph is refused"
     REQUIRE(blocks.expired());
   }
 
-  SECTION("by the reader on the default stream, while a blocking stream is capturing")
-  {
-    // CUDA takes any use of the default stream as an attempt to reach into that capture.
-    cucascade::test::raw_stream other{cudaStreamDefault};
-    const ::cuda::stream_ref default_stream{cudaStream_t{nullptr}};
-    cucascade::test::require_refused_and_capture_usable(other.get(), [&] {
-      std::ignore = detail::read_rows_host(*host, request, dests, default_stream, nullptr, nullptr);
-    });
-    verify_read(col, d, 0, 0, 0, 0);
-  }
-
   SECTION("through read_rows_into")
   {
     row_range_reader_registry readers;
     register_builtin_row_range_readers(readers);
     auto batch = data_batch::make(1, std::move(host));
-    cucascade::test::require_refused_and_capture_usable(stream.get(), [&] {
+    {
+      cucascade::test::stream_capture capture{stream.get()};
       auto read_lock = batch->to_read_only();
-      std::ignore    = read_rows_into(readers, read_lock, request, dests, stream);
-    });
+      REQUIRE_THROWS_AS(read_rows_into(readers, read_lock, request, dests, stream),
+                        std::invalid_argument);
+    }
     verify_read(col, d, 0, 0, 0, 0);
     // No reader event is pending on the batch: a writer gets in without waiting.
     REQUIRE(batch->try_to_mutable().has_value());

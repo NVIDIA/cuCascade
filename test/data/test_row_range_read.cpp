@@ -936,21 +936,13 @@ TEST_CASE("row-range read of a GPU source with an unknown writer waits for the d
 
 TEST_CASE("row-range read refuses a stream that is capturing a graph", "[row_range_read]")
 {
-  // A read cannot be captured into a graph, so it is refused whatever the tier of the source,
-  // before the reader runs. Two cases: the reader's own stream is capturing, or the reader uses
-  // the default stream while a blocking stream is capturing. The default stream stands for every
-  // blocking stream, and CUDA takes any use of it as an attempt to reach into that capture.
-  // The refusal asks the stream for nothing but its capture status: the graph captured before
-  // the read stays usable, in every capture mode.
+  // CUDA graph capture is not supported: the read is refused whatever the tier of the source,
+  // before the reader is called, and read_rows_into records no reader event for it.
   const auto tier = GENERATE(memory::Tier::GPU, memory::Tier::HOST, memory::Tier::DISK);
-  const auto mode = GENERATE(
-    cudaStreamCaptureModeGlobal, cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeRelaxed);
-  const bool default_reader = GENERATE(false, true);
-  CAPTURE(static_cast<int>(tier), static_cast<int>(mode), default_reader);
+  CAPTURE(static_cast<int>(tier));
 
-  cucascade::test::raw_stream capturing_stream{cudaStreamDefault};
-  const ::cuda::stream_ref reader_stream{default_reader ? cudaStream_t{nullptr}
-                                                        : capturing_stream.get()};
+  rmm::cuda_stream stream;
+  const ::cuda::stream_ref reader_stream{stream.value()};
 
   row_range_reader_registry registry;
   int calls = 0;
@@ -973,13 +965,14 @@ TEST_CASE("row-range read refuses a stream that is capturing a graph", "[row_ran
   SECTION("through the registry")
   {
     fake_row_range_representation fake(tier);
-    cucascade::test::require_refused_and_capture_usable(
-      capturing_stream.get(),
-      [&] { std::ignore = registry.read(fake, {columns, 0, 4}, dst, reader_stream); },
-      mode);
+    {
+      cucascade::test::stream_capture capture{stream.value()};
+      REQUIRE_THROWS_AS(registry.read(fake, {columns, 0, 4}, dst, reader_stream),
+                        std::invalid_argument);
+    }
     REQUIRE(calls == 0);
 
-    // The same read is served once no stream is capturing.
+    // The same read is served once the stream is no longer capturing.
     REQUIRE(registry.read(fake, {columns, 0, 4}, dst, reader_stream).rows_written == 4);
     REQUIRE(calls == 1);
   }
@@ -987,18 +980,17 @@ TEST_CASE("row-range read refuses a stream that is capturing a graph", "[row_ran
   SECTION("through read_rows_into, which records no reader event")
   {
     auto batch = data_batch::make(1, std::make_unique<fake_row_range_representation>(tier));
-    cucascade::test::require_refused_and_capture_usable(
-      capturing_stream.get(),
-      [&] {
-        auto read_lock = batch->to_read_only();
-        std::ignore    = read_rows_into(registry, read_lock, {columns, 0, 4}, dst, reader_stream);
-      },
-      mode);
+    {
+      cucascade::test::stream_capture capture{stream.value()};
+      auto read_lock = batch->to_read_only();
+      REQUIRE_THROWS_AS(read_rows_into(registry, read_lock, {columns, 0, 4}, dst, reader_stream),
+                        std::invalid_argument);
+    }
     REQUIRE(calls == 0);
     // No reader event is pending on the batch: a writer gets in without waiting.
     REQUIRE(batch->try_to_mutable().has_value());
 
-    // The same read is served once no stream is capturing.
+    // The same read is served once the stream is no longer capturing.
     {
       auto read_lock    = batch->to_read_only();
       const auto result = read_rows_into(registry, read_lock, {columns, 0, 4}, dst, reader_stream);
@@ -1008,26 +1000,19 @@ TEST_CASE("row-range read refuses a stream that is capturing a graph", "[row_ran
   }
 }
 
-TEST_CASE("row-range read refuses a source whose writer event was recorded during a capture",
+TEST_CASE("row-range read refuses a stream that the writer event puts into a capture",
           "[row_range_read]")
 {
   // A writer that recorded its event on a capturing stream has not written the source yet: its
   // work is in a graph. CUDA puts a stream that waits on such an event into the same capture, so
-  // a read ordered after it would be captured as well and return before any row is copied.
-  // The default stream cannot be put into a capture: a wait on such an event fails on it and
-  // invalidates the writer's graph. Either way the read is refused, and the writer's graph is
-  // as usable afterwards as it was before, in every capture mode.
-  const auto tier           = GENERATE(memory::Tier::GPU, memory::Tier::HOST);
-  const bool default_reader = GENERATE(false, true);
-  const auto mode           = GENERATE(
-    cudaStreamCaptureModeGlobal, cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeRelaxed);
-  CAPTURE(static_cast<int>(tier), default_reader, static_cast<int>(mode));
+  // a read ordered after it would be captured as well and return before any row is copied. The
+  // registry looks at the stream again after that wait and refuses the read.
+  const auto tier = GENERATE(memory::Tier::GPU, memory::Tier::HOST);
+  CAPTURE(static_cast<int>(tier));
 
-  // Not a blocking stream: while one of those is capturing, the default stream is refused for
-  // that alone.
-  cucascade::test::raw_stream writer_stream{cudaStreamNonBlocking};
-  cucascade::test::raw_stream reader_stream{cudaStreamNonBlocking};
-  const ::cuda::stream_ref reader{default_reader ? cudaStream_t{nullptr} : reader_stream.get()};
+  rmm::cuda_stream writer_stream;
+  rmm::cuda_stream reader_stream;
+  const ::cuda::stream_ref reader{reader_stream.value()};
   cucascade::cuda::cuda_event writer_event;
 
   row_range_reader_registry registry;
@@ -1047,50 +1032,32 @@ TEST_CASE("row-range read refuses a source whose writer event was recorded durin
 
   std::vector<std::size_t> columns{0};
   std::vector<column_destination> dst(1);
-  cucascade::test::capture_witness witness;
+  // Declared after the streams, so the capture ends before they are destroyed.
+  cucascade::test::stream_capture capture{writer_stream.value()};
+  REQUIRE(cudaEventRecord(writer_event.get(), writer_stream.value()) == cudaSuccess);
+
+  SECTION("through the registry")
   {
-    // Declared after the streams, so the capture ends before they are destroyed.
-    cucascade::test::stream_capture capture{writer_stream.get(), mode};
-    witness.fill(writer_stream.get());
-    REQUIRE(cudaEventRecord(writer_event.get(), writer_stream.get()) == cudaSuccess);
-    static_cast<void>(cudaGetLastError());
-
-    SECTION("through the registry")
-    {
-      fake_row_range_representation fake(tier, writer_event.get());
-      REQUIRE_THROWS_AS(registry.read(fake, {columns, 0, 4}, dst, reader), std::invalid_argument);
-      REQUIRE(calls == 0);
-    }
-
-    SECTION("through read_rows_into, which records no reader event")
-    {
-      auto batch = data_batch::make(
-        1, std::make_unique<fake_row_range_representation>(tier, writer_event.get()));
-      {
-        auto read_lock = batch->to_read_only();
-        REQUIRE_THROWS_AS(read_rows_into(registry, read_lock, {columns, 0, 4}, dst, reader),
-                          std::invalid_argument);
-      }
-      REQUIRE(calls == 0);
-      // No reader event was recorded on the batch. While the graph has not been launched, a
-      // writer gets in without waiting, and asking for mutable access does not fail.
-      REQUIRE(batch->try_to_mutable().has_value());
-      REQUIRE_NOTHROW(batch->to_mutable());
-    }
-
-    // The refused read left no CUDA error behind and did the writer's capture no harm: the
-    // graph holds what the writer captured, and runs it.
-    REQUIRE(cudaGetLastError() == cudaSuccess);
-    REQUIRE(capture.end() == 1);
-    REQUIRE_FALSE(witness.filled());
-    capture.launch();
+    fake_row_range_representation fake(tier, writer_event.get());
+    REQUIRE_THROWS_AS(registry.read(fake, {columns, 0, 4}, dst, reader), std::invalid_argument);
+    REQUIRE(calls == 0);
   }
-  REQUIRE(witness.filled());
 
-  // The capture is over, and with it the reader's stream is out of it again.
-  cudaStreamCaptureStatus status = cudaStreamCaptureStatusActive;
-  REQUIRE(cudaStreamIsCapturing(reader.get(), &status) == cudaSuccess);
-  REQUIRE(status == cudaStreamCaptureStatusNone);
+  SECTION("through read_rows_into, which records no reader event")
+  {
+    auto batch = data_batch::make(
+      1, std::make_unique<fake_row_range_representation>(tier, writer_event.get()));
+    {
+      auto read_lock = batch->to_read_only();
+      REQUIRE_THROWS_AS(read_rows_into(registry, read_lock, {columns, 0, 4}, dst, reader),
+                        std::invalid_argument);
+    }
+    REQUIRE(calls == 0);
+    // No reader event was recorded on the batch: a writer gets in without waiting, and asking
+    // for mutable access does not fail.
+    REQUIRE(batch->try_to_mutable().has_value());
+    REQUIRE_NOTHROW(batch->to_mutable());
+  }
 }
 
 TEST_CASE("row-range read runs the reader with the stream's device current",

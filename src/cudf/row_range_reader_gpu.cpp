@@ -125,9 +125,9 @@ row_range_result read_rows_gpu(const idata_representation& source,
                                std::unique_ptr<row_range_reader_state>* /*state*/)
 {
   const auto& rep = dynamic_cast<const gpu_table_representation&>(source);
-  // Refused before the stream is asked for its device: with some drivers that query fails for a
-  // capturing stream and invalidates the capture. The read of STRING offsets below synchronizes
-  // the stream, which a capture does not allow either.
+  // CUDA graph capture is not supported. Refused before the stream is asked for its device,
+  // which some drivers do not answer for a capturing stream; the read of STRING offsets below
+  // synchronizes the stream, which a capture does not allow either.
   refuse_stream_capture(stream, "read_rows_gpu");
   require_same_device(source, stream);
   const auto view      = rep.get_table_view();

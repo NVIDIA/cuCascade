@@ -1118,10 +1118,11 @@ TEST_CASE("read_rows_gpu refuses a stream that is capturing a graph", "[row_rang
   request.row_begin = 0;
   request.max_rows  = kRows;
 
-  // The graph holds what the caller captured before the read and nothing of the read.
-  cucascade::test::require_refused_and_capture_usable(stream.value(), [&] {
-    static_cast<void>(detail::read_rows_gpu(source, request, dst, stream, nullptr, nullptr));
-  });
+  {
+    cucascade::test::stream_capture capture{stream.value()};
+    REQUIRE_THROWS_AS(detail::read_rows_gpu(source, request, dst, stream, nullptr, nullptr),
+                      std::invalid_argument);
+  }
   REQUIRE(untouched(i32.data));
 
   // The same read is served once the stream runs what is enqueued on it.

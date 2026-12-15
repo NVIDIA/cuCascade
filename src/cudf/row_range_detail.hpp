@@ -146,19 +146,16 @@ rmm::device_buffer allocate_scratch(memory::reservation* scratch,
                                     ::cuda::stream_ref stream);
 
 /**
- * @brief Refuse a stream that is capturing a CUDA graph, and the default stream while a blocking
- * stream is capturing one.
+ * @brief Refuse a stream that is capturing a CUDA graph.
  *
- * For a reader whose work belongs to one run of the stream and so cannot be replayed from a
- * graph: a host callback that releases something once, device temporaries freed when the call
- * returns, a file read made by the call itself, or a wait for the stream. Call it before
- * anything is enqueued or read, and before anything else is asked of the stream: only the
- * capture status is queried, so the caller's capture stays usable.
+ * CUDA graph capture is not supported by the row-range readers. Their work belongs to one run of
+ * the stream: a host callback that releases something once, device temporaries freed when the
+ * call returns, a file read made by the call itself, a wait for the stream. Call it before
+ * anything is enqueued or read.
  *
  * @param stream The stream of the read.
  * @param reader Name of the reader, for the message.
- * @throws std::invalid_argument if @p stream is capturing a graph, or is the default stream
- *         while a blocking stream is capturing one
+ * @throws std::invalid_argument if @p stream is capturing a graph
  */
 void refuse_stream_capture(::cuda::stream_ref stream, const char* reader);
 
