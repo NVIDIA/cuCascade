@@ -22,6 +22,8 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <memory>
 #include <numeric>
@@ -228,11 +230,10 @@ std::vector<memory_space_config> reservation_manager_configurator::build(
     gpu_memory_space_config config;
     config.device_id       = info.space_id;
     config.memory_capacity = _gpu_capacity.get_capacity(info.gpu_capacity);
-    config.mr_factory_fn =
-      (info.space_id == info.hw_id)
-        ? _gpu_mr_fn
-        : [current_mr_fn = _gpu_mr_fn, hw_id = info.hw_id](
-            int, size_t capacity) -> cuda::mr::any_resource<cuda::mr::device_accessible> {
+    config.mr_factory_fn   = (info.space_id == info.hw_id)
+                               ? _gpu_mr_fn
+                               : [current_mr_fn = _gpu_mr_fn, hw_id = info.hw_id](
+                                 int, size_t capacity) -> ::cuda::mr::any_device_resource {
       return current_mr_fn(hw_id, capacity);
     };
     config.reservation_limit_fraction = _gpu_reservation.get_fraction(info.gpu_capacity);
@@ -274,7 +275,7 @@ std::vector<memory_space_config> reservation_manager_configurator::build(
     config.make_portable   = make_host_portable;
     DeviceMemoryResourceFactoryFn host_mr_fn =
       [current_mr_fn = _cpu_mr_fn, numa_id = info.numa_id, make_host_portable](
-        int, size_t capacity) -> cuda::mr::any_resource<cuda::mr::device_accessible> {
+        int, size_t capacity) -> ::cuda::mr::any_device_resource {
       if (current_mr_fn) { return current_mr_fn(numa_id, capacity); }
       return make_default_host_memory_resource(numa_id, capacity, make_host_portable);
     };

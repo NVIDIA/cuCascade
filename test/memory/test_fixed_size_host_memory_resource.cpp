@@ -26,6 +26,7 @@
 
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
@@ -134,7 +135,7 @@ std::unique_ptr<memory_reservation_manager> make_counting_host_memory(
   config.pool_size                  = pool_size;
   config.initial_number_pools       = initial_pools;
   config.mr_factory_fn              = [state](int, std::size_t) {
-    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{counting_host_resource{state}};
+    return ::cuda::mr::any_device_resource{counting_host_resource{state}};
   };
   std::vector<memory_space_config> configs;
   configs.emplace_back(config);

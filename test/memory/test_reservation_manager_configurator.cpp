@@ -26,6 +26,8 @@
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <cucascade/memory/topology_discovery.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch2/catch_all.hpp>
 
 #include <cstddef>
@@ -362,7 +364,7 @@ TEST_CASE("Configurator pins initial host pools concurrently only from the defau
 
   // A caller-supplied resource is not known to be thread-safe.
   builder.set_host_memory_resource_factory(
-    [](int numa_id, std::size_t capacity) -> cuda::mr::any_resource<cuda::mr::device_accessible> {
+    [](int numa_id, std::size_t capacity) -> ::cuda::mr::any_device_resource {
       return make_default_host_memory_resource(numa_id, capacity);
     });
   hosts = host_configs(builder.build(topology));

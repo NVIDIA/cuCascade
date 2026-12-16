@@ -51,6 +51,8 @@
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <fcntl.h>
 #include <glob.h>
 #include <unistd.h>
@@ -204,8 +206,8 @@ int main(int argc, char** argv)
   cudaFree(nullptr);
 
   rmm::mr::cuda_async_memory_resource async_mr;
-  rmm::mr::set_current_device_resource(::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-    rmm::device_async_resource_ref{async_mr}});
+  rmm::mr::set_current_device_resource(
+    ::cuda::mr::any_device_resource{::cuda::mr::device_resource_ref{async_mr}});
 
   auto time_ms = [](auto fn) -> double {
     auto t0 = std::chrono::high_resolution_clock::now();

@@ -21,7 +21,7 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <array>
 #include <cstddef>
@@ -44,7 +44,7 @@ namespace test {
  */
 inline std::unique_ptr<cudf::column> widen_string_offsets(std::unique_ptr<cudf::column> strings,
                                                           ::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          ::cuda::mr::device_resource_ref mr)
 {
   CUDF_EXPECTS(strings->type().id() == cudf::type_id::STRING, "expected a STRING column");
 
@@ -103,7 +103,7 @@ constexpr std::size_t kMixedTableFixedBytes = 32 * 1024;
  */
 inline std::unique_ptr<cudf::table> make_mixed_table(cudf::size_type rows,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   CUDF_EXPECTS(rows >= 0 && rows <= std::numeric_limits<cudf::size_type>::max() / 3,
                "Invalid row count or potentially overflowing list size");

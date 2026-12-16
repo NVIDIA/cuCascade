@@ -37,6 +37,7 @@
 
 #include <rmm/mr/cuda_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
@@ -1758,13 +1759,13 @@ TEST_CASE("the uring factory spreads uring_n_reactors read reactors over the GPU
   gpu.device_id       = 0;
   gpu.memory_capacity = 1UL << 30;
   gpu.mr_factory_fn   = [](int, std::size_t) {
-    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{rmm::mr::cuda_memory_resource{}};
+    return ::cuda::mr::any_device_resource{rmm::mr::cuda_memory_resource{}};
   };
   cucascade::memory::host_memory_space_config host;
   host.numa_id         = 0;
   host.memory_capacity = 256UL << 20;
   host.mr_factory_fn   = [](int, std::size_t) {
-    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+    return ::cuda::mr::any_device_resource{
       cucascade::memory::numa_region_pinned_host_memory_resource{-1}};
   };
   std::vector<cucascade::memory::memory_space_config> configs;
