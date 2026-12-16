@@ -23,6 +23,9 @@ target_sources(
           ${CMAKE_CURRENT_SOURCE_DIR}/datasource_factory.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/object_identity.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/detail/local_descriptor.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/driver/io_uring_driver.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/driver/rest_driver.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/driver/thread_options.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/execution/cuda_copy_engine.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/execution/lane_exec_context.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/execution/managed_ioctx.cpp
@@ -67,5 +70,6 @@ if(CUCASCADE_CUFILE_INCLUDE_DIR)
     cucascade_io_objects
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cufile/cufile_api.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/cufile/cufile_ioctx.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/cufile/cufile_reactor.cpp)
+            ${CMAKE_CURRENT_SOURCE_DIR}/cufile/cufile_reactor.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/driver/cufile_driver.cpp)
 endif()

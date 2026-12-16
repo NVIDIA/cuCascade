@@ -221,6 +221,30 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
   set_tests_properties(
     cucascade_io_exec_tests PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES="
                                        TIMEOUT 600)
+
+  # Tests of the I/O drivers (include/cucascade/io/driver).  The io_uring ones
+  # need no GPU; those of the device planner and of the cuFile drivers skip
+  # without one.  The planner is a header private to the library (src/).
+  add_executable(
+    cucascade_io_driver_tests
+    io/driver/test_io_uring_device_planner.cpp
+    io/driver/test_io_uring_driver.cpp io/driver/test_rest_device_planner.cpp
+    io/driver/test_rest_driver.cpp)
+  if(CUCASCADE_CUFILE_INCLUDE_DIR)
+    target_sources(
+      cucascade_io_driver_tests PRIVATE io/driver/test_cufile_device_planner.cpp
+                                        io/driver/test_cufile_driver.cpp)
+  endif()
+  target_compile_options(cucascade_io_driver_tests
+                         PRIVATE ${CUCASCADE_CXX_WARNING_FLAGS})
+  target_include_directories(
+    cucascade_io_driver_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+                                      ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(
+    cucascade_io_driver_tests PRIVATE cucascade_io Catch2::Catch2WithMain
+                                      CUDA::cudart_static)
+  add_test(NAME cucascade_io_driver_tests COMMAND cucascade_io_driver_tests)
+  set_tests_properties(cucascade_io_driver_tests PROPERTIES TIMEOUT 300)
 endif()
 
 if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
