@@ -536,8 +536,10 @@ void impl_type::shrink_reservation_to_fit(device_reserved_arena& arena)
   std::lock_guard lock(arena._boundary_mutex);
   auto current_bytes = std::max(int64_t{0}, arena.allocated_bytes.load());
   if (current_bytes < arena.size()) {
-    auto reclaimed_bytes = std::exchange(arena._size, current_bytes) - current_bytes;
-    _total_allocated_bytes.sub(static_cast<std::size_t>(reclaimed_bytes));
+    auto const reclaimed_bytes =
+      static_cast<std::size_t>(std::exchange(arena._size, current_bytes) - current_bytes);
+    _total_reserved_bytes.fetch_sub(reclaimed_bytes);
+    _total_allocated_bytes.sub(reclaimed_bytes);
   }
 }
 
