@@ -106,14 +106,14 @@ Each memory space holds:
 - **Reservation allocator** (variant of GPU/HOST/DISK types) -- wraps the default allocator with reservation tracking
 - **Stream pool** (`rmm::cuda_stream_pool`, GPU spaces only) -- pre-allocated CUDA streams for async operations
 - **io context** (`shared_ptr<io::ioctx>`, DISK spaces only) -- reads and writes the tier's files
-- **Notification channel** (`shared_ptr<notification_channel>`) -- signals when reservations are freed
+- **Notification channel** (`shared_ptr<notification_channel>`) -- signals when reservations are freed or shrunk
 - **Thresholds** -- capacity, reservation limit, downgrade trigger, downgrade stop
 
 Key methods:
 
 | Method | Description |
 |--------|-------------|
-| `make_reservation(size)` | Reserve `size` bytes, blocking until a reservation in this space is released; returns `nullptr` on shutdown, or a possibly smaller `make_reservation_upto(size)` result when no reservations remain to wait for |
+| `make_reservation(size)` | Reserve `size` bytes, blocking until a reservation in this space is released or shrunk; returns `nullptr` on shutdown, or a possibly smaller `make_reservation_upto(size)` result when no reservations remain to wait for |
 | `make_reservation_or_null(size)` | Create reservation or return null if unavailable |
 | `make_reservation_upto(size)` | Create reservation for as much as available (up to `size`) |
 | `acquire_stream()` | Get a CUDA stream from the pool (GPU only; throws otherwise) |
@@ -144,7 +144,7 @@ auto res = manager.request_reservation(
     any_memory_space_in_tiers({Tier::GPU, Tier::HOST}), 512ULL << 20);
 ```
 
-Most strategies probe every candidate with the non-blocking `make_reservation_or_null()` first. If none can reserve right away, or if the strategy is strongly ordered (`specific_memory_space`, `any_memory_space_in_tier_with_preference`), the manager calls the blocking `memory_space::make_reservation()` on the first candidate (later candidates are reached only if an earlier one is shut down). It waits on that space's `notification_channel` until a reservation in the same space is released; a reservation released in a different memory space does not wake it.
+Most strategies probe every candidate with the non-blocking `make_reservation_or_null()` first. If none can reserve right away, or if the strategy is strongly ordered (`specific_memory_space`, `any_memory_space_in_tier_with_preference`), the manager calls the blocking `memory_space::make_reservation()` on the first candidate (later candidates are reached only if an earlier one is shut down). It waits on that space's `notification_channel` until a reservation in the same space is released or shrunk; a reservation released in a different memory space does not wake it.
 
 `request_reservation()` returns `nullptr` when the strategy yields no candidate (an unknown `specific_memory_space` id, a tier without memory spaces, or the `any_memory_space_to_downgrade` and `any_memory_space_to_upgrade` stubs, which return no candidates) or when every candidate shuts down before it can satisfy the request.
 
@@ -744,6 +744,8 @@ tier allocator (GPU/HOST/DISK)              memory_space::make_reservation()
          | reservation released                       |
          | -> arena destructor                        |
          | -> notify_on_exit::~notify_on_exit()       |
+         |   (or shrink_to_fit() hands bytes back     |
+         |    -> notify_on_exit::post())              |
          | -> event_notifier::post()                  |
          | -> notification_channel::notify()          |
          |                                  --------> | every waiter wakes up
@@ -758,8 +760,8 @@ Key types:
 - `notification_channel` -- shared channel with mutex/CV; `notify()` wakes every waiter, `shutdown()` stops the channel
 - `notification_channel::scoped_waiter` -- a blocking caller's handle: create it before checking for memory, then call `wait()` after each failed check
 - `event_notifier` -- lightweight handle whose `post()` calls `notify()` on the channel; it counts as an active notifier until destroyed
-- `notify_on_exit` -- RAII wrapper that calls the notifier's `post()` in its destructor
-- `wait_status` -- `IDLE` (no outstanding reservation can notify), `NOTIFIED` (reservation freed), `SHUTDOWN` (system stopping)
+- `notify_on_exit` -- RAII wrapper that calls the notifier's `post()` in its destructor, and from `post()` when a live reservation's `shrink_to_fit()` hands bytes back
+- `wait_status` -- `IDLE` (no outstanding reservation can notify), `NOTIFIED` (reservation freed or shrunk), `SHUTDOWN` (system stopping)
 
 ---
 

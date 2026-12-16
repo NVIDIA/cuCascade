@@ -59,7 +59,10 @@ class reservation_aware_resource_adaptor_impl {
       return _impl->grow_reservation_by(*this, additional_bytes);
     }
 
-    void shrink_to_fit() final { _impl->shrink_reservation_to_fit(*this); }
+    void shrink_to_fit() final
+    {
+      if (_impl->shrink_reservation_to_fit(*this)) { notify_waiters(); }
+    }
 
     [[nodiscard]] std::size_t get_available_memory() const noexcept
     {
@@ -278,7 +281,8 @@ class reservation_aware_resource_adaptor_impl {
 
  private:
   bool grow_reservation_by(device_reserved_arena& arena, std::size_t bytes);
-  void shrink_reservation_to_fit(device_reserved_arena& arena);
+  /// Returns whether bytes were handed back.
+  bool shrink_reservation_to_fit(device_reserved_arena& arena);
   std::size_t untrack_allocation(device_reserved_arena& arena, std::size_t bytes) noexcept;
   void* do_allocate_managed(std::size_t bytes,
                             oom_handling_policy& oom_policy,

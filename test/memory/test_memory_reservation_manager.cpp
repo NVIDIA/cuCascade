@@ -40,12 +40,15 @@
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/notification_channel.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
 
@@ -871,6 +874,84 @@ TEST_CASE("request_reservation grants available memory to a caller that already 
   auto b_res = b.get().res;
   REQUIRE(b_res != nullptr);
   CHECK(b_res->size() == wait_capacity);
+}
+
+TEST_CASE("shrink_to_fit wakes callers waiting for a reservation",
+          "[memory_space][blocking_reservation][threading]")
+{
+  bool const gpu = GENERATE(false, true);
+  CAPTURE(gpu);
+  std::unique_ptr<memory_space> space;
+  if (gpu) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+      CUCASCADE_SKIP_MISSING_HARDWARE("requires a CUDA device");
+    }
+    gpu_memory_space_config config;
+    config.device_id                  = 0;
+    config.memory_capacity            = wait_capacity;
+    config.reservation_limit_fraction = 1.0;
+    config.mr_factory_fn              = cucascade::test::make_shared_current_device_resource;
+    space                             = std::make_unique<memory_space>(config);
+  } else {
+    space = std::make_unique<memory_space>(make_wait_host_config());
+  }
+
+  // A channel of the test's own, so the waiter can only be woken by this arena: its notifier
+  // stays active until the arena is destroyed.
+  auto channel = std::make_shared<notification_channel>();
+  auto arena   = gpu ? space->get_memory_resource_as<reservation_aware_resource_adaptor>()->reserve(
+                       2 * wait_block_size, channel->get_notifier())
+                     : space->get_memory_resource_as<fixed_size_host_memory_resource>()->reserve(
+                       2 * wait_block_size, channel->get_notifier());
+  REQUIRE(arena != nullptr);
+
+  // Registered before the shrink, so its notification cannot be missed.
+  auto waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
+  arena->shrink_to_fit();
+  REQUIRE(arena->size() == 0);
+
+  auto status      = run_detached([waiter] { return waiter->wait(); });
+  bool const woken = becomes_ready(status);
+  if (!woken) { channel->shutdown(); }  // releases the waiter
+  REQUIRE(woken);
+  CHECK(status.get() == notification_channel::wait_status::NOTIFIED);
+}
+
+TEST_CASE("shrink_to_fit wakes a blocked make_reservation that now fits",
+          "[memory_space][blocking_reservation][threading]")
+{
+  bool const gpu = GENERATE(false, true);
+  CAPTURE(gpu);
+  std::shared_ptr<memory_space> space;
+  if (gpu) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+      CUCASCADE_SKIP_MISSING_HARDWARE("requires a CUDA device");
+    }
+    gpu_memory_space_config config;
+    config.device_id                  = 0;
+    config.memory_capacity            = wait_capacity;
+    config.reservation_limit_fraction = 1.0;
+    config.mr_factory_fn              = cucascade::test::make_shared_current_device_resource;
+    space                             = std::make_shared<memory_space>(config);
+  } else {
+    space = std::make_shared<memory_space>(make_wait_host_config());
+  }
+
+  // Unused, and held throughout, so the caller is woken by the shrink rather than by having no
+  // outstanding reservation to wait for. The caller usually blocks before the shrink; if it
+  // starts late it reserves without waiting, which the test above covers.
+  auto held = space->make_reservation_or_null(wait_capacity - wait_block_size);
+  REQUIRE(held != nullptr);
+  auto caller = make_reservation_detached(space, 4 * wait_block_size);
+  CHECK(stays_blocked(caller));
+
+  held->shrink_to_fit();
+  REQUIRE(becomes_ready(caller));
+  auto res = caller.get().res;
+  REQUIRE(res != nullptr);
+  CHECK(res->size() == 4 * wait_block_size);
 }
 
 TEST_CASE("make_reservation_upto rounds host reservations up to a whole block", "[memory_space]")

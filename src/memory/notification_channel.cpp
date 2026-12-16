@@ -107,7 +107,9 @@ notify_on_exit::notify_on_exit(std::unique_ptr<event_notifier> notifier)
 {
 }
 
-notify_on_exit::~notify_on_exit() noexcept
+notify_on_exit::~notify_on_exit() noexcept { post(); }
+
+void notify_on_exit::post() const noexcept
 {
   try {
     if (_notifier) _notifier->post();
