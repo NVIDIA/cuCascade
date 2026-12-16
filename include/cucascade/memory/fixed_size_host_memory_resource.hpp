@@ -150,6 +150,9 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
     std::size_t slabs_grown{0};       ///< Slabs taken from upstream so far (initial ones included)
     std::size_t slabs_released{0};    ///< Slabs given back upstream so far (destructor excluded)
     std::size_t bytes_held{0};        ///< Bytes currently held from upstream
+    /// Bytes of the capacity the upstream could not supply, charged as allocated (see
+    /// get_unbacked_bytes()); 0 unless a growth failed
+    std::size_t unbacked_bytes{0};
     /// Entry i: mapped slabs with exactly i live blocks (blocks_per_slab + 1 entries).
     std::vector<std::size_t> occupancy_histogram;
   };
@@ -367,7 +370,8 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   ~fixed_size_host_memory_resource();
 
   /**
-   * @brief Bytes charged: live allocations beyond their reservations, plus the reservations.
+   * @brief Bytes charged: live allocations beyond their reservations, plus the reservations,
+   * plus get_unbacked_bytes().
    *
    * The shards' byte credits are not included.  Exact when no call is in flight.
    */
@@ -390,9 +394,28 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   [[nodiscard]] std::size_t get_expected_residual_reserved_bytes() const noexcept;
 
   /**
-   * @brief return the total available memory in the memory resource
+   * @brief The capacity minus get_total_allocated_bytes().
+   *
+   * After a failed growth this is what the mapped slabs can still supply (see
+   * get_unbacked_bytes()).
    */
   [[nodiscard]] std::size_t get_available_memory() const noexcept;
+
+  /**
+   * @brief Bytes of the capacity the upstream resource could not supply.
+   *
+   * 0 until a growth fails.  When the upstream throws (or returns null) while the pool grows
+   * towards its capacity, the allocation still throws, an error is logged, and from then on
+   * <tt>capacity - mapped slabs' bytes</tt> stay charged as allocated, so that
+   * get_available_memory(), get_total_allocated_bytes() and the capacity and limit checks of
+   * allocations and reservations reflect the memory that is actually there.  The slabs mapped at
+   * that point are kept (neither the release policy nor release_free_slabs() gives them back),
+   * so the charge stays exact.  A later growth that succeeds (only an allocation under a
+   * reservation granted before the failure can need one) lowers it by the slab it adds; once
+   * the mapped slabs cover the capacity it is 0 and the slabs are no longer kept.  Reservations
+   * granted before the failure keep their size and may still fail to allocate.
+   */
+  [[nodiscard]] std::size_t get_unbacked_bytes() const noexcept;
 
   /**
    * @brief Get the block size.
@@ -528,7 +551,8 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    * @brief Give completely free slabs back upstream, rightmost first.
    *
    * Releases a slab only while at least @p keep_free_bytes of free blocks remain afterwards.
-   * Ignores the policy's @c min_slabs.  Waits for a concurrent growth or release to finish, but
+   * Ignores the policy's @c min_slabs, but keeps the slabs mapped when a growth failed (see
+   * get_unbacked_bytes()).  Waits for a concurrent growth or release to finish, but
    * never for allocations or returns, which keep running.  The memory goes upstream after the
    * growth lock is released, so growth by other threads does not wait for the upstream's
    * deallocation.  Blocks must not be returned while GPU work may still use them, since their
@@ -691,6 +715,12 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   std::size_t steal_blocks(std::size_t sid, std::size_t n, std::vector<std::byte*>& out) noexcept;
   /// Take @p n blocks under the growth lock, adding slabs while none is free (no lock held).
   void grow_blocks(std::size_t sid, std::size_t n, std::vector<std::byte*>& out);
+  /// After a failed growth: charge the capacity the mapped slabs do not cover as allocated
+  /// and keep those slabs mapped; after a later growth, lower that charge.  The growth lock is
+  /// held.  @return Whether the charge rose
+  bool settle_unbacked_locked() noexcept;
+  /// Log a growth failure recorded by settle_unbacked_locked(), once (no lock held).
+  void log_growth_failure() noexcept;
   /// Put @p blocks back, and credit @p bytes_to_credit to the shard of the last of them.
   /// @return Whether a slab went to the pool for the automatic release policy.
   bool give_back_blocks(std::span<std::byte* const> blocks, std::size_t bytes_to_credit) noexcept;
@@ -774,6 +804,15 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   /// good when the bounds leave no room for credits); above it, twice the number of credit
   /// reclaims in progress.  Non-zero: no shard takes or keeps credit (design comment, 6).
   alignas(cache_line_bytes) std::atomic<std::size_t> _drain_state{0};
+
+  /// Capacity the upstream could not supply, charged in _allocated_bytes (see
+  /// get_unbacked_bytes()).  Written under the growth lock.
+  alignas(cache_line_bytes) std::atomic<std::size_t> _unbacked_bytes{0};
+  /// Slabs no release goes below while _unbacked_bytes is non-zero.  Written under the growth
+  /// lock.
+  std::atomic<std::size_t> _kept_slabs{0};
+  /// A growth failure raised _unbacked_bytes and has not been logged yet.
+  std::atomic<bool> _growth_failure_unlogged{false};
 
   // Automatic slab release policy (see slab_release_policy).  Off the lines above.
   alignas(cache_line_bytes) std::atomic<bool> _release_enabled{false};

@@ -920,20 +920,24 @@ TEST_CASE("The node view works as the fixed-size resource's upstream, slab relea
       std::memset(b, 0x11, block_size);
     }
     // The pool's exhaustion reaches the caller as rmm::out_of_memory, with every block and byte
-    // given back (the slabs grown before the pool ran out stay, as they always have).
+    // given back.  The slabs grown before the pool ran out stay, and the capacity they do not
+    // cover is charged as allocated from then on.
     CHECK_THROWS_AS(mr.allocate_multiple_blocks(32 * slab_bytes), rmm::out_of_memory);
     CHECK(mr.get_free_blocks() + 8 * pool_size == mr.get_total_blocks());
-    CHECK(mr.get_total_allocated_bytes() == 8 * slab_bytes);
-
-    a.reset();
     auto const held = mr.get_total_blocks() * block_size;
     CHECK(held > 8 * slab_bytes);
-    CHECK(mr.release_free_slabs(0) == held);
-    REQUIRE(cudaStreamSynchronize(cudaStreamDefault) == cudaSuccess);
-    CHECK(used_bytes_of(*pools, node) == 0);
-    CHECK(mr.get_total_blocks() == 0);
-    auto b = mr.allocate_multiple_blocks(block_size);  // grows again from the pool
-    CHECK(used_bytes_of(*pools, node) >= slab_bytes);
+    CHECK(mr.get_unbacked_bytes() == 64 * mib - held);
+    CHECK(mr.get_total_allocated_bytes() == 8 * slab_bytes + 64 * mib - held);
+    CHECK(mr.get_available_memory() == held - 8 * slab_bytes);
+
+    // The slabs are kept, so the charge stays exact; what they hold is all there is.
+    a.reset();
+    CHECK(mr.release_free_slabs(0) == 0);
+    CHECK(mr.get_total_blocks() * block_size == held);
+    CHECK(mr.get_available_memory() == held);
+    auto b = mr.allocate_multiple_blocks(held);
+    CHECK(b->size() * block_size == held);
+    CHECK_THROWS_AS(mr.allocate_multiple_blocks(block_size), rmm::out_of_memory);
   }
   REQUIRE(cudaStreamSynchronize(cudaStreamDefault) == cudaSuccess);
   CHECK(used_bytes_of(*pools, node) == 0);

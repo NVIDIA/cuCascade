@@ -437,12 +437,107 @@ TEST_CASE("A failed pool expansion gives back the blocks the allocation already 
                     rmm::bad_alloc);
   CHECK(mr->get_free_blocks() == pool_size);
   CHECK(mr->get_total_blocks() == pool_size);
-  CHECK(mr->get_total_allocated_bytes() == reserved);
+  // Besides the reservation, only the capacity the upstream could not supply stays charged.
+  auto const unbacked = 3 * pool_size * block_size;
+  CHECK(mr->get_unbacked_bytes() == unbacked);
+  CHECK(mr->get_total_allocated_bytes() == reserved + unbacked);
 
   // The reservation's own count was rolled back too: this fits inside it again.
   auto allocation = mr->allocate_multiple_blocks(reserved, res.get());
   CHECK(allocation->size() == 2);
-  CHECK(mr->get_total_allocated_bytes() == reserved);
+  CHECK(mr->get_total_allocated_bytes() == reserved + unbacked);
+}
+
+TEST_CASE("A failed growth charges the capacity the upstream could not supply", "[fixed_size_host]")
+{
+  constexpr std::size_t slab     = pool_size * block_size;
+  constexpr std::size_t capacity = 4 * slab;
+  auto state                     = std::make_shared<counting_host_resource::state>();
+  state->fail_after              = 2;  // the initial slab and one growth succeed
+  counting_host_resource upstream(state);
+  fixed_size_host_memory_resource mr(0, upstream, capacity, capacity, block_size, pool_size, 1);
+  REQUIRE(mr.get_unbacked_bytes() == 0);
+
+  auto first  = mr.allocate_multiple_blocks(slab);
+  auto second = mr.allocate_multiple_blocks(slab);  // grows the second slab
+  REQUIRE(mr.get_total_blocks() == 2 * pool_size);
+  REQUIRE(mr.get_available_memory() == 2 * slab);
+
+  // The third slab cannot be had: the allocation throws what the upstream threw, and from then
+  // on the two missing slabs count as allocated.
+  REQUIRE_THROWS_AS(mr.allocate_multiple_blocks(block_size), rmm::bad_alloc);
+  CHECK(mr.get_total_blocks() == 2 * pool_size);
+  CHECK(mr.get_unbacked_bytes() == 2 * slab);
+  CHECK(mr.get_slab_stats().unbacked_bytes == 2 * slab);
+  CHECK(mr.get_total_allocated_bytes() == capacity);
+  CHECK(mr.get_available_memory() == 0);
+
+  // What the mapped slabs hold is available again once returned, and is used without asking the
+  // upstream; past it the capacity check refuses, again without asking the upstream.
+  second.reset();
+  CHECK(mr.get_available_memory() == slab);
+  auto const upstream_calls = state->allocations.load();
+  auto again                = mr.allocate_multiple_blocks(slab);
+  CHECK(again->size() == pool_size);
+  CHECK(mr.get_available_memory() == 0);
+  REQUIRE_THROWS_AS(mr.allocate_multiple_blocks(block_size), rmm::out_of_memory);
+  CHECK(state->allocations.load() == upstream_calls);
+  CHECK(mr.get_unbacked_bytes() == 2 * slab);
+}
+
+TEST_CASE("Slabs mapped when a growth failed are not released", "[fixed_size_host]")
+{
+  constexpr std::size_t slab     = pool_size * block_size;
+  constexpr std::size_t capacity = 4 * slab;
+  auto state                     = std::make_shared<counting_host_resource::state>();
+  state->fail_after              = 2;
+  counting_host_resource upstream(state);
+  fixed_size_host_memory_resource mr(0, upstream, capacity, capacity, block_size, pool_size, 1);
+  {
+    auto a = mr.allocate_multiple_blocks(2 * slab);
+    REQUIRE_THROWS_AS(mr.allocate_multiple_blocks(block_size), rmm::bad_alloc);
+  }
+  REQUIRE(mr.get_unbacked_bytes() == 2 * slab);
+
+  // Neither an explicit release nor the policy gives them back: the charge stays exact.
+  CHECK(mr.release_free_slabs() == 0);
+  mr.set_slab_release_policy({.enabled = true, .retain_free_bytes = 0, .min_slabs = 0});
+  {
+    auto a = mr.allocate_multiple_blocks(block_size);
+  }
+  CHECK(mr.get_total_blocks() == 2 * pool_size);
+  CHECK(state->live.load() == 2);
+  CHECK(mr.get_available_memory() == 2 * slab);
+}
+
+TEST_CASE("A growth that succeeds after a failure lowers the unbacked charge", "[fixed_size_host]")
+{
+  constexpr std::size_t slab     = pool_size * block_size;
+  constexpr std::size_t capacity = 4 * slab;
+  auto state                     = std::make_shared<counting_host_resource::state>();
+  state->fail_after              = 1;  // only the initial slab
+  auto memory                    = make_counting_host_memory(state, capacity, 1);
+  // Granted before the failure: larger than what will be mapped.
+  auto res = memory->request_reservation(specific_memory_space{Tier::HOST, 0}, 2 * slab);
+  REQUIRE(res != nullptr);
+  auto* mr = res->get_memory_resource_of<Tier::HOST>();
+  REQUIRE(mr != nullptr);
+
+  REQUIRE_THROWS_AS(mr->allocate_multiple_blocks(slab + block_size, res.get()), rmm::bad_alloc);
+  CHECK(mr->get_unbacked_bytes() == 3 * slab);
+  CHECK(mr->get_total_allocated_bytes() == 2 * slab + 3 * slab);  // past the capacity
+  CHECK(mr->get_available_memory() == 0);
+
+  // The upstream recovers: the reservation's allocation grows a slab, and the charge drops by it.
+  state->fail_after = -1;
+  {
+    auto allocation = mr->allocate_multiple_blocks(slab + block_size, res.get());
+    CHECK(mr->get_total_blocks() == 2 * pool_size);
+    CHECK(mr->get_unbacked_bytes() == 2 * slab);
+  }
+  res.reset();
+  CHECK(mr->get_total_allocated_bytes() == 2 * slab);
+  CHECK(mr->get_available_memory() == 2 * slab);
 }
 
 TEST_CASE("Blocks are given back when wrapping them in an allocation fails", "[fixed_size_host]")

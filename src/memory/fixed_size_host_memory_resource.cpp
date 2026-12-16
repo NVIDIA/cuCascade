@@ -123,6 +123,18 @@
 //    No deadlock with the directory: its writer (the grower) holds only growth_mutex while it
 //    waits for readers; a reader (a return) waits at most for a shard or pool lock, whose holders
 //    never wait for growth_mutex or the directory.
+//    A failed upstream call.  The capacity is a promise the upstream may not keep.  Changing
+//    the capacity while calls compare against it would race them, so the bytes it cannot
+//    supply are charged instead: still under growth_mutex, U = capacity - mapped * slab_bytes
+//    goes into the counter (an unbounded add: in-flight charges, the failing one included, may
+//    already exceed the mapped bytes) and the mapped slabs are kept (release stops at their
+//    count).  Then every charge bounded by the capacity or a limit <= capacity is also bounded
+//    by the mapped bytes, so unreserved allocations never need growth again and every getter
+//    that reads the counter reports what is there.  U is the counter's own: only this path
+//    adds or subtracts it, so nothing underflows.  The exception still propagates (and is
+//    logged once the lock is released).  A later growth (an allocation under a reservation
+//    granted before the failure) that succeeds recomputes U from the new mapped count; at
+//    U = 0 the slabs are no longer kept.
 //
 // 5. Return.  Inside one directory read section, per run of blocks of one slab: look the slot
 //    up, read its owner (relaxed: the slab's last owner change happened before the block was
@@ -262,6 +274,7 @@
 #include "fixed_size_slab_index.hpp"
 
 #include <cucascade/error.hpp>
+#include <cucascade/log/logging.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
@@ -731,6 +744,11 @@ std::size_t fixed_size_host_memory_resource::get_available_memory() const noexce
   return _memory_capacity > current_bytes ? _memory_capacity - current_bytes : 0;
 }
 
+std::size_t fixed_size_host_memory_resource::get_unbacked_bytes() const noexcept
+{
+  return _unbacked_bytes.load(std::memory_order_relaxed);
+}
+
 std::size_t fixed_size_host_memory_resource::get_total_reserved_bytes() const noexcept
 {
   return _total_reserved_bytes.load(std::memory_order_acquire);
@@ -1123,6 +1141,7 @@ inline std::vector<std::byte*> fixed_size_host_memory_resource::allocate_blocks(
     bool const moved = give_back_blocks(blocks, 0);
     credit(tracker, total_bytes);
     if (moved) { maybe_release_slabs(); }
+    log_growth_failure();
     throw;
   }
   return blocks;
@@ -1255,19 +1274,65 @@ void fixed_size_host_memory_resource::grow_blocks(std::size_t sid,
                                std::to_string(n - got) + " more blocks needed");
     }
     // The upstream call holds only growth_mutex: no lock an allocation or a return needs.
+    void* memory = nullptr;
+    try {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnull-dereference"
-    void* memory =
-      _upstream_mr.allocate(upstream_stream(), slabs.slab_bytes, alignof(std::max_align_t));
+      memory =
+        _upstream_mr.allocate(upstream_stream(), slabs.slab_bytes, alignof(std::max_align_t));
 #pragma GCC diagnostic pop
-    if (memory == nullptr) {
-      throw rmm::out_of_memory("fixed_size_host_memory_resource: upstream returned null");
+      if (memory == nullptr) {
+        throw rmm::out_of_memory("fixed_size_host_memory_resource: upstream returned null");
+      }
+    } catch (...) {
+      // The capacity cannot be reached: charge what is missing (design comment, 4).
+      if (settle_unbacked_locked()) {
+        _growth_failure_unlogged.store(true, std::memory_order_relaxed);
+      }
+      throw;
     }
     slabs.install(slot, memory);
+    if (_unbacked_bytes.load(std::memory_order_relaxed) != 0) { settle_unbacked_locked(); }
     std::lock_guard<detail::shard_lock> lock(idx.shard_at(sid).lock);
     idx.add_to_shard(sid, slot);
     got += idx.take(sid, n - got, emit);
   }
+}
+
+bool fixed_size_host_memory_resource::settle_unbacked_locked() noexcept
+{
+  auto const& slabs         = *_slabs;
+  std::size_t const mapped  = slabs.mapped_count.load(std::memory_order_relaxed);
+  std::size_t const backed  = saturating_mul(mapped, slabs.slab_bytes);
+  std::size_t const target  = _memory_capacity > backed ? _memory_capacity - backed : 0;
+  std::size_t const current = _unbacked_bytes.load(std::memory_order_relaxed);
+  // Kept before the charge rises and released after it falls: a release never runs between
+  // them (it holds growth_mutex), but this keeps the two consistent for readers too.
+  if (target != 0) { _kept_slabs.store(mapped, std::memory_order_relaxed); }
+  if (target > current) {
+    _allocated_bytes.add(target - current);
+  } else if (target < current) {
+    subtract_bytes(current - target);
+  }
+  _unbacked_bytes.store(target, std::memory_order_relaxed);
+  if (target == 0) { _kept_slabs.store(0, std::memory_order_relaxed); }
+  return target > current;
+}
+
+void fixed_size_host_memory_resource::log_growth_failure() noexcept
+{
+  if (!_growth_failure_unlogged.exchange(false, std::memory_order_relaxed)) { return; }
+  std::size_t const unbacked = _unbacked_bytes.load(std::memory_order_relaxed);
+  std::size_t const mapped   = _slabs->mapped_count.load(std::memory_order_relaxed);
+  CUCASCADE_LOG_ERROR(
+    "fixed_size_host_memory_resource (host {}): the upstream resource failed to grow the pool "
+    "to its capacity of {} bytes; {} slabs ({} bytes) are mapped and kept, and the {} bytes "
+    "it could not supply are now counted as allocated",
+    _space_id.device_id,
+    _memory_capacity,
+    mapped,
+    mapped * _slabs->slab_bytes,
+    unbacked);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1423,6 +1488,8 @@ bool fixed_size_host_memory_resource::release_slabs_locked(std::size_t keep_free
     std::lock_guard<detail::shard_lock> lock(sh.lock);
     idx.all_free_to_pool(i);
   }
+  // After a failed growth the mapped slabs are kept (design comment, 4).
+  min_slabs = std::max(min_slabs, _kept_slabs.load(std::memory_order_relaxed));
   std::lock_guard<detail::shard_lock> lock(idx.pool().lock);
   for (;;) {
     std::size_t const slot = idx.pool().slabs.rightmost();
@@ -1481,7 +1548,8 @@ void fixed_size_host_memory_resource::maybe_release_slabs() noexcept
   if (!_release_enabled.load(std::memory_order_acquire)) { return; }
   auto& slabs          = *_slabs;
   auto const retain    = _release_retain_bytes.load(std::memory_order_relaxed);
-  auto const min_slabs = _release_min_slabs.load(std::memory_order_relaxed);
+  auto const min_slabs = std::max(_release_min_slabs.load(std::memory_order_relaxed),
+                                  _kept_slabs.load(std::memory_order_relaxed));
   if (slabs.mapped_count.load(std::memory_order_relaxed) <= min_slabs ||
       !can_release(slabs.index.free_blocks(), _block_size, slabs.slab_bytes, retain)) {
     return;
@@ -1549,6 +1617,7 @@ fixed_size_host_memory_resource::slab_stats fixed_size_host_memory_resource::get
   stats.slabs_grown    = slabs.grown.load(std::memory_order_relaxed);
   stats.slabs_released = slabs.released.load(std::memory_order_relaxed);
   stats.bytes_held     = stats.mapped_slabs * slabs.slab_bytes;
+  stats.unbacked_bytes = _unbacked_bytes.load(std::memory_order_relaxed);
   return stats;
 }
 
