@@ -39,6 +39,11 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Reserving](#reserving)
   - [Charging and Crediting](#charging-and-crediting)
   - [Notification](#notification)
+- [Pinned Host Slab](#pinned-host-slab)
+  - [Slab Configuration and Handle Semantics](#slab-configuration-and-handle-semantics)
+  - [Blocks, Owners, and Placement](#blocks-owners-and-placement)
+  - [Pool Budget and Private Stream](#pool-budget-and-private-stream)
+  - [Slab Errors and Exception Guarantees](#slab-errors-and-exception-guarantees)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -675,6 +680,78 @@ Whenever a lowering operation actually decreases the counter (`credit` when coun
 
 ---
 
+## Pinned Host Slab
+
+**File**: `include/cucascade/memory/pinned_host_slab_resource.hpp`
+
+`pinned_host_slab_resource` is a fixed-size block allocator layered on top of a `pinned_host_pool_memory_resource`. Rather than exposing an RMM stream-ordered byte interface (`allocate(bytes)` / `deallocate(...)`), it carves contiguous chunks from its backing pool into fixed-size aligned blocks and hands them out as non-contiguous `block_handle` spans owned by an RAII `allocation` or detached for explicit return via `return_blocks`. Multiple slabs with different `block_size` values can share a single `pinned_host_pool_memory_resource` and its `max_pool_bytes()` budget.
+
+### Slab Configuration and Handle Semantics
+
+| Parameter / Option | Type | Default | Rule |
+|---|---|---|---|
+| `pool` | `pinned_host_pool_memory_resource` | *(required)* | Backing HostNuma pinned pool supplying raw chunks and device access grants. |
+| `block_size` | `std::size_t` | *(required)* | Non-zero multiple of `options.block_alignment`. |
+| `options.blocks_per_chunk` | `std::size_t` | `128` | Non-zero; `block_size * blocks_per_chunk` must not overflow `std::size_t`. |
+| `options.block_alignment` | `std::size_t` | `4096` | Power of two at least `pinned_host_pool_memory_resource::pool_alignment` (`256`). |
+
+`pinned_host_slab_resource` is a copyable, `noexcept`-movable value handle backed by `std::shared_ptr<impl>`. Copies share one slab (chunk table, free lists, counters, private stream, and backing pool handle) and compare equal via `operator==`; distinct slabs compare unequal even when constructed over the same `pool`. Construction validates options before touching CUDA and starts with zero chunks allocated. All operations on a live handle (`allocate_blocks`, `return_blocks`, `release_free_chunks`, and the block-count getters) are thread-safe.
+
+```cpp
+using namespace cucascade::memory;
+
+pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/1ull << 30};
+pinned_host_slab_resource slab{
+  pool, /*block_size=*/1ull << 20, {.blocks_per_chunk = 64, .block_alignment = 4096}};
+
+// RAII multi-block allocation: returns blocks automatically on scope exit.
+{
+  auto owned = slab.allocate_blocks(3 * (1ull << 20));
+  std::span<std::byte> first_block = owned[0];
+}
+
+// Explicit block lifecycle (for example, per-slot cache eviction):
+auto batch   = slab.allocate_blocks(2 * (1ull << 20));
+auto handles = batch.release_blocks();
+slab.return_blocks(std::span{&handles[1], 1});
+slab.return_blocks(std::span{&handles[0], 1});
+
+// Return fully free chunks to the backing pool after a burst drains:
+std::size_t released_usable_bytes = slab.release_free_chunks();
+```
+
+### Blocks, Owners, and Placement
+
+- **`block_handle`:** Trivially copyable token exposing `std::byte* data() const noexcept`. Default construction produces `data() == nullptr` so fixed-size arrays can initialize or clear empty slots with `= {}`; non-null handles can only be minted by `pinned_host_slab_resource`.
+- **`allocation`:** Move-only RAII owner of zero or more `block_handle`s (`empty()`, `size()`, `size_bytes()`, `block_size()`, `blocks()`, `operator[]`, `at()`, `release_blocks()`). Every `allocation` returned by `allocate_blocks` (including `allocate_blocks(0)` and after `release_blocks()`) retains shared ownership of the slab and its backing `pool` and reports `slab.block_size()`. Default-constructed and moved-from `allocation`s hold no slab reference and report `block_size() == 0`. Destroying or move-assigning over a non-empty `allocation` returns its blocks with zero heap allocations.
+- **`allocate_blocks(total_bytes)` and `return_blocks(blocks)`:** `allocate_blocks(0)` returns immediately without locking, heap allocation, or CUDA calls. For `total_bytes > 0`, the slab computes `needed_blocks = (total_bytes - 1) / block_size() + 1` without overflow, reserves the owner's handle vector before locking, and pops free blocks from the **lowest-indexed non-full chunk** first (tracked with a 64-bit word bitmap and cached lowest slot index) so higher-indexed chunks drain toward idle. `return_blocks` returns detached handles in `O(1)` time per block with zero heap allocations (each chunk's LIFO index stack is pre-reserved to `blocks_per_chunk` before chunk commit) and accepts handles in any order or grouping. Each detached block must be returned once: returning any copy of a `block_handle` invalidates all copies of that handle, and returning a block more than once corrupts the chunk's free stack without diagnosis in any build.
+- **`release_free_chunks()`:** Scans all chunk slots and frees every fully free chunk (`free_count == blocks_per_chunk`) at any slot to the backing pool on the slab's private stream, synchronizing that stream once before returning (doing no CUDA work when no chunk is fully free). Successful chunk release and no-op calls perform zero host heap allocations unless an active `level::debug` log sink formats a summary message after releasing `_mutex` (formatting `cucascade::cuda_error` on a CUDA failure may also allocate). Releasing `M` chunks returns `M * chunk_bytes()` usable bytes (excluding alignment slack), lowers `pool.allocated_bytes()` by `M * raw_chunk_bytes` and lowers `pool.used_bytes()` synchronously before returning (to `0` when no pool allocations remain), and leaves empty chunk slots with their pre-reserved index stacks intact so subsequent growth reuses the lowest empty slot first without moving live slots. Chunks with any block out remain in place. It never calls `pool.trim_to` and is never called automatically, including on out-of-memory.
+- **Counters:** `block_size()` and `chunk_bytes()` (`block_size() * blocks_per_chunk`) are immutable; `free_blocks()`, `total_blocks()`, `allocated_blocks()`, and `peak_allocated_blocks()` report live block counts (`total_blocks()` and `free_blocks()` drop when `release_free_chunks()` frees chunks, while `peak_allocated_blocks()` is preserved and updates only when `allocate_blocks` completes).
+
+### Pool Budget and Private Stream
+
+- **Alignment slack (`raw_chunk_bytes`):** Because `pinned_host_pool_memory_resource` aligns pointers to `256` bytes while `block_alignment` may be larger (default `4096`), each chunk requests `raw_chunk_bytes = chunk_bytes() + (block_alignment - 256)` bytes from the pool and aligns the usable base upward with `std::align`. Each live chunk counts `raw_chunk_bytes` against `pool.allocated_bytes()` (and at least `raw_chunk_bytes` in `pool.used_bytes()`), whereas `slab.chunk_bytes()` reports usable block bytes. Sizing a pool for `K` live chunks requires `max_pool_bytes >= K * (chunk_bytes() + block_alignment - 256)`.
+- **Private stream and context preservation:** At construction, the slab retains the primary context of `pool.accessing_devices().front()` and creates one non-blocking private stream via CUDA driver entry-point lookup (`cudaGetDriverEntryPointByVersion`, adding no link dependency on `libcuda`). Chunk growth and `release_free_chunks()` operate on that private stream inside a scoped context push/pop and synchronize the stream before returning, leaving the calling thread's current device and context (including having no context) unchanged and never activating device 0 when it is unlisted.
+- **Teardown and synchronization contract:** Callers must ensure all GPU and asynchronous I/O work touching blocks has finished before returning or destroying them, and must return every block detached with `release_blocks()` before the last slab or `allocation` handle is destroyed (`assert(free_blocks == total_blocks)`). When the last reference drops, `~impl` enqueues `pool.deallocate` on the private stream for every live chunk without synchronizing (`pool.allocated_bytes()` drops to `0` immediately; `pool.used_bytes()` drops once the stream drains). If no live chunk remains (never grown, or all freed via `release_free_chunks()`), teardown never pushes a CUDA context.
+- **Diagnostics:** When `allocate_blocks` commits one or more new chunks or `release_free_chunks` frees one or more chunks, it emits a single `CUCASCADE_LOG_DEBUG` summary after releasing `_mutex` so a host log sink may safely query slab counters without deadlocking.
+
+### Slab Errors and Exception Guarantees
+
+| Where | Condition | Throws |
+|---|---|---|
+| Construction | `block_alignment < 256` or not a power of two, `block_size == 0` or not a multiple of `block_alignment`, `blocks_per_chunk == 0`, or `block_size * blocks_per_chunk` overflows `std::size_t` (checked before any CUDA call) | `cucascade::logic_error` |
+| Construction | Driver lookup, primary-context retention, context switch/restore, or private-stream creation fails | `cucascade::cuda_error` (`"pinned_host_slab: ..."`) |
+| `allocate_blocks` | `needed_blocks > pool.max_pool_bytes() / block_size()` (checked before vector reservation, locking, or context switch) | `rmm::out_of_memory` |
+| `allocate_blocks` | Pool byte limit or host pinned memory exhausted during chunk growth | `rmm::out_of_memory` |
+| `allocate_blocks` | Context switch/restore or non-OOM CUDA failure during chunk growth | `rmm::bad_alloc` |
+| `allocate_blocks` | Handle-vector reservation or host chunk-slot bookkeeping runs out of heap memory | `std::bad_alloc` |
+| `release_free_chunks` | Context switch/restore, stream-ordered chunk deallocation, or private-stream synchronize failure when releasing at least one chunk | `cucascade::cuda_error` (`"pinned_host_slab: ..."`, or `std::bad_alloc` if formatting the error exhausts host memory) |
+| `allocation::at` | `index >= size()` | `std::out_of_range` |
+
+If a multi-chunk `allocate_blocks` call fails partway through growth (whether from `rmm::out_of_memory`, `rmm::bad_alloc`, or `std::bad_alloc`), every block already popped during that call is returned via the non-allocating return path before unlocking `_mutex`: chunks committed earlier in the same call remain free in the slab for later requests, while `allocated_blocks()` and `peak_allocated_blocks()` remain unchanged from before the call. In `release_free_chunks`, if context switching or the first chunk free fails before CUDA accepts any free, all chunks and slab/pool counters remain untouched and retryable; if a later chunk free, stream synchronization, or context restoration fails after `K` chunks have been accepted by the pool, those `K` slots, bitmap bits, and block counters are cleared (preventing double-free on teardown) while any remaining unfreed chunks stay live, charged, and retryable.
+
+---
+
 ## Disk Memory Management
 
 **File**: `include/cucascade/memory/disk_access_limiter.hpp`
@@ -802,6 +879,7 @@ auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::
 | `include/cucascade/memory/pinned_host_pool_memory_resource.hpp` | The HostNuma pinned pool handle |
 | `include/cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp` | Shared state behind the pinned host pool handle |
 | `include/cucascade/memory/host_reservation_ledger.hpp` | Admission-control accounting for block bytes over a pinned host pool |
+| `include/cucascade/memory/pinned_host_slab_resource.hpp` | Fixed-size block slab allocator layered on `pinned_host_pool_memory_resource` |
 | `include/cucascade/memory/disk_access_limiter.hpp` | Disk tier reservation tracker |
 | `include/cucascade/memory/notification_channel.hpp` | Cross-reservation signaling |
 | `include/cucascade/memory/stream_pool.hpp` | `exclusive_stream_pool` with RAII borrowing |
