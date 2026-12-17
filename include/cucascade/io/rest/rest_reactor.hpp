@@ -248,6 +248,27 @@ class rest_io_object : public io_object {
   [[nodiscard]] shared_byte_span const& stash() const noexcept { return _stash; }
   [[nodiscard]] size_t stash_window_lo() const noexcept { return _window_lo; }
 
+  /// Whether the footer stash holds all of [@p offset, @p offset + @p size), so that a host read
+  /// of it needs no request. Device reads are not served from the stash.
+  [[nodiscard]] bool stash_covers(size_t offset, size_t size) const noexcept
+  {
+    if (_stash == nullptr || offset < _window_lo) { return false; }
+    auto const within = offset - _window_lo;
+    return within <= _stash->size() && size <= _stash->size() - within;
+  }
+
+  /// Served from the footer stash (see @ref stash_covers).
+  [[nodiscard]] bool host_read_is_local(size_t offset, size_t size) const noexcept override
+  {
+    return stash_covers(offset, size);
+  }
+
+  /// The size of the footer stash.
+  [[nodiscard]] std::size_t retained_bytes() const noexcept override
+  {
+    return _stash == nullptr ? 0 : _stash->size();
+  }
+
  private:
   [[nodiscard]] static std::string make_cache_id(std::string const& path, std::string const& etag)
   {

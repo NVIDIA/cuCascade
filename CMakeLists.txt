@@ -192,6 +192,13 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
   # Find cudf only when building the cudf-coupled cucascade-cudf library
   if(CUCASCADE_BUILD_CUDF)
     find_package(cudf REQUIRED CONFIG)
+    # cudf's package version file only accepts a matching major.minor, so the
+    # minimum is checked here instead of in find_package.
+    if(cudf_VERSION VERSION_LESS 26.12)
+      message(
+        FATAL_ERROR
+          "cucascade-cudf requires cudf 26.12 or newer; found ${cudf_VERSION}")
+    endif()
     # test/utils/mixed_table.hpp (tests and benchmarks) uses cudf_test column
     # wrappers, which call cudf::test::get_default_stream() from cudf's optional
     # "testing" component. Found once here so both subdirectories see the same

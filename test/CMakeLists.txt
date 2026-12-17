@@ -31,6 +31,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     # Memory tests
     memory/test_fixed_size_host_memory_resource.cpp
     memory/test_fixed_size_host_memory_resource_reservation_reuse.cpp
+    memory/test_host_reservation_ledger.cpp
     memory/test_numa_affinity.cpp
     memory/test_memory_reservation_manager.cpp
     memory/test_notification_channel.cpp
@@ -98,10 +99,14 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
   add_executable(
     cucascade_io_tests
     exec/test_thread_util.cpp
+    io/test_advising_reader.cpp
+    io/test_column_admission.cpp
     io/test_datasource_registry.cpp
     io/test_dispatch_failure_hook.cpp
     io/test_io_utils.cpp
+    io/test_object_cache.cpp
     io/test_object_identity.cpp
+    io/test_scan_cache.cpp
     io/test_semi_future_callback.cpp
     io/test_null_stream_ptds.cpp
     io/test_templated_ioctx.cpp
@@ -179,6 +184,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
   add_executable(
     cucascade_cudf_tests
     # Utils
+    utils/allocation_counter.cpp
     utils/cudf_test_utils.cpp
     # Data tests (cudf-backed representations / converters / profiler)
     data/test_bandwidth_profiler.cpp

@@ -22,6 +22,7 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Multi-Block Allocations](#multi-block-allocations)
 - [Pinned Host Pool](#pinned-host-pool)
   - [Backing and Configuration](#backing-and-configuration)
+  - [Device Access](#device-access)
   - [Byte Limit](#byte-limit)
   - [Retention](#retention)
   - [Allocation Rules](#allocation-rules)
@@ -32,6 +33,12 @@ A deep dive into cuCascade's three-tier memory system, reservation model, and ti
   - [Guarantees](#guarantees)
   - [Use as cudf's Pinned Provider](#use-as-cudfs-pinned-provider)
   - [Benchmark](#benchmark)
+- [Host Reservation Ledger](#host-reservation-ledger)
+  - [What a Reservation Promises](#what-a-reservation-promises)
+  - [The Counter](#the-counter)
+  - [Reserving](#reserving)
+  - [Charging and Crediting](#charging-and-crediting)
+  - [Notification](#notification)
 - [Disk Memory Management](#disk-memory-management)
 - [Downgrade and Upgrade Triggers](#downgrade-and-upgrade-triggers)
 - [Notification System](#notification-system)
@@ -424,13 +431,13 @@ for (size_t i = 0; i < alloc->size(); i++) {
 
 ### Backing and Configuration
 
-The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the resource creates and owns directly through the CUDA runtime. The CUDA driver manages page placement and reuse. How much freed memory the pool keeps is set by the options in [Retention](#retention). Every GPU visible at construction is given access to the pool, and the host may access it directly.
+The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the resource creates and owns directly through the CUDA runtime. The CUDA driver manages page placement and reuse. The host may access the pool directly, and GPU access is configured by `accessing_devices`. The options in [Retention](#retention) control how much freed memory the pool keeps.
 
 | Constructor parameter | Type | Rule |
 |---|---|---|
 | `numa_node` | `int` | 0 or more. Machines without NUMA use node 0. Unlike `numa_region_pinned_host_memory_resource` and `host_memory_space_config::numa_id`, -1 ("any node") is rejected. |
 | `max_pool_bytes` | `std::size_t` | Not 0. Limits the bytes allocated at once and sets the CUDA pool size (see [Byte Limit](#byte-limit)). |
-| `options` | `pinned_host_pool_options` | Optional; defaults to `{}`. Holds the retention settings in [Retention](#retention). |
+| `options` | `pinned_host_pool_options` | Optional; defaults to `{}`. See [Device Access](#device-access) and [Retention](#retention). |
 
 `numa_node` and `max_pool_bytes` are required, so a pool cannot be created with a node or limit chosen by default. `pinned_host_pool_memory_resource::pool_alignment` (256) is the alignment of every returned pointer and the largest alignment a caller may request.
 
@@ -442,7 +449,19 @@ using namespace cucascade::memory;
 pinned_host_pool_memory_resource pool{/*numa_node=*/0, /*max_pool_bytes=*/4ull << 30};
 void* p = pool.allocate(stream, 1 << 20, 256);  // stream-ordered on `stream`
 pool.deallocate(stream, p, 1 << 20, 256);
+
+// Only GPUs 2 and 3 may access this pool's memory.
+pinned_host_pool_memory_resource narrow{0, 1ull << 30, {.accessing_devices = {2, 3}}};
 ```
+
+### Device Access
+
+- `pinned_host_pool_options::accessing_devices` is a `std::vector<int>`. Each id must be in `[0, cudaGetDeviceCount())`. An empty list (the default) means every visible GPU.
+- Construction gives each device in `accessing_devices` read-write access to the pool and revokes access from every other visible GPU that has it.
+- `accessing_devices()` returns the resolved list: sorted, without duplicates, and every visible device when the option was empty.
+- `is_accessible_from(device)` reads the access flag CUDA reports for `device`. An id outside `[0, cudaGetDeviceCount())` throws `cucascade::logic_error`.
+- The private stream used for pre-growth, `allocate_sync` and `deallocate_sync` is created on the lowest id in `accessing_devices()`. Pre-growth and the synchronous calls use that stream's context temporarily, so they do not require a context on device 0 when it is not in `accessing_devices()` (see [Allocation Rules](#allocation-rules)).
+- Streams on unlisted devices are not checked per call. A kernel touching the memory from an unlisted GPU is a caller bug; expect a CUDA error that ends CUDA for the whole process (typically `cudaErrorIllegalAddress` at the next synchronization). Copies with `cudaMemcpyAsync` are unaffected by the list. This describes observed behavior and is not promised.
 
 ### Byte Limit
 
@@ -475,11 +494,11 @@ pool.trim_to(0);  // return the idle memory the driver can release
 ### Allocation Rules
 
 - `allocate(stream, bytes, alignment)` and `deallocate(stream, ptr, bytes, alignment)` run on the caller's stream.
-- `allocate_sync(bytes, alignment)` and `deallocate_sync(ptr, bytes, alignment)` run on a private non-blocking stream and synchronize it before returning.
+- `allocate_sync(bytes, alignment)` and `deallocate_sync(ptr, bytes, alignment)` run on a private non-blocking stream and synchronize it before returning. They push the private stream's context for the call and pop it afterwards, so the calling thread's current device and context, or its lack of one, are left as they were.
 - `alignment` must be a power of two from 1 to `pool_alignment` (256). Allocation throws `cucascade::logic_error` for invalid alignment. Returned pointers are at least 256-byte aligned.
 - With valid alignment, allocating 0 bytes returns `nullptr` and deallocating `nullptr` or 0 bytes is a no-op. Both shortcuts skip the pool operation.
 - `deallocate` and `deallocate_sync` are `noexcept`. An invalid alignment there is a debug assertion and is otherwise ignored.
-- Every call uses the CUDA runtime. On a thread with no current CUDA context, a call that reaches CUDA makes the primary context of the thread's current device current (device 0 unless the thread called `cudaSetDevice`), as `cudaHostAlloc` does. This includes calls on the legacy default stream (`cudaStream_t{}`) and `cudaStreamPerThread`.
+- `allocate` and `deallocate` use the CUDA runtime on the calling thread. On a thread with no current CUDA context, such a call that reaches CUDA makes the primary context of the thread's current device current (device 0 unless the thread called `cudaSetDevice`), as `cudaHostAlloc` does. This includes calls on the legacy default stream (`cudaStream_t{}`) and `cudaStreamPerThread`.
 - `reserved_bytes()` (memory held from the operating system, in use or idle) and `used_bytes()` (memory handed to callers) read the pool's attributes. Synchronize the relevant streams before reading them to measure the pool after queued work completes. The driver may reserve more than an allocation asks for. `allocated_bytes()` (see [Byte Limit](#byte-limit)) needs no synchronization. `max_pool_bytes()` returns the configured limit.
 
 ### Stream-Ordering and Host-Access Contract
@@ -496,15 +515,17 @@ pool.trim_to(0);  // return the idle memory the driver can release
 
 | Where | Condition | Throws |
 |---|---|---|
-| Construction | Negative `numa_node`, zero `max_pool_bytes`, or `initial_pool_bytes` above `max_pool_bytes` or `release_threshold` (checked before any CUDA call) | `cucascade::logic_error` |
-| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, failed release threshold setup, failed device access grant, failed switch or restore around the private stream's device, private stream creation on it, or failed pre-grow | `cucascade::cuda_error` whose message contains the CUDA status (for private stream creation, inside RMM's error text) and names the NUMA node (and the device for access-grant and private-stream steps) |
+| Construction | Negative `numa_node`, zero `max_pool_bytes`, `initial_pool_bytes` above `max_pool_bytes` or `release_threshold`, or a negative device id in `accessing_devices` (checked before any CUDA call) | `cucascade::logic_error` |
+| Construction | A device id in `accessing_devices` at least `cudaGetDeviceCount()` (checked before the pool is created) | `cucascade::logic_error` |
+| Construction | CUDA initialization failure (for example no visible GPU), no HostNuma pool support, nonexistent NUMA node, or failure configuring retention or device access, looking up driver functions, retaining the primary context, creating the private stream, pre-growing the pool, or restoring the thread's previous context | `cucascade::cuda_error` identifying the failed step |
 | `allocate`, `allocate_sync` | Invalid alignment | `cucascade::logic_error` |
 | `allocate`, `allocate_sync` | Request that would raise `allocated_bytes()` above `max_pool_bytes` (checked before the driver call) | `rmm::out_of_memory` |
 | `allocate`, `allocate_sync` | CUDA status `cudaErrorMemoryAllocation` (the byte limit or host memory is exhausted) | `rmm::out_of_memory` |
-| `allocate`, `allocate_sync` | Any other CUDA failure | `rmm::bad_alloc` |
-| `reserved_bytes`, `used_bytes` | CUDA query failure | `cucascade::cuda_error` |
+| `allocate`, `allocate_sync` | Any other CUDA failure, including a failure to switch to or restore from the private stream's context in `allocate_sync` | `rmm::bad_alloc` |
+| `is_accessible_from` | Device id outside `[0, cudaGetDeviceCount())` | `cucascade::logic_error` |
+| `reserved_bytes`, `used_bytes`, `is_accessible_from` | CUDA query failure | `cucascade::cuda_error` |
 | `trim_to` | CUDA failure | `cucascade::cuda_error` |
-| `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free or to synchronize the private stream | No exception. cuCascade logs an error through the log sink and asserts in debug builds; `allocated_bytes()` is unchanged so the still-live allocation stays counted. |
+| `deallocate`, `deallocate_sync` | CUDA fails to enqueue the free, to switch to or restore from the private stream's context, or to synchronize the private stream | No exception. cuCascade logs an error through the log sink and asserts in debug builds. When the free itself does not complete, `allocated_bytes()` is unchanged so the still-live allocation stays counted; if restoring the context fails after the free completes, `allocated_bytes()` has already dropped and the calling thread's context is not restored. |
 
 The exception type is chosen from the CUDA status code, never from the message. No CCCL or RMM-internal exception type such as `rmm::cuda_error` reaches callers. An out-of-memory error leaves the pool usable for later requests. Missing HostNuma support and a nonexistent node are not told apart by type, and there is no fallback to another allocator.
 
@@ -512,7 +533,8 @@ The exception type is chosen from the CUDA status code, never from the message. 
 
 - Submit a free for every allocation before destroying the last handle. Frees may still be queued on a stream. CUDA defers reclaiming the pool until all outstanding allocations have been freed.
 - An allocation still outstanding when the last handle is destroyed can no longer be freed through the resource, so the pool's memory stays held by the process until it exits.
-- Creating the private stream initializes the primary context of its device, and that context stays alive after the last handle is destroyed.
+- Creating the private stream initializes the primary context of its device (the lowest id in `accessing_devices()`). Each pool retains that context until the last handle is destroyed. The context stays alive afterwards only if something else, such as the CUDA runtime, still retains it.
+- Before calling `cudaDeviceReset` on the private stream's device, free every pool allocation, wait for all queued frees to complete, and destroy all handles to the pool. Even an unused pool destroys its private stream when the last handle goes away. Passing a stream invalidated by reset to `cuStreamDestroy` is undefined behavior. A pool built after reset retains a fresh context.
 - Do not keep handles in static storage, and do not destroy a handle after the CUDA runtime has shut down.
 
 ### Concurrency and Placement Checks
@@ -531,11 +553,11 @@ The test helpers bound their own waits, including the start gate and cold-growth
 - **Requested, not guaranteed:** placement on `numa_node`.
 - **Never promised:** registered with `cudaHostRegister`; managed; access from unconfigured devices; any particular `cudaPointerGetAttributes` type; zero-filled memory; IPC export.
 
-Every GPU visible at construction is a configured device.
+The configured devices are those in `accessing_devices()`.
 
 ### Use as cudf's Pinned Provider
 
-The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it.
+The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it. Because `cudf::set_pinned_memory_resource` is process-wide and `rmm::host_device_async_resource_ref` carries no device list, a pool installed there must list every GPU cuDF runs on in `accessing_devices`, or leave `accessing_devices` empty; otherwise cuDF faults when reading its buffers from a kernel on an unlisted GPU (see [Device Access](#device-access)).
 
 ```cpp
 struct scoped_cudf_pinned_provider {
@@ -561,8 +583,9 @@ Unlike `small_pinned_host_memory_resource`, which sends requests above 8 KiB to 
 - The resource uses the CUDA runtime rather than CCCL's driver-API pool. A thread without a current context gets one lazily, so cudf's calls on the default streams behave as they do with `cudaHostAlloc`-based providers.
 - The pool is owned from the moment it is created, so a later construction failure (release threshold, access grant, private stream, pre-grow) frees it. CCCL's pool constructor leaks the pool when its access grant throws.
 - The pool has one owner. `cuda::mr::shared_resource` already shares the implementation object between handles, so a second reference count on the pool would add nothing.
-- Statuses are runtime `cudaError_t` values, so the error names in messages are correct. CCCL reports driver codes, some of which name a different runtime error.
-- Kept from CCCL and RMM: an unlimited default release threshold and access for every visible device.
+- Statuses are runtime `cudaError_t` values, so the error names in messages are correct. The exception is the private stream and switching to and from its primary context, which have no runtime equivalents that leave a thread without a context unchanged; those driver calls are reached through `cudaGetDriverEntryPointByVersion`, so the library needs no link to `libcuda`, and report driver status names. CCCL reports driver codes, some of which name a different runtime error.
+- Kept from CCCL and RMM: an unlimited default release threshold and, when `accessing_devices` is empty, access for every visible device.
+- Unlisted devices are never granted access: each one's access flag is read and revoked only if set, so a GPU that is not listed is not otherwise touched.
 - The pre-grow runs on the private stream rather than through `allocate_sync`, so it never touches `allocated_bytes()` and a failure is a construction error (`cucascade::cuda_error`), not an allocation error.
 - Destruction does not synchronize the device. CUDA defers reclaiming a pool that still has outstanding allocations or queued frees.
 
@@ -590,6 +613,65 @@ Performance is reported, not enforced. The baselines below were taken from a raw
 | Warm cycle, 8 threads / 32 threads | ~20 us / ~140 us per thread |
 | First allocation, 16 MiB / 256 MiB | ~3 ms / ~23 ms |
 | H2D and D2H copy, 256 MiB | ~57 GB/s |
+
+---
+
+## Host Reservation Ledger
+
+**File**: `include/cucascade/memory/host_reservation_ledger.hpp`
+
+`host_reservation_ledger` is per-pool admission-control accounting for block bytes taken from a `pinned_host_pool_memory_resource`. It does not allocate blocks, own block allocations, or set physical memory aside; it retains a handle to the backing pool for authoritative capacity, resource identity, lifetime, and `allocated_bytes()` observation. It is part of the cudf-free core and is not yet used by `memory_space`.
+
+| Constructor parameter | Type | Rule |
+|---|---|---|
+| `pool` | `pinned_host_pool_memory_resource` | The pool whose block bytes are accounted for. Its `max_pool_bytes()` is the ledger's capacity, and `ledger.pool()` returns a `const&` to this handle. |
+| `mem_limit` | `std::size_t` | From 1 to the capacity; otherwise `cucascade::logic_error`. Bounds reservations. |
+| `channel` | `std::shared_ptr<notification_channel>` | Optional. Posted to whenever counted bytes decrease (see [Notification](#notification)). |
+
+The ledger is a copyable handle: copies share one counter. Every arena and non-empty `charge_token` retains the shared ledger state, so the ledger outlives its arenas and tokens, and the ledger holds a copy of the pool handle. Reserving, charging, crediting and reading the counters are thread-safe across copies or on a single handle that is not concurrently moved from, assigned to or destroyed.
+
+### What a Reservation Promises
+
+A reservation is admission control only. It bounds how much block memory callers may claim; it sets no memory aside. A block allocation made under a reservation can still throw `rmm::out_of_memory` when the pool is physically full. Contiguous pool allocations (for example cudf's pinned requests) are outside the accounting; only the pool's own limit bounds them.
+
+### The Counter
+
+The ledger keeps one byte counter: the sizes of the live reservations plus the block bytes charged outside them. It does not count free blocks cached by a slab, chunk slack or contiguous pool allocations. It counts exact bytes and never rounds; callers that hand out whole blocks round before they charge (so multiple slabs with different block sizes may share one per-pool ledger).
+
+| Getter | Returns |
+|---|---|
+| `pool()` | `pinned_host_pool_memory_resource const&` (`noexcept`) |
+| `get_total_reserved_bytes()` | The sum of the sizes of the live reservations (`noexcept`) |
+| `get_active_reservation_count()` | The number of live arenas, size-0 arenas included (`noexcept`) |
+| `get_total_allocated_bytes()` | The counter (`noexcept`) |
+| `get_available_memory()` | `capacity - max(counter, pool().allocated_bytes())` (`noexcept`, clamped at 0) |
+
+There are no peak getters. Contiguous allocations update `pool().allocated_bytes()` immediately (without querying CUDA or lagging behind stream execution). They reduce reported availability when `pool().allocated_bytes()` exceeds the ledger's counted bytes. Because outstanding reservations and pool allocations can overlap (combined via `max` rather than summed), reported availability is an **optimistic estimate of headroom** (for example, a 30 MiB reservation with nothing drawn yet plus a 30 MiB contiguous allocation in a 64 MiB pool reports 34 MiB available). `reserve` and `reserve_upto` check only the counter.
+
+### Reserving
+
+- `reserve(bytes, on_release = nullptr)` returns a `reserved_arena` of `bytes` if they fit under `mem_limit` now (`reserved_arena::size()` saturates at `INT64_MAX` if `bytes` exceeds it), null if they do not, and throws `cucascade::logic_error` if `bytes` alone is above `mem_limit`. Zero bytes gives a size-0 arena.
+- `reserve_upto(bytes, on_release = nullptr)` reserves the smaller of `bytes` and `max(mem_limit - counter, 0)` (0 when charges have raised the counter to or above `mem_limit`, with `reserved_arena::size()` saturating at `INT64_MAX` if the granted size exceeds it). It never returns null and never throws for size; the arena may have size 0.
+- Size-0 arenas count as active reservations. `on_release` is an `event_notifier` posted once when the arena is destroyed, after the ledger has released the reservation. A refused reservation does not post it.
+- Arenas implement `reserved_arena`. `grow_by(0)` is a no-op returning `true`; a non-zero `grow_by` is admitted against `mem_limit`: both the grown reservation and the resulting counter must stay within `mem_limit` (so non-zero `grow_by` is refused while temporary overflow charges keep the counter above `mem_limit`, even when `increase == 0`, preventing temporary overflow from being laundered into permanent reservations exceeding `mem_limit`). `shrink_to_fit` shrinks the arena down to the bytes charged under it, or leaves its size unchanged when charged bytes already meet or exceed the reservation.
+
+### Charging and Crediting
+
+`token_for`, `charge` and `credit` account for bytes handed out and given back through a lightweight, copyable `noexcept` `host_reservation_ledger::charge_token` handle. Default-constructed `charge_token{}` represents unreserved accounting (`empty() == true`); a non-empty token retains the shared allocation state of one reservation (and its owning ledger) without heap allocation on copy, successful charge, or credit. While the arena is live with size `S` and `A` bytes charged under it, its state adds `max(S, A)` to the counter.
+
+- `token_for(arena)` (`[[nodiscard]]`) validates `arena` (`nullptr` returns `charge_token{}`; an arena not from this ledger throws `cucascade::logic_error`) and returns its `charge_token`.
+- `charge(bytes, token = {})` charges `bytes` against `token` (or as unreserved bytes when `token` is empty), throwing `cucascade::logic_error` if `token` is non-empty and from another ledger. A successful `charge` does not allocate on the heap.
+- With a live reservation, bytes that fit inside the reservation are not charged again; only the overflow past it is. Without one (or if a token's `reserved_arena` was already destroyed), every byte is charged.
+- Charges are bounded by the capacity, not by `mem_limit`. A charge that would pass it throws `rmm::out_of_memory` and changes nothing.
+- A reservation need not outlive the bytes charged under it. Releasing the `reserved_arena` credits only its unused part and sets the state's reserved size to 0; bytes still charged stay counted on the state until credited back via `credit(bytes, token)`. Because `credit` takes a `charge_token` rather than `reserved_arena*`, crediting on one thread while another thread destroys the `reserved_arena` is race-free.
+- `credit(bytes, token = {})` is `noexcept`:
+  - Passing a `charge_token` created by another ledger triggers `assert` in debug builds, and in release builds leaves this ledger untouched (no subtraction, no channel post) and logs an error outside the ledger lock.
+  - Crediting more bytes than are charged on `token` (or more unreserved bytes than are charged when `token.empty()`) triggers `assert` in debug builds, and in release builds clamps the credit to the charged amount (never wrapping `std::size_t` or eating into live reservations) and logs an error outside the ledger lock.
+- `grow_by` over bytes already charged past the reservation charges nothing extra for them, provided the counter is within `mem_limit`.
+
+### Notification
+
+Whenever a lowering operation actually decreases the counter (`credit` when counted bytes drop, releasing a reservation with unused bytes, and `shrink_to_fit` when it releases unused bytes), the ledger posts to its channel after releasing its lock, so a receiver woken by it may call back into the ledger. Credits absorbed inside a live reservation, zero-byte credits, and releases with no unused bytes do not lower the counter and do not post. While at least one reservation is live (including size-0 arenas) or the counter is non-zero, the ledger keeps an active `event_notifier` on the channel; once both reach 0 (and any in-flight `post()` started before the idle transition finishes), no notifier remains active so `notification_channel::scoped_waiter::wait()` returns `IDLE`.
 
 ---
 
@@ -719,6 +801,7 @@ auto stream = pool.acquire_stream(exclusive_stream_pool::stream_acquire_policy::
 | `include/cucascade/memory/fixed_size_host_memory_resource.hpp` | Block-based pinned host allocator |
 | `include/cucascade/memory/pinned_host_pool_memory_resource.hpp` | The HostNuma pinned pool handle |
 | `include/cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp` | Shared state behind the pinned host pool handle |
+| `include/cucascade/memory/host_reservation_ledger.hpp` | Admission-control accounting for block bytes over a pinned host pool |
 | `include/cucascade/memory/disk_access_limiter.hpp` | Disk tier reservation tracker |
 | `include/cucascade/memory/notification_channel.hpp` | Cross-reservation signaling |
 | `include/cucascade/memory/stream_pool.hpp` | `exclusive_stream_pool` with RAII borrowing |

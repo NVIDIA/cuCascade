@@ -11,6 +11,7 @@
 #include <cudf_test/default_stream.hpp>
 
 #include <cucascade/cuda/event.hpp>
+#include <cucascade/cuda/stream.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -21,8 +22,6 @@
 #include <cudf/utilities/error.hpp>
 
 #include <rmm/resource_ref.hpp>
-
-#include <cuda/stream_ref>
 
 #include <array>
 #include <cstddef>
@@ -237,7 +236,7 @@ inline std::unique_ptr<cudf::table> make_mixed_table(cudf::size_type rows,
   fixed_width_column_wrapper<int32_t> row_map(row_indices.begin(), row_indices.end(), stream, mr);
 
   // cudf_test wrappers may enqueue work on cudf::test::get_default_stream() regardless of the
-  // stream passed (e.g. older cudf releases). Order the gather after it without blocking the host.
+  // stream passed. Order the gather after it without blocking the host.
   cucascade::cuda::cuda_event wrappers_done;
   wrappers_done.record(cudf::test::get_default_stream());
   wrappers_done.wait(stream);

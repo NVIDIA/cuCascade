@@ -29,6 +29,8 @@
 //                host_read_async / device_read_async are issued per range.
 // All async operations are collected first and synchronized at the end.
 
+#include "parquet_metadata_compat.hpp"
+
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -239,7 +241,8 @@ int main(int argc, char** argv)
 
     cudf::io::parquet::experimental::hybrid_scan_reader scanner{
       {footer_buf.data(), footer_buf.size()}, scan_opts};
-    auto file_metadata = scanner.parquet_metadata();
+    auto const metadata_holder = scanner.parquet_metadata();
+    auto const& file_metadata  = cucascade::bench::file_metadata(metadata_holder);
 
     std::vector<cudf::size_type> selected_row_groups;
     if (num_rows == 0) {
