@@ -557,6 +557,12 @@ constexpr char const* usage_text =
   --cleanup 0|1              delete the objects written at the end (default 1)
   --expect_continue          send a PUT's body only after 100 Continue: a throttled PUT then
                              costs no body bytes, every PUT one round trip more
+  --send_zerocopy            send PUT bodies without copying them (io_uring SEND_ZC/SENDMSG_ZC)
+  --zerocopy_min_bytes BYTES sends of fewer bytes are copied (default 64KiB)
+  --max_send_iovecs N        buffers per send call: 1 = send/send_zc, more = sendmsg (default 64)
+  --notsent_lowat BYTES      TCP_NOTSENT_LOWAT of the writers' sockets (default 0: the system's)
+  --verify                   after each write run, check every object's ETag against the MD5 of
+                             its bytes in host memory (single PUTs under SSE-S3)
 )";
 
 struct options {
@@ -619,6 +625,11 @@ struct options {
   bool cleanup{true};
   int write_rounds{1};
   bool expect_continue{false};
+  bool send_zerocopy{false};
+  std::size_t zerocopy_min_bytes{64 * KiB};
+  std::size_t max_send_iovecs{64};
+  std::size_t notsent_lowat{0};
+  bool verify{false};
   std::string log_level{"error"};
   std::vector<std::pair<std::string, std::string>> given;  ///< as passed, for the JSON line
 };
@@ -753,6 +764,11 @@ void apply_log_level(std::string const& name)
   flag("cleanup", o.cleanup);
   integer("write_rounds", o.write_rounds);
   flag("expect_continue", o.expect_continue);
+  flag("send_zerocopy", o.send_zerocopy);
+  bytes("zerocopy_min_bytes", o.zerocopy_min_bytes);
+  count("max_send_iovecs", o.max_send_iovecs);
+  bytes("notsent_lowat", o.notsent_lowat);
+  flag("verify", o.verify);
   text("log_level", o.log_level);
 
   for (auto const& [k, v] : raw) {

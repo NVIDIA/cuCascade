@@ -9,7 +9,7 @@ vCPUs on 24 cores, one ENA NIC rated 400 Gbps) in eu-west-2, against
 |---|---|---|
 | `scan_sf3000.sh` | scans of warm data: 8 threads/GPU, a driver each, 256 connections, 4 MiB x 64 staging slots (256 MiB per driver, 4 GiB in all) | queries 1,5,6,7,18,21 on 2 GPUs: 30.1-30.9 GiB/s io, 27.7-27.9 decode |
 | `scan_sf10000.sh` | scans of cold data, and as good on warm: 24 threads/GPU on 8 drivers, 256 connections, 4 MiB x 128 slots (512 MiB per driver, 8 GiB in all) | SF10K: 30.0 io, 28.1 decode; SF3K: 28.8 io |
-| `spill.sh` | spills: GPUs filled to 75 % with q1 tables, converted to host tables, PUT as 1-16 MiB objects over plain HTTP, 1/4/8 writer threads per GPU x 64 connections | 8 threads/GPU, 16 MiB PUTs: 44.6-46.1 GiB/s steady, 46.3 best second; ~3.5 GiB/s per writer thread |
+| `spill.sh` | spills: GPUs filled to 75 % with q1 tables, converted to host tables, PUT as 1-16 MiB objects over plain HTTP, 1/4/8 writer threads per GPU x 64 connections, zero-copy sends (`ZEROCOPY=0` copies) | zero-copy, 16 MiB PUTs: 4 threads/GPU 39.1 GiB/s (steady 45.5); one writer thread ~21 GiB/s with 256 connections, ~30 with 1024 (copying: ~3.5) |
 | `nic_queues.sh 8\|16` | NIC queue layout: 8 for scans, 16 for spills | |
 | `system_check.sh` | prints the settings below | |
 
@@ -37,10 +37,19 @@ Left as found, except the NIC queues:
 | GSO, GRO, TX checksum, scatter-gather | on |
 | NIC queues | **8 for scans** (IRQs on 0-7), **16 for spills** (8-15 on 24-31); see below |
 | open files | 524288 |
-| `init_on_alloc` | on (kernel default): zeroes every page the send path allocates |
+| `init_on_alloc` | on (kernel default): zeroes every page the copying send path allocates |
+| `RLIMIT_MEMLOCK` | 8 MiB (systemd default); raised per process for zero-copy sends, whose pinned pages count there |
 
 Per socket, set by the benchmarks: `SO_RCVBUF` 256 KiB on reads, `SO_SNDBUF` autotuned on
-writes, connections with an effective MTU under 8000 dropped (`--min_mtu 8000`).
+writes, `TCP_NOTSENT_LOWAT` 4 MiB on zero-copy writes (the system's 128 KiB cuts a body into
+many short sends: one writer thread 10.5 GiB/s against 21), connections with an effective MTU
+under 8000 dropped (`--min_mtu 8000`).
+
+Writes: a copying send spends a writer thread on copying the body into socket buffers (31 %)
+and zeroing their new pages (17 %), which caps it near 3.5 GiB/s. Zero-copy sends
+(`rest::config::send_zerocopy`: io_uring `SENDMSG_ZC`, gathering a PUT's 1 MiB blocks into one
+call; one buffer per call, `max_send_iovecs 1`, is ~20 % slower) leave the thread bound by its
+connections, ~90 MiB/s each.
 
 NIC queues: transmits run in the softirq of the CPUs that take the ACKs. With 8 queues those 8
 CPUs sit at 80 % in ksoftirqd and cap spills at 25-28 GiB/s; 16 queues reach line rate. Scans

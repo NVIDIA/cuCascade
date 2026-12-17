@@ -44,6 +44,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -320,15 +322,19 @@ struct write_result {
 [[nodiscard]] rest::config write_config_of(options const& o)
 {
   rest::config c;
-  c.max_connections   = o.write_connections;
-  c.queue_depth       = std::max<std::size_t>(1024, 2 * o.write_connections + 64);
-  c.write_split_bytes = 64UL << 20;  // every object of this benchmark is one PUT
-  c.min_mtu           = o.min_mtu;
-  c.so_sndbuf         = static_cast<int>(o.so_sndbuf);
-  c.dns_max_addresses = o.dns_max_addresses;
-  c.dns_accumulate    = o.dns_accumulate;
-  c.conn_max_age      = std::chrono::seconds{o.conn_max_age_s};
-  c.expect_continue   = o.expect_continue;
+  c.max_connections         = o.write_connections;
+  c.queue_depth             = std::max<std::size_t>(1024, 2 * o.write_connections + 64);
+  c.write_split_bytes       = 64UL << 20;  // every object of this benchmark is one PUT
+  c.min_mtu                 = o.min_mtu;
+  c.so_sndbuf               = static_cast<int>(o.so_sndbuf);
+  c.dns_max_addresses       = o.dns_max_addresses;
+  c.dns_accumulate          = o.dns_accumulate;
+  c.conn_max_age            = std::chrono::seconds{o.conn_max_age_s};
+  c.expect_continue         = o.expect_continue;
+  c.send_zerocopy           = o.send_zerocopy;
+  c.send_zerocopy_min_bytes = o.zerocopy_min_bytes;
+  c.max_send_iovecs         = o.max_send_iovecs;
+  c.notsent_lowat           = static_cast<int>(o.notsent_lowat);
   c.validate();
   return c;
 }
@@ -463,6 +469,8 @@ struct write_result {
     res.drivers.mtu_rejects += s.mtu_rejects;
     res.drivers.timeouts += s.timeouts;
     res.drivers.errors += s.errors;
+    res.drivers.zerocopy_sends += s.zerocopy_sends;
+    res.drivers.zerocopy_copied += s.zerocopy_copied;
   }
   if (!samples.empty()) {
     auto const tx0   = samples.front().rx;
@@ -510,6 +518,50 @@ struct write_result {
   return res;
 }
 
+/// Objects whose ETag is not the MD5 of their bytes in host memory, on a few threads.
+[[nodiscard]] std::size_t verify_etags(std::vector<std::vector<put_job>> const& jobs)
+{
+  std::vector<put_job const*> all;
+  for (auto const& list : jobs) {
+    for (auto const& job : list) {
+      all.push_back(&job);
+    }
+  }
+  std::atomic<std::size_t> next{0};
+  std::atomic<std::size_t> bad{0};
+  std::vector<std::thread> pool;
+  for (std::size_t t = 0; t < 32; ++t) {
+    pool.emplace_back([&] {
+      auto* ctx = EVP_MD_CTX_new();
+      for (;;) {
+        auto const i = next.fetch_add(1);
+        if (i >= all.size()) { break; }
+        auto const& job = *all[i];
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned length = 0;
+        EVP_DigestInit_ex(ctx, EVP_md5(), nullptr);
+        for (auto const& seg : job.segments) {
+          EVP_DigestUpdate(ctx, seg.buffer, seg.size);
+        }
+        EVP_DigestFinal_ex(ctx, digest, &length);
+        std::string hex = "\"";
+        for (unsigned k = 0; k < length; ++k) {
+          char byte[3];
+          std::snprintf(byte, sizeof(byte), "%02x", static_cast<unsigned>(digest[k]));
+          hex += byte;
+        }
+        hex += "\"";
+        if (hex != job.object.etag) { bad.fetch_add(1); }
+      }
+      EVP_MD_CTX_free(ctx);
+    });
+  }
+  for (auto& t : pool) {
+    t.join();
+  }
+  return bad.load();
+}
+
 void print_write(write_result const& r)
 {
   std::vector<double> rates;
@@ -535,7 +587,11 @@ void print_write(write_result const& r)
             << std::setprecision(1) << (d.puts != 0 ? 1e3 * put_s / static_cast<double>(d.puts) : 0)
             << " ms, " << (r.wall > 0 ? put_s / r.wall : 0) << " in flight, "
             << (put_s > 0 ? to_gib(d.put_bytes) / put_s * 1024.0 : 0) << " MiB/s each), retries "
-            << d.retries << " (" << d.throttled << " throttled)\n"
+            << d.retries << " (" << d.throttled << " throttled)"
+            << (d.zerocopy_sends != 0 ? ", zero-copy sends " + std::to_string(d.zerocopy_sends) +
+                                          " (" + std::to_string(d.zerocopy_copied) + " copied)"
+                                      : std::string{})
+            << "\n"
             << "    cpu: irq " << r.cpu_irq.busy << " (" << r.cpu_irq.softirq << " softirq) of "
             << r.cpu_irq.cpus << ", other " << r.cpu_other.busy << " (" << r.cpu_other.system
             << " sys) of " << r.cpu_other.cpus << "; tcp";
@@ -576,6 +632,11 @@ void write_json(options const& o,
   w.field("convert_s", convert_s);
   w.field("write_connections", o.write_connections);
   w.field("write_endpoint", o.write_endpoint);
+  w.field("send_zerocopy", o.send_zerocopy);
+  w.field("zerocopy_min_bytes", o.zerocopy_min_bytes);
+  w.field("max_send_iovecs", o.max_send_iovecs);
+  w.field("notsent_lowat", o.notsent_lowat);
+  w.field("so_sndbuf", o.so_sndbuf);
   w.key("runs").begin_array();
   for (auto const& r : results) {
     w.begin_object()
@@ -594,7 +655,9 @@ void write_json(options const& o,
       .field("put_s", static_cast<double>(r.drivers.put_ns) * 1e-9)
       .field("retries", r.drivers.retries)
       .field("throttled", r.drivers.throttled)
-      .field("connects", r.drivers.connects);
+      .field("connects", r.drivers.connects)
+      .field("zerocopy_sends", r.drivers.zerocopy_sends)
+      .field("zerocopy_copied", r.drivers.zerocopy_copied);
     w.key("thread_gib_s").begin_array();
     for (auto const& t : r.per_thread) {
       w.value(t.seconds > 0 ? to_gib(t.bytes) / t.seconds : 0.0);
@@ -771,6 +834,14 @@ int run(int argc, char** argv)
         results.push_back(
           write_run(rt, o, write_authorizer, jobs, spill.bucket, threads, put_bytes, round));
         print_write(results.back());
+        if (o.verify) {
+          auto const bad = verify_etags(jobs);
+          std::cout << "    verify: "
+                    << (bad == 0 ? "every ETag is the MD5 of its bytes"
+                                 : std::to_string(bad) + " ETAGS DIFFER")
+                    << "\n";
+          if (bad != 0) { results.back().errors += bad; }
+        }
       }
     }
   }
