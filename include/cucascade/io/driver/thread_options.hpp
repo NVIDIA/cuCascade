@@ -40,6 +40,13 @@ struct thread_options {
   /// CPUs the worker may run on, narrowed to those the process is allowed.  A worker spins while
   /// I/O is in flight, so give it a CPU on the NUMA node of the memory it fills.
   std::vector<int> cpus{};
+  /// CPUs of the io-wq workers of the driver's ring (`io_uring_register_iowq_aff`), where the
+  /// requests the ring punts run: kTLS receives of a REST driver on EC2, which decrypt there.
+  /// Empty: they inherit the worker's CPUs, so a worker pinned to one CPU decrypts on that CPU
+  /// alone.  The kernel can only narrow: io-wq workers run on the CPUs of this set that the
+  /// worker may run on too (Linux 7.0, measured), so a wide io-wq needs a wide `cpus`.  Read by
+  /// the REST drivers.
+  std::vector<int> iowq_cpus{};
   /// Nice value, -20 (most favoured) to 19.
   std::optional<int> niceness{};
   /// Scheduler class and priority, e.g. `{scheduling_policy::fifo, 10}`.

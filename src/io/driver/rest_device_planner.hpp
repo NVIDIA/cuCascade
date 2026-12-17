@@ -27,6 +27,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <optional>
@@ -64,6 +65,17 @@ struct rest_planner_options {
   /// The most bytes between two ranges that a GET fetches through when no connection is free
   /// for a GET more.
   std::size_t bridge_bytes{512UL << 10};
+  /// Give back the part of a lease its chunk does not lay out (a chunk holds as many ranges as
+  /// the reader has connections for, which may be far less than the lease), so that staging is
+  /// held for bytes in flight only.  False keeps whole leases until their chunks are over.
+  bool trim_leases{true};
+  /// With `trim_leases`: a chunk ends before a run of the object it cannot hold whole (and a
+  /// chunk of its own can), rather than cutting it into two GETs.
+  bool whole_runs{true};
+  /// False: no copy to the device; a chunk's staging goes back as soon as its GETs are in, and
+  /// the destinations are left alone.  What the GETs and the staging cost without the copies,
+  /// for measurements.
+  bool copy_to_device{true};
 };
 
 /**
@@ -90,10 +102,12 @@ class rest_device_planner : private detail::device_planner<rest_device_planner<r
   rest_device_planner(arena_type::resource_type& staging,
                       rest_planner_options const& options,
                       reader_args_t&&... reader_args)
-    : planning(options.device),
+    : planning(options.device, options.copy_to_device),
       _reader(std::in_place, std::forward<reader_args_t>(reader_args)...),
       _arena(staging, sized(options.staging, _reader->depth())),
-      _bridge(options.bridge_bytes)
+      _bridge(options.bridge_bytes),
+      _trim_leases(options.trim_leases),
+      _whole_runs(options.trim_leases && options.whole_runs)
   {
     // A lease is out while its chunk fetches and, detached, while it copies.
     this->prepare(2 * _arena.slots(), _arena.max_lease_bytes() / _arena.block_size());
@@ -133,6 +147,14 @@ class rest_device_planner : private detail::device_planner<rest_device_planner<r
   /// The reader, for what is not a read into device memory: `stat`, `tail`, `list`, `warm`.
   [[nodiscard]] reader_t& reader() noexcept { return *_reader; }
 
+  /// The most staging bytes out in leases at once (fetching or copying) since the last call,
+  /// as the worker saw it at the end of its passes; and the staging held now.  Any thread.
+  [[nodiscard]] std::pair<std::size_t, std::size_t> take_staging_peak() noexcept
+  {
+    return {_leased_peak.exchange(0, std::memory_order_relaxed),
+            _held.load(std::memory_order_relaxed)};
+  }
+
  private:
   [[nodiscard]] static rest::detail::staging_arena_options sized(
     rest::detail::staging_arena_options options, std::size_t connections) noexcept
@@ -150,8 +172,19 @@ class rest_device_planner : private detail::device_planner<rest_device_planner<r
     return _arena.acquire(bytes);
   }
   void detach(rest::detail::staging_lease& lease) noexcept { std::ignore = _arena.detach(lease); }
+  void trim(rest::detail::staging_lease& lease, std::size_t bytes) noexcept
+  {
+    if (_trim_leases) { lease.shrink(bytes); }
+  }
+  [[nodiscard]] bool whole_runs() const noexcept { return _whole_runs; }
   void after_pass(bool idle) noexcept
   {
+    auto const now    = _arena.stats();
+    auto const leased = now.leased * _arena.block_size();
+    if (leased > _leased_peak.load(std::memory_order_relaxed)) {
+      _leased_peak.store(leased, std::memory_order_relaxed);  // only this thread raises it
+    }
+    _held.store(now.held * _arena.block_size(), std::memory_order_relaxed);
     if (idle) {
       _arena.settle();  // what a burst grew the staging by goes back
     } else {
@@ -175,6 +208,10 @@ class rest_device_planner : private detail::device_planner<rest_device_planner<r
   std::optional<reader_t> _reader;
   arena_type _arena;  ///< the worker's: touched from the reap hook only
   std::size_t const _bridge;
+  bool const _trim_leases;
+  bool const _whole_runs;
+  std::atomic<std::size_t> _leased_peak{0};  ///< see take_staging_peak
+  std::atomic<std::size_t> _held{0};
 };
 
 }  // namespace cucascade::io::driver

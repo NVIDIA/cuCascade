@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -105,6 +106,27 @@ struct rest_tail {
   std::vector<char> bytes;
 };
 
+/// Counters of a driver since it was made (see @c rest_driver::stats).
+struct rest_driver_stats {
+  std::uint64_t gets{0};       ///< GETs of ranges answered in full
+  std::uint64_t get_bytes{0};  ///< and their bytes
+  std::uint64_t get_ns{0};     ///< and the time each took, from its start on a connection
+  std::uint64_t puts{0};       ///< PUTs and multipart parts the store took
+  std::uint64_t put_bytes{0};  ///< and their bytes
+  std::uint64_t put_ns{0};     ///< and the time each took, from its start on a connection
+  std::uint64_t attempts{0};   ///< requests sent, retries included
+  std::uint64_t retries{0};    ///< attempts that failed for a reason that may pass
+  std::uint64_t throttled{0};  ///< of which the store asked to slow down (429, 503)
+  std::uint64_t connects{0};   ///< TCP connections opened
+  std::uint64_t ktls_sessions{0};
+  std::uint64_t userspace_tls_sessions{0};
+  std::uint64_t mtu_rejects{0};  ///< connections refused for a small MTU (`config.min_mtu`)
+  std::uint64_t mss_min{0};      ///< smallest and largest MSS seen; 0 = none
+  std::uint64_t mss_max{0};
+  std::uint64_t timeouts{0};  ///< exchanges that timed out or stalled
+  std::uint64_t errors{0};    ///< exchanges that failed in the transport
+};
+
 struct rest_options {
   /// Who signs the requests.  Required.
   std::shared_ptr<rest::request_authorizer> authorizer;
@@ -137,6 +159,10 @@ class rest_driver {
 
   /// Connections: requests in flight at once.
   [[nodiscard]] std::size_t depth() const noexcept { return _options.config.max_connections; }
+
+  /// The counters as the worker last published them (about every 100 ms, and when it stops).
+  /// Any thread.
+  [[nodiscard]] rest_driver_stats stats() const;
 
   /**
    * @brief Connect the idle connections to the store of @p bucket, so that the requests to come
@@ -172,6 +198,8 @@ class rest_driver {
   std::atomic<bool> _has_hook{false};
   std::atomic<int> _start{1};  ///< 1 while the worker sets up, then 0, or -1 with `_failure`
   std::exception_ptr _failure;
+  mutable std::mutex _stats_lock;
+  rest_driver_stats _stats;  ///< under `_stats_lock`, written by the worker
   std::thread _worker;
 };
 

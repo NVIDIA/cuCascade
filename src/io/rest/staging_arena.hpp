@@ -150,6 +150,13 @@ class staging_lease {
   /// Give the blocks back now.
   void reset() noexcept;
 
+  /**
+   * @brief Keep the first @p bytes of the lease (whole blocks) and give the rest back now: the
+   *        part a chunk turned out not to need.  A lease that holds a connection keeps at least
+   *        the floor (it brings that back when it goes).  Does not allocate.
+   */
+  void shrink(std::size_t bytes) noexcept;
+
  private:
   friend class staging_arena;
   staging_arena* _arena{nullptr};
@@ -256,6 +263,11 @@ class staging_arena {
   [[nodiscard]] std::size_t grow(std::size_t blocks) noexcept;
   void shrink_to(std::size_t target) noexcept;
   void release(std::uint32_t row_index, std::uint32_t count, bool detached) noexcept;
+  /// The blocks of @p row_index from @p keep on go back; returns how many the lease keeps.
+  [[nodiscard]] std::uint32_t give_back(std::uint32_t row_index,
+                                        std::uint32_t count,
+                                        std::uint32_t keep,
+                                        bool detached) noexcept;
   void refused() noexcept;
   void heed_peer() noexcept;
   /// Blocks the arena needs right now: those leased, and the floor of each lease-less connection.
@@ -303,6 +315,15 @@ inline std::span<std::byte* const> staging_lease::blocks() const noexcept
 inline std::size_t staging_lease::size_bytes() const noexcept
 {
   return _arena == nullptr ? 0 : _count * _arena->block_size();
+}
+
+inline void staging_lease::shrink(std::size_t bytes) noexcept
+{
+  if (_arena == nullptr) { return; }
+  auto const block = _arena->block_size();
+  auto const keep =
+    static_cast<std::uint32_t>(std::min<std::size_t>(_count, (bytes + block - 1) / block));
+  _count = _arena->give_back(_row, _count, keep, _detached);
 }
 
 inline void staging_lease::reset() noexcept

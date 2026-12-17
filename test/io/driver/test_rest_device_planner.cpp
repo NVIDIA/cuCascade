@@ -181,6 +181,108 @@ TEST_CASE("many segments of a few bytes come through the staging in chunks",
   CHECK(store.get_count() < 100);
 }
 
+TEST_CASE("segments out of file order are read as the runs they make in the file",
+          "[io][driver][planner][rest]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("row_group.parquet", object_size);
+  staging_blocks staging(16);
+  auto options                     = options_for(store, 4);
+  options.config.min_segment_bytes = 4 * mib;  // one GET per run
+  options.config.max_segment_bytes = 4 * mib;
+  planner reads(staging.mr, staging_of(2, 4), options);
+
+  // The column chunks of a row group in the order the columns were selected, as cuDF lists
+  // them: one run of the object, 50000 to 200000.
+  device_ranges read({{150000, 50000}, {50000, 50000}, {100000, 50000}});
+  auto bytes = reads.device_readv_async(object, read.segments, read.memory.stream);
+
+  CHECK(std::move(bytes).get(patience) == 150000);
+  CHECK(read.holds(object_size));
+  CHECK(asked_of(store) == std::vector<std::string>{"bytes=50000-199999"});
+}
+
+TEST_CASE("a chunk gives back the staging its ranges do not take", "[io][driver][planner][rest]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = 32 * mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("sparse.parquet", object_size);
+  // Thirty ranges of a block, a megabyte apart: one connection reads one at a time, and no GET
+  // reads through the gaps.  A lease is taken for what the request still needs, four blocks.
+  device_ranges::list ranges;
+  for (std::size_t i = 0; i < 30; ++i) {
+    ranges.emplace_back(i * mib, 10000);
+  }
+  staging_blocks staging(16);
+
+  auto peak_of = [&](bool trim) {
+    auto options         = staging_of(2, 4);
+    options.bridge_bytes = 0;
+    options.trim_leases  = trim;
+    planner reads(staging.mr, options, options_for(store, 1));
+    device_ranges read(ranges);
+    auto bytes = reads.device_readv_async(object, read.segments, read.memory.stream);
+    CHECK(std::move(bytes).get(patience) == 300000);
+    CHECK(read.holds(object_size));
+    return reads.take_staging_peak().first;
+  };
+  CHECK(peak_of(false) >= 4 * block);
+  CHECK(peak_of(true) < 4 * block);
+}
+
+TEST_CASE("a chunk ends before a run it cannot hold whole", "[io][driver][planner][rest]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = 4 * mib;
+  object_store store(patterned(object_size));
+  staging_blocks staging(16);
+  auto options                     = options_for(store, 4);
+  options.config.min_segment_bytes = 4 * mib;  // one GET per run of a chunk
+  options.config.max_segment_bytes = 4 * mib;
+  // Two runs of three blocks, far apart; a chunk holds four blocks.
+  device_ranges::list const ranges{{0, 3 * block}, {2 * mib, 3 * block}};
+
+  auto gets_of = [&](bool whole) {
+    std::string const key = whole ? "whole.parquet" : "split.parquet";
+    auto const object     = object_of(key, object_size);
+    auto planning         = staging_of(2, 4);
+    planning.bridge_bytes = 0;
+    planning.whole_runs   = whole;
+    planner reads(staging.mr, planning, options);
+    device_ranges read(ranges);
+    auto bytes = reads.device_readv_async(object, read.segments, read.memory.stream);
+    CHECK(std::move(bytes).get(patience) == 6 * block);
+    CHECK(read.holds(object_size));
+    return store.get_count(key);
+  };
+  CHECK(gets_of(false) == 3);  // the second run is cut where the first chunk ends
+  CHECK(gets_of(true) == 2);
+}
+
+TEST_CASE("a planner that makes no copies recycles its staging as the GETs come in",
+          "[io][driver][planner][rest]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("measured.parquet", object_size);
+  staging_blocks staging(8);
+  auto options           = staging_of(2, 2);  // two chunks of 128 KiB at most at a time
+  options.copy_to_device = false;
+  planner reads(staging.mr, options, options_for(store, 4));
+
+  device_ranges read({{1234, 600000}, {700000, 100}});
+  auto bytes = reads.device_readv_async(object, read.segments, read.memory.stream);
+
+  CHECK(std::move(bytes).get(patience) == 600100);
+  CHECK(read.holds(0));           // nothing reached the device
+  CHECK(store.get_count() >= 5);  // more chunks than the staging holds at once
+  CHECK(staging.used() <= 4);     // what the arena keeps: its slots' floor and growth
+}
+
 TEST_CASE("a REST device read past the end of the object yields the bytes there are",
           "[io][driver][planner][rest]")
 {

@@ -294,6 +294,32 @@ TEST_CASE("rest_reader reads every segment where the request says", "[io][driver
   CHECK(reader.depth() == 4);
 }
 
+TEST_CASE("a reader counts the GETs it made and the bytes they moved", "[io][driver][rest]")
+{
+  constexpr std::size_t object_size = mib;
+  object_store store(patterned(object_size));
+  rest_reader reader(options_for(store));
+  auto const object = object_of("counted.bin", object_size);
+  CHECK(reader.stats().gets == 0);
+
+  std::vector<std::uint8_t> buffer(300000);
+  std::vector<segment> segments{{1000, buffer.size(), buffer.data()}};
+  std::ignore = reader.enqueue({&object, segments}).get(patience);
+
+  // The worker publishes its counters as it goes idle.
+  auto const deadline = std::chrono::steady_clock::now() + patience;
+  auto stats          = reader.stats();
+  while (stats.get_bytes < buffer.size() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    stats = reader.stats();
+  }
+  CHECK(stats.get_bytes == buffer.size());
+  CHECK(stats.gets == static_cast<std::uint64_t>(store.get_count()));
+  CHECK(stats.attempts >= stats.gets);
+  CHECK(stats.retries == 0);
+  CHECK(stats.get_ns > 0);
+}
+
 TEST_CASE("a read that passes the end of the object reports the bytes it got", "[io][driver][rest]")
 {
   constexpr std::size_t object_size = 10000;

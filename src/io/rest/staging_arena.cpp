@@ -189,6 +189,24 @@ void staging_arena::release(std::uint32_t row_index, std::uint32_t count, bool d
   }
 }
 
+std::uint32_t staging_arena::give_back(std::uint32_t row_index,
+                                       std::uint32_t count,
+                                       std::uint32_t keep,
+                                       bool detached) noexcept
+{
+  // An attached lease stands for a connection's floor (invariant I): it keeps that much.
+  if (!detached) { keep = std::max<std::uint32_t>(keep, static_cast<std::uint32_t>(_floor)); }
+  if (keep >= count) { return count; }
+  auto* const blocks = row(row_index);
+  _free.insert(_free.end(), blocks + keep, blocks + count);  // within capacity: cannot allocate
+  _stats.leased -= count - keep;
+  if (_trimming) {
+    shrink_to(_retain);
+    _trimming = _held > _retain;
+  }
+  return keep;
+}
+
 std::size_t staging_arena::grow(std::size_t blocks) noexcept
 {
   if (_pressured && std::chrono::steady_clock::now() < _retry_at) { return 0; }

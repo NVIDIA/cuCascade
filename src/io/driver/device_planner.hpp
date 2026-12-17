@@ -112,6 +112,9 @@ inline constexpr std::size_t planner_alignment = 4096;
  *     that still needs @p bytes of it, of whole blocks: as much as one copy is to move, less
  *     when that is all there is, and empty when there is none to be had now
  *   - `void detach(lease_t&) noexcept`: the lease's chunk has stopped reading
+ *   - `void trim(lease_t&, std::size_t bytes) noexcept`, optionally: the chunk lays out only the
+ *     first @p bytes of its lease; the rest may go back
+ *   - `bool whole_runs() const noexcept`, optionally: see the default below
  *   - `void after_pass(bool idle) noexcept`: a pass is over; @p idle when nothing is in flight
  *   - `std::size_t block_size() const noexcept`: of the staging, a multiple of 4 KiB
  *   - `std::size_t chunk_transfers(std::size_t free_slots) const noexcept`: the most
@@ -138,8 +141,21 @@ class device_planner {
   /// room for a transfer more.
   [[nodiscard]] std::size_t bridge() const noexcept { return 0; }
 
+  /// The chunk of @p lease uses only its first @p bytes: a planner whose staging can take the
+  /// rest back says so here.  By default the lease keeps it until the chunk is over.
+  void trim(lease_t& /*lease*/, std::size_t /*bytes*/) noexcept {}
+
+  /// Whether a chunk ends before a run of the file that it cannot hold whole (and the next
+  /// chunk can), instead of reading part of it: for a planner that trims its leases, so that
+  /// the room left costs nothing.
+  [[nodiscard]] bool whole_runs() const noexcept { return false; }
+
   /// @param device The GPU of the destinations and of the callers' streams.
-  explicit device_planner(int device) : _device(device) {}
+  /// @param copies False: no copy to the device is made.  A chunk's bytes stay in its staging,
+  ///               which goes back as soon as its reads are over, and a request is done with
+  ///               its last read: what the reads and the staging cost without the copies, for
+  ///               measurements.  The destinations are left alone.
+  explicit device_planner(int device, bool copies = true) : _device(device), _copies(copies) {}
 
   ~device_planner()
   {
@@ -216,6 +232,15 @@ class device_planner {
     if (staging == 0) { return exec::make_semi_future(std::size_t{0}); }
     auto request = std::make_unique<job>(
       std::move(file), limit, segments, staging, stream != nullptr ? stream : _own);
+    // Bytes that follow each other in the file are one transfer only when they come one after
+    // the other: a request whose segments are out of order (cuDF lists a row group's column
+    // chunks in the order the columns were selected) is planned from a copy in file order.
+    auto const by_offset = [](segment const& a, segment const& b) { return a.offset < b.offset; };
+    if (!std::is_sorted(segments.begin(), segments.end(), by_offset)) {
+      request->sorted.assign(segments.begin(), segments.end());
+      std::stable_sort(request->sorted.begin(), request->sorted.end(), by_offset);
+      request->segments = request->sorted;
+    }
     auto result = request->done.get_semi_future();
 
     // A copy queued behind unfinished work of its stream holds up the copies of other streams.
@@ -306,7 +331,8 @@ class device_planner {
 
     file_t file;
     std::uint64_t limit;
-    std::span<segment const> segments;  ///< the caller's: not read once the caller is told
+    std::span<segment const> segments;  ///< the caller's, or `sorted`: not read once told
+    std::vector<segment> sorted;        ///< the caller's in file order, when they were not
     exec::promise<std::size_t> done;
     job* next{nullptr};         ///< the request made after this one
     cudaStream_t stream;        ///< where its copies are queued
@@ -414,7 +440,10 @@ class device_planner {
       if (!lease) { break; }  // none to be had: some comes back with a chunk
       auto& c = *_idle.back();
       _idle.pop_back();
-      plan(c, *request, std::move(lease), self().chunk_transfers(free_slots));
+      auto const used = plan(c, *request, std::move(lease), self().chunk_transfers(free_slots));
+      // A lease is taken for what the request still needs; the chunk may hold less (as many
+      // ranges as the reader had room for), and the rest of the lease serves the next chunk.
+      self().trim(c.lease, used);
       free_slots -= std::min(free_slots, transfers(c));
       if (request->index == request->segments.size()) { _pending = request->next; }
       try {
@@ -433,8 +462,9 @@ class device_planner {
   }
 
   /// Fill @p c with the next bytes of @p request that fit @p lease and @p reads transfers: the
-  /// block-aligned file ranges around them, laid end to end in the lease's blocks.
-  void plan(chunk& c, job& request, lease_t lease, std::size_t reads) noexcept
+  /// block-aligned file ranges around them, laid end to end in the lease's blocks.  Returns the
+  /// staging bytes laid out, from the start of the lease.
+  std::size_t plan(chunk& c, job& request, lease_t lease, std::size_t reads) noexcept
   {
     c.owner = &request;
     c.lease = std::move(lease);
@@ -487,6 +517,21 @@ class device_planner {
       auto const bridged = stop < low && transfers(c) == reads && begin - stop <= self().bridge() &&
                            begin - stop < room - used;
       if (bridged) { low = stop; }
+      // A new transfer whose run (the bytes that follow each other in the file from here) does
+      // not fit what is left of the lease, but would fit a lease of its own, starts the next
+      // chunk rather than being cut in two (two shorter transfers instead of one).  For a
+      // planner that takes back what a chunk leaves of its lease (`whole_runs`).
+      if (self().whole_runs() && !c.host.empty() && stop != low && !bridged) {
+        auto run_end = std::min(up(end), request.limit);
+        for (auto j = request.index + 1;
+             j < request.segments.size() && run_end - low <= room - used;
+             ++j) {
+          auto const& next = request.segments[j];
+          if (down(next.offset) > run_end) { break; }
+          run_end = std::max(run_end, std::min(up(request.end_of(next)), request.limit));
+        }
+        if (run_end - low > room - used && run_end - low <= room) { break; }
+      }
       auto const window =
         std::min<std::uint64_t>(std::min(up(end), request.limit) - low, room - used);
       if (window == 0) { break; }
@@ -532,6 +577,7 @@ class device_planner {
       request.staging -= need(begin, end) - need(begin + take, end);
       request.planned += take;
     }
+    return used;
   }
 
   /// The read of @p c is over: its copies join the pass's batch, unless the caller's stream is
@@ -553,6 +599,12 @@ class device_planner {
     }
     if (c.bytes == 0) {  // the request failed, or the file ended before these bytes
       drop(c);
+      return;
+    }
+    if (!_copies) {  // the bytes are where they stay: the staging goes back now
+      --request.unqueued;
+      request.bytes += c.bytes;
+      release(c);
       return;
     }
     self().detach(c.lease);  // the staging no longer needs a reader's place
@@ -738,6 +790,7 @@ class device_planner {
   }
 
   int const _device;
+  bool const _copies;                    ///< see the constructor
   std::vector<chunk> _chunks;            ///< as many as the staging has leases
   std::vector<chunk*> _idle;             ///< not in use
   std::vector<chunk*> _reading;          ///< read in flight

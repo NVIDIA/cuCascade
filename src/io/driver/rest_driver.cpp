@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <optional>
@@ -256,6 +257,7 @@ struct rest_driver::worker {
     std::size_t complete_attempt{0};  ///< complete: sent again after 200 with an error inside
     bool stale_retried{false};        ///< had its free go at a new connection
     bool fresh{false};                ///< wants a new connection
+    clock_type::time_point began{};   ///< when it was last started on a connection
     bool unanswered{false};           ///< went out whole once and no answer came
     clock_type::time_point due{};     ///< when it is sent again
     call* next{nullptr};              ///< the next one ready, or spare
@@ -318,6 +320,7 @@ struct rest_driver::worker {
     o.register_ring_fd     = cfg.register_ring_fd;
     o.iowq_max_unbound     = cfg.iowq_max_unbound;
     o.iowq_max_bound       = cfg.iowq_max_bound;
+    o.iowq_cpus            = d._options.thread.iowq_cpus;
     o.keepalive_idle_s     = cfg.keepalive_idle_s;
     o.keepalive_interval_s = cfg.keepalive_interval_s;
     o.keepalive_count      = cfg.keepalive_count;
@@ -358,6 +361,7 @@ struct rest_driver::worker {
       // Whoever queues something from now on sees the flag and writes the descriptor; what was
       // queued before is seen here.
       if (timeout != 0) {
+        publish(true);  // what stats() says is exact while the worker sleeps
         std::ignore = d._asleep.exchange(true);
         if (d._inbox.size_approx() != 0) { timeout = 0; }
       }
@@ -401,7 +405,9 @@ struct rest_driver::worker {
       }
       poked = poked && d._has_hook.load(std::memory_order_relaxed);
     }
+    publish(false);
     if (!stopping) { return true; }
+    publish(true);
     shut(std::make_exception_ptr(std::system_error(
       std::make_error_code(std::errc::operation_canceled), "rest driver: shut down")));
     return false;
@@ -544,6 +550,33 @@ struct rest_driver::worker {
     }
   }
 
+  /// Hand the counters to `stats()`: about every 100 ms, or now when @p now.  Never waits for a
+  /// reader of them.
+  void publish(bool now)
+  {
+    auto const at = clock_type::now();
+    if (!now && at - published < std::chrono::milliseconds{100}) { return; }
+    published = at;
+    if (transport) {
+      auto const& t              = transport->counters();
+      ctr.connects               = t.connects;
+      ctr.ktls_sessions          = t.ktls_sessions;
+      ctr.userspace_tls_sessions = t.userspace_tls_sessions;
+      ctr.mtu_rejects            = t.mtu_rejects;
+      ctr.mss_min                = t.mss_min;
+      ctr.mss_max                = t.mss_max;
+      ctr.timeouts               = t.timeouts + t.stalls;
+      ctr.errors                 = t.errors;
+    }
+    std::unique_lock lock(d._stats_lock, std::defer_lock);
+    if (now) {
+      lock.lock();
+    } else if (!lock.try_lock()) {
+      return;
+    }
+    d._stats = ctr;
+  }
+
   // ---- connections ----------------------------------------------------------------------------
 
   /// The connection used most recently that is still up (its congestion window is open), or for
@@ -573,6 +606,8 @@ struct rest_driver::worker {
   {
     running[slot] = &c;
     metadata_running += metadata(c.what) ? 1U : 0U;
+    ++ctr.attempts;
+    c.began = clock_type::now();
     try {
       transport->submit(slot, request(c));
     } catch (net::transport_fatal_error const&) {
@@ -839,7 +874,23 @@ struct rest_driver::worker {
     }
     std::exception_ptr error;
     switch (judge(c, r, code, why, error)) {
-      case verdict::done: settle(c, nullptr); return;
+      case verdict::done:
+        if (c.what == verb::get || c.what == verb::put || c.what == verb::part) {
+          auto const took = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(clock_type::now() - c.began)
+              .count());
+          if (c.what == verb::get) {
+            ++ctr.gets;
+            ctr.get_bytes += c.size;
+            ctr.get_ns += took;
+          } else {
+            ++ctr.puts;
+            ctr.put_bytes += c.size;
+            ctr.put_ns += took;
+          }
+        }
+        settle(c, nullptr);
+        return;
       case verdict::waiting: return;
       case verdict::again: retry(c, r.meta, false, code, why); return;
       case verdict::resign: retry(c, r.meta, true, code, why); return;
@@ -1066,6 +1117,8 @@ struct rest_driver::worker {
   {
     auto& attempt    = sign ? c.auth_attempt : c.attempt;
     auto const limit = sign ? cfg.max_auth_retry_attempts : cfg.max_retry_attempts;
+    ++ctr.retries;
+    if (meta.status == 503 || meta.status == 429) { ++ctr.throttled; }
     if (attempt + 1 >= limit) {
       settle(c, failure(c, code, "exhausted retries (" + why + ")"));
       return;
@@ -1264,6 +1317,8 @@ struct rest_driver::worker {
   std::uint64_t backlog{0};                       ///< bytes of reads that no GET has yet
   std::size_t metadata_running{0};                ///< connections on short requests
   std::exception_ptr broken;                      ///< what took the worker out of service
+  rest_driver_stats ctr;                          ///< counters, published to the driver
+  clock_type::time_point published{};             ///< when they last were
   bool again{false};     ///< the feeder asked to be called on the next pass too
   bool poked{false};     ///< a poke has come off the queue since the feeder was last called
   bool stopping{false};  ///< the driver is being destroyed
@@ -1357,6 +1412,12 @@ void rest_driver::worker_loop()
 }
 
 // ---- the reader ---------------------------------------------------------------------------------
+
+rest_driver_stats rest_driver::stats() const
+{
+  std::lock_guard const lock(_stats_lock);
+  return _stats;
+}
 
 rest_reader::rest_reader(rest_options options) : rest_driver(false, std::move(options)) {}
 
