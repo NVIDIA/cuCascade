@@ -59,6 +59,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -533,6 +534,42 @@ TEST_CASE("Growing a device reservation partly over bytes allocated past it char
   mr->reset_stream_reservation(stream);
   CHECK(mr->get_total_allocated_bytes() == baseline);
   CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("Reservation growth uses a bounded deficit", "[reservation_aware][reservation_growth]")
+{
+  struct recording_arena final : reserved_arena {
+    using reserved_arena::reserved_arena;
+
+    bool grow_by(std::size_t bytes) override
+    {
+      attempts.push_back(bytes);
+      return false;
+    }
+
+    void shrink_to_fit() override {}
+
+    std::vector<std::size_t> attempts;
+  } arena(4 * chunk);
+
+  auto const stream = ::cuda::stream_ref{cudaStream_t{nullptr}};
+  SECTION("A request covered by the current reservation does not call grow")
+  {
+    increase_reservation_limit_policy policy;
+    policy.handle_over_reservation(stream, 2 * chunk, chunk, &arena);
+    policy.handle_over_reservation(stream, 3 * chunk, chunk, &arena);
+    CHECK(arena.attempts.empty());
+  }
+
+  SECTION("Excessive padding falls back to the required growth")
+  {
+    increase_reservation_limit_policy policy(std::numeric_limits<double>::max());
+    auto const max_growth = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) -
+                            static_cast<std::size_t>(arena.size());
+    REQUIRE_THROWS_AS(policy.handle_over_reservation(stream, 4 * chunk, chunk, &arena),
+                      rmm::out_of_memory);
+    REQUIRE((arena.attempts == std::vector<std::size_t>{max_growth, chunk}));
+  }
 }
 
 TEST_CASE("A policy that grows a device reservation charges the triggering allocation once",

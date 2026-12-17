@@ -22,6 +22,8 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <limits>
+
 namespace cucascade {
 namespace memory {
 
@@ -120,13 +122,25 @@ void increase_reservation_limit_policy::handle_over_reservation(
 {
   if (!reserved_bytes) { RMM_FAIL("No reservation set for stream", rmm::out_of_memory); }
 
-  std::size_t post_allocation_size = current_allocated + requested_bytes;
-  auto current_reserved = static_cast<std::size_t>(std::max(int64_t{0}, reserved_bytes->size()));
-  std::size_t extra_space_needed = post_allocation_size - current_reserved;
+  constexpr auto max_arena_size = static_cast<std::size_t>(std::numeric_limits<int64_t>::max());
+  if (current_allocated > max_arena_size || requested_bytes > max_arena_size - current_allocated) {
+    RMM_FAIL("Requested stream reservation exceeds the representable size", rmm::out_of_memory);
+  }
 
-  // Add padding to avoid frequent increases
-  std::size_t padded_reservation =
-    static_cast<std::size_t>(static_cast<double>(extra_space_needed) * _padding_factor);
+  auto const post_allocation_size = current_allocated + requested_bytes;
+  auto const current_reserved =
+    static_cast<std::size_t>(std::max(int64_t{0}, reserved_bytes->size()));
+  if (post_allocation_size <= current_reserved) { return; }
+
+  auto const extra_space_needed = post_allocation_size - current_reserved;
+  auto const max_growth         = max_arena_size - current_reserved;
+  auto const padded             = static_cast<long double>(extra_space_needed) * _padding_factor;
+  auto padded_reservation       = extra_space_needed;
+  if (padded >= static_cast<long double>(max_growth)) {
+    padded_reservation = max_growth;
+  } else if (padded > static_cast<long double>(extra_space_needed)) {
+    padded_reservation = static_cast<std::size_t>(padded);
+  }
 
   // Try to grow the reservation
   if (!reserved_bytes->grow_by(padded_reservation)) {
@@ -135,7 +149,7 @@ void increase_reservation_limit_policy::handle_over_reservation(
       // If we can't even grow to what we need, throw an error
       RMM_FAIL("Failed to increase stream reservation from " +
                  std::to_string(reserved_bytes->size()) + " to " +
-                 std::to_string(extra_space_needed) + " bytes",
+                 std::to_string(post_allocation_size) + " bytes",
                rmm::out_of_memory);
     }
   }
