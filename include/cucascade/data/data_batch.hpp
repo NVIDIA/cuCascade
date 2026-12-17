@@ -304,10 +304,10 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
   void set_data(std::unique_ptr<idata_representation> data);
 
   /**
-   * @brief Publish the sizes of the held representation for the lock-free size getters.
-   * @warning Call after every assignment to _data, while no other thread can replace it.
+   * @brief Install a representation and publish its sizes after any conversion has completed.
+   * @warning Requires construction or exclusive access to the batch.
    */
-  void record_data_sizes();
+  void install_data(std::unique_ptr<idata_representation> data);
 
   struct reader_event_pool {
     // Events are stored as a pending prefix followed by reusable completed events. This bounds
@@ -761,14 +761,11 @@ class mutable_data_batch {
   void install_converted_representation(std::unique_ptr<idata_representation> new_representation,
                                         ::cuda::stream_ref stream)
   {
-    auto old_representation = std::move(_batch->_data);
-    _batch->_data           = std::move(new_representation);
-    _batch->record_data_sizes();
-
-    bool needs_sync = old_representation != nullptr &&
-                      (old_representation->get_current_tier() == memory::Tier::GPU ||
-                       _batch->_data->get_current_tier() == memory::Tier::GPU);
-    if (needs_sync) { stream.sync(); }
+    if (_batch->_data->get_current_tier() == memory::Tier::GPU ||
+        (new_representation && new_representation->get_current_tier() == memory::Tier::GPU)) {
+      stream.sync();
+    }
+    _batch->install_data(std::move(new_representation));
   }
 
   // INVARIANT: _batch must be declared before _lock -- destruction order is load-bearing.
