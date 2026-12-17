@@ -62,6 +62,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -468,6 +469,57 @@ TEST_CASE("An explicitly supplied pool handle overrides upstream introspection",
   } catch (const cucascade_out_of_memory& e) {
     CHECK(e.pool_handle == explicit_pool);
     CHECK(e.pool_handle != async_mr.pool_handle());
+  }
+}
+
+TEST_CASE("GPU reservation teardown is safe in both tracking modes",
+          "[reservation_aware][reservation_lifetime][gpu]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  auto const stream = ::cuda::stream_ref{cudaStream_t{nullptr}};
+  auto const space  = specific_memory_space{Tier::GPU, 0};
+
+  SECTION("A stream reservation is released during resource teardown")
+  {
+    auto memory = make_gpu_memory(64 * chunk);
+    auto* mr    = gpu_adaptor(*memory);
+    REQUIRE(mr != nullptr);
+    auto reservation = memory->request_reservation(space, chunk);
+    REQUIRE(reservation != nullptr);
+    REQUIRE(mr->attach_reservation_to_tracker(stream, std::move(reservation)));
+    CHECK(mr->get_active_reservation_count() == 1);
+    memory.reset();
+  }
+
+  SECTION("A worker releases its per-thread reservation after resource teardown")
+  {
+    using namespace std::chrono_literals;
+    auto memory = make_gpu_memory(64 * chunk, false);
+    auto* mr    = gpu_adaptor(*memory);
+    REQUIRE(mr != nullptr);
+    auto reservation = memory->request_reservation(space, chunk);
+    REQUIRE(reservation != nullptr);
+
+    std::promise<bool> attached;
+    std::promise<void> destroy_worker;
+    auto ready   = attached.get_future();
+    auto release = destroy_worker.get_future();
+    std::jthread worker([&, reservation = std::move(reservation)]() mutable {
+      try {
+        attached.set_value(mr->attach_reservation_to_tracker(stream, std::move(reservation)));
+      } catch (...) {
+        attached.set_exception(std::current_exception());
+      }
+      release.wait_for(5s);
+    });
+
+    REQUIRE(ready.wait_for(5s) == std::future_status::ready);
+    REQUIRE(ready.get());
+    CHECK(mr->get_active_reservation_count() == 1);
+    memory.reset();
+    destroy_worker.set_value();
+    worker.join();
   }
 }
 
