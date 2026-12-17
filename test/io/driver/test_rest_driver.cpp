@@ -1047,6 +1047,57 @@ TEST_CASE("rest_writer puts a small object in one request", "[io][driver][rest]"
   CHECK_FALSE(requests[0].if_none_match);
 }
 
+TEST_CASE("rest_writer sends bodies without copying them when asked", "[io][driver][rest]")
+{
+  object_store store(patterned(100));
+  auto options                           = options_for(store, 2);
+  options.config.send_zerocopy           = true;
+  options.config.send_zerocopy_min_bytes = 4096;
+  options.config.notsent_lowat           = 1 << 20;
+  rest_writer writer(options);
+
+  // The body is the caller's until the write is done, whenever the kernel lets go of its pages
+  // (over the loopback it copies them; under RLIMIT_MEMLOCK a send is copied in the first place).
+  for (std::size_t i = 0; i < 3; ++i) {
+    host_object source((3 << 20) + 12345 * i, 7);
+    auto const key = "zc-" + std::to_string(i) + ".bin";
+    auto object    = object_of(key, 0);
+    std::ignore    = writer.enqueue({&object, source.segments}).get(patience);
+    REQUIRE(store.stored_object(key));
+    CHECK(*store.stored_object(key) == source.content);
+    CHECK(object.size == source.content.size());
+  }
+
+  auto const deadline = std::chrono::steady_clock::now() + patience;
+  auto stats          = writer.stats();
+  while (stats.puts < 3 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    stats = writer.stats();
+  }
+  CHECK(stats.puts == 3);
+  CHECK(stats.zerocopy_sends > 0);
+}
+
+TEST_CASE("bodies are sent one buffer at a time or gathered, as configured", "[io][driver][rest]")
+{
+  object_store store(patterned(100));
+  for (std::size_t const iovecs : {std::size_t{1}, std::size_t{3}, std::size_t{64}}) {
+    for (bool const zerocopy : {false, true}) {
+      auto options                           = options_for(store, 1);
+      options.config.max_send_iovecs         = iovecs;
+      options.config.send_zerocopy           = zerocopy;
+      options.config.send_zerocopy_min_bytes = 1;
+      rest_writer writer(options);
+      host_object source(1 << 20, 9);
+      auto const key = "iov-" + std::to_string(iovecs) + (zerocopy ? "-zc" : "") + ".bin";
+      auto object    = object_of(key, 0);
+      std::ignore    = writer.enqueue({&object, source.segments}).get(patience);
+      REQUIRE(store.stored_object(key));
+      CHECK(*store.stored_object(key) == source.content);
+    }
+  }
+}
+
 TEST_CASE("an object without bytes is written all the same", "[io][driver][rest]")
 {
   object_store store(patterned(100));

@@ -108,16 +108,19 @@ struct rest_tail {
 
 /// Counters of a driver since it was made (see @c rest_driver::stats).
 struct rest_driver_stats {
-  std::uint64_t gets{0};       ///< GETs of ranges answered in full
-  std::uint64_t get_bytes{0};  ///< and their bytes
-  std::uint64_t get_ns{0};     ///< and the time each took, from its start on a connection
-  std::uint64_t puts{0};       ///< PUTs and multipart parts the store took
-  std::uint64_t put_bytes{0};  ///< and their bytes
-  std::uint64_t put_ns{0};     ///< and the time each took, from its start on a connection
-  std::uint64_t attempts{0};   ///< requests sent, retries included
-  std::uint64_t retries{0};    ///< attempts that failed for a reason that may pass
-  std::uint64_t throttled{0};  ///< of which the store asked to slow down (429, 503)
-  std::uint64_t connects{0};   ///< TCP connections opened
+  std::uint64_t gets{0};              ///< GETs of ranges answered in full
+  std::uint64_t get_bytes{0};         ///< and their bytes
+  std::uint64_t get_ns{0};            ///< and the time each took, from its start on a connection
+  std::uint64_t puts{0};              ///< PUTs and multipart parts the store took
+  std::uint64_t put_bytes{0};         ///< and their bytes
+  std::uint64_t put_ns{0};            ///< and the time each took, from its start on a connection
+  std::uint64_t zerocopy_sends{0};    ///< sends without a copy (`config.send_zerocopy`)
+  std::uint64_t zerocopy_copied{0};   ///< of which the kernel copied after all
+  std::uint64_t zerocopy_refused{0};  ///< refused for RLIMIT_MEMLOCK, and copied instead
+  std::uint64_t attempts{0};          ///< requests sent, retries included
+  std::uint64_t retries{0};           ///< attempts that failed for a reason that may pass
+  std::uint64_t throttled{0};         ///< of which the store asked to slow down (429, 503)
+  std::uint64_t connects{0};          ///< TCP connections opened
   std::uint64_t ktls_sessions{0};
   std::uint64_t userspace_tls_sessions{0};
   std::uint64_t mtu_rejects{0};  ///< connections refused for a small MTU (`config.min_mtu`)

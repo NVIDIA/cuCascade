@@ -210,6 +210,18 @@ struct transport_options {
   int keepalive_count{0};
   int so_rcvbuf{0};
   int so_sndbuf{0};
+  /// TCP_NOTSENT_LOWAT of every connection, in bytes (0: the system's): how much a send may
+  /// leave unsent in the socket before it returns.
+  int notsent_lowat{0};
+  /// Zero-copy sends (IORING_OP_SEND_ZC / SENDMSG_ZC) on plain-TCP connections: the kernel
+  /// sends from the caller's pages instead of copying them, and an exchange is reported once it
+  /// has let go of them (its notifications are in).  Send windows of fewer bytes are copied,
+  /// and so is a send the kernel refuses for RLIMIT_MEMLOCK (the pages it pins count there).
+  bool send_zerocopy{false};
+  std::size_t send_zerocopy_min_bytes{64 * KiB};
+  /// iovecs one send takes at most: 1 sends one buffer per call (send / send_zc), more gather
+  /// them into one sendmsg / sendmsg_zc.  [1, 1024].
+  std::size_t max_send_iovecs{64};
   int busy_poll_us{0};
   unsigned tcp_user_timeout_ms{0};
   bool close_with_rst{true};
@@ -341,6 +353,10 @@ struct transport_counters {
   std::uint64_t mtu_fallbacks{0};
   std::uint64_t mss_min{0};  ///< 0 = none observed
   std::uint64_t mss_max{0};
+  std::uint64_t zc_sends{0};    ///< zero-copy sends issued
+  std::uint64_t zc_copied{0};   ///< of which the kernel copied after all
+  std::uint64_t zc_parked{0};   ///< exchanges held until their notifications were in
+  std::uint64_t zc_refused{0};  ///< refused for want of lockable memory, and copied instead
 };
 
 class uring_transport {
@@ -416,6 +432,8 @@ class uring_transport {
   void start_exchange(std::size_t index);
   void send(std::size_t index);
   void on_sent(std::size_t index, std::size_t bytes);
+  /// A zero-copy send of @p index no longer holds the caller's pages (@p res: its usage).
+  void on_zc_notif(std::size_t index, int res);
   void receive(std::size_t index);
   void on_receive(std::size_t index, int res);
   void on_drain(std::size_t index, int res);

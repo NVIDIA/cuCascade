@@ -47,6 +47,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -283,6 +284,14 @@ struct uring_transport::connection {
   std::size_t connect_tries{0};
   unsigned mtu_rejects{0};
 
+  // ---- zero-copy sends ----
+  std::uint32_t zc_notifs{0};  ///< notifications still to come for the exchange's sends
+  bool zc_sent{false};         ///< the send in flight is a zero-copy one
+  bool zc_refused{false};      ///< the kernel refused it the pages: copy the next send
+  /// The exchange's completion, held while zero-copy notifications are outstanding: until then
+  /// the kernel may still read the caller's body.
+  std::optional<uring_transport::completion> parked;
+
   // ---- exchange ----
   bool has_request{false};
   exchange x;
@@ -479,7 +488,7 @@ int uring_transport::timeout_ms() const noexcept
 bool uring_transport::busy(std::size_t slot) const noexcept
 {
   auto const& c = *_slots.at(slot);
-  return c.has_request || c.pending || c.cancel_pending;
+  return c.has_request || c.pending || c.cancel_pending || c.parked.has_value();
 }
 
 bool uring_transport::established(std::size_t slot) const noexcept
@@ -679,6 +688,14 @@ std::vector<uring_transport::completion>& uring_transport::poll()
     }
     auto const index = static_cast<std::size_t>((id & ~cancel_bit) - 1);
     auto& c          = *_slots.at(index);
+    // A zero-copy send posts its result (F_MORE: a notification follows) and, once the kernel
+    // has let go of the pages, a notification under the same id.  The notification is no
+    // operation of the connection's.
+    if ((flags & IORING_CQE_F_NOTIF) != 0) {
+      on_zc_notif(index, result);
+      continue;
+    }
+    if ((flags & IORING_CQE_F_MORE) != 0) { ++c.zc_notifs; }
     if ((id & cancel_bit) != 0) {
       c.cancel_pending = false;
     } else {
@@ -987,6 +1004,9 @@ void uring_transport::open_socket(std::size_t index)
   if (_opts.so_sndbuf > 0) {
     (void)::setsockopt(c.fd, SOL_SOCKET, SO_SNDBUF, &_opts.so_sndbuf, sizeof(int));
   }
+  if (_opts.notsent_lowat > 0) {
+    (void)::setsockopt(c.fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &_opts.notsent_lowat, sizeof(int));
+  }
   if (_opts.busy_poll_us > 0) {
     (void)::setsockopt(c.fd, SOL_SOCKET, SO_BUSY_POLL, &_opts.busy_poll_us, sizeof(int));
   }
@@ -1213,19 +1233,46 @@ void uring_transport::send(std::size_t index)
     receive(index);
     return;
   }
-  auto const window = std::span<iovec const>{c.tx.data() + c.tx_idx,
-                                             std::min(c.tx.size() - c.tx_idx, max_send_iovecs)};
-  auto* entry       = sqe(index + 1);
+  auto const most = c.kind == conn_kind::user
+                      ? max_send_iovecs
+                      : std::clamp<std::size_t>(_opts.max_send_iovecs, 1, 1024);
+  auto const window =
+    std::span<iovec const>{c.tx.data() + c.tx_idx, std::min(c.tx.size() - c.tx_idx, most)};
+  auto* entry   = sqe(index + 1);
+  bool zerocopy = false;
+  if (_opts.send_zerocopy && c.kind == conn_kind::plain) {
+    std::size_t bytes = 0;
+    for (auto const& v : window) {
+      bytes += v.iov_len;
+    }
+    zerocopy = bytes >= _opts.send_zerocopy_min_bytes && !std::exchange(c.zc_refused, false);
+  }
+  c.zc_sent = zerocopy;
   if (c.kind == conn_kind::user) {
     c.stream->prep_send(entry, window);
   } else if (window.size() == 1) {
-    io_uring_prep_send(entry, c.fd, window[0].iov_base, window[0].iov_len, send_msg_flags);
+    if (zerocopy) {
+      io_uring_prep_send_zc(entry,
+                            c.fd,
+                            window[0].iov_base,
+                            window[0].iov_len,
+                            send_msg_flags,
+                            IORING_SEND_ZC_REPORT_USAGE);
+    } else {
+      io_uring_prep_send(entry, c.fd, window[0].iov_base, window[0].iov_len, send_msg_flags);
+    }
   } else {
     c.txmsg            = msghdr{};
     c.txmsg.msg_iov    = const_cast<iovec*>(window.data());
     c.txmsg.msg_iovlen = window.size();
-    io_uring_prep_sendmsg(entry, c.fd, &c.txmsg, static_cast<unsigned>(send_msg_flags));
+    if (zerocopy) {
+      io_uring_prep_sendmsg_zc(entry, c.fd, &c.txmsg, static_cast<unsigned>(send_msg_flags));
+      entry->ioprio |= IORING_SEND_ZC_REPORT_USAGE;
+    } else {
+      io_uring_prep_sendmsg(entry, c.fd, &c.txmsg, static_cast<unsigned>(send_msg_flags));
+    }
   }
+  if (zerocopy) { ++_ctr.zc_sends; }
   c.cur     = op::send;
   c.pending = true;
   ++_ctr.sends;
@@ -1246,6 +1293,17 @@ void uring_transport::on_sent(std::size_t index, std::size_t bytes)
     if (v.iov_len == 0) { ++c.tx_idx; }
   }
   send(index);
+}
+
+void uring_transport::on_zc_notif(std::size_t index, int res)
+{
+  auto& c = *_slots[index];
+  if (c.zc_notifs != 0) { --c.zc_notifs; }
+  if ((static_cast<std::uint32_t>(res) & IORING_NOTIF_USAGE_ZC_COPIED) != 0) { ++_ctr.zc_copied; }
+  if (c.zc_notifs == 0 && c.parked) {
+    _completed.push_back(std::move(*c.parked));
+    c.parked.reset();
+  }
 }
 
 void uring_transport::continue_body(std::size_t index)
@@ -1370,6 +1428,14 @@ void uring_transport::advance(std::size_t index, int res, unsigned flags)
       int n = res;
       if (c.kind == conn_kind::user) { n = c.stream->on_send(res); }
       if (n == -EAGAIN || n == -EINTR) {
+        send(index);
+        return;
+      }
+      if (n == -ENOMEM && c.zc_sent) {
+        // Pages a zero-copy send pins count against RLIMIT_MEMLOCK: over it, this send is
+        // copied instead.
+        ++_ctr.zc_refused;
+        c.zc_refused = true;
         send(index);
         return;
       }
@@ -1776,7 +1842,13 @@ void uring_transport::finish(std::size_t index, std::error_code ec)
     c.res.ec     = ec;
     c.res.meta   = c.meta;
     c.res.reused = c.reused;
-    _completed.push_back(completion{index, std::move(c.res)});
+    if (c.zc_notifs != 0) {
+      // The kernel may still read the caller's body: the caller hears once it no longer does.
+      c.parked.emplace(completion{index, std::move(c.res)});
+      ++_ctr.zc_parked;
+    } else {
+      _completed.push_back(completion{index, std::move(c.res)});
+    }
   }
   c.has_request = false;
   c.res         = exchange_result{};

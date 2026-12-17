@@ -259,6 +259,21 @@ struct config {
   /// SO_RCVBUF / SO_SNDBUF bytes (0 = kernel default, autotuned).
   int so_rcvbuf{0};
   int so_sndbuf{0};
+  /// TCP_NOTSENT_LOWAT bytes (0 = the system's, net.ipv4.tcp_notsent_lowat): how much a send
+  /// may leave unsent in a socket before it returns.  Larger means fewer, longer sends of a body.
+  int notsent_lowat{0};
+
+  /// Send request bodies of plain-HTTP connections without copying them (io_uring SEND_ZC /
+  /// SENDMSG_ZC): the kernel sends from the caller's pages and an exchange is reported only once
+  /// it has let go of them.  Sends of fewer than @c send_zerocopy_min_bytes are copied; TLS
+  /// connections always copy.  The pages a zero-copy send pins count against RLIMIT_MEMLOCK
+  /// (unless the process has CAP_IPC_LOCK): a send over that limit is copied instead, so the
+  /// limit must cover the bodies in flight for the zero-copy path to be taken.  Off by default.
+  bool send_zerocopy{false};
+  std::size_t send_zerocopy_min_bytes{64UL << 10};
+  /// Buffers one send call takes at most: 1 sends each buffer alone (send, send_zc), more gather
+  /// them into one sendmsg (sendmsg_zc).  [1, 1024].
+  std::size_t max_send_iovecs{64};
   /// SO_BUSY_POLL microseconds (0 = off).
   int busy_poll_us{0};
   /// TCP_USER_TIMEOUT milliseconds (0 = kernel default).

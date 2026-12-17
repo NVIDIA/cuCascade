@@ -91,6 +91,10 @@ void config::validate() const
   if (keepalive_interval_s <= 0) { invalid("keepalive_interval_s", "must be > 0"); }
   if (keepalive_count < 0) { invalid("keepalive_count", "must be >= 0"); }
   if (so_rcvbuf < 0) { invalid("so_rcvbuf", "must be >= 0"); }
+  if (notsent_lowat < 0) { invalid("notsent_lowat", "must be >= 0"); }
+  if (max_send_iovecs == 0 || max_send_iovecs > 1024) {
+    invalid("max_send_iovecs", "must be in [1, 1024]");
+  }
   if (so_sndbuf < 0) { invalid("so_sndbuf", "must be >= 0"); }
   if (busy_poll_us < 0) { invalid("busy_poll_us", "must be >= 0"); }
   if (min_mtu > 65535 + 60 + 12) { invalid("min_mtu", "must be at most 65607 bytes"); }
