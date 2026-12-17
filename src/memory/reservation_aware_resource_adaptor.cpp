@@ -17,6 +17,7 @@
 
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/error.hpp>
+#include <cucascade/log/logging.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/notification_channel.hpp>
@@ -124,36 +125,48 @@ struct stream_ordered_allocation_tracker : public impl_type::allocation_tracker_
 };
 
 struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
-  // Per-thread, per-instance reservation state. Previously this was a single
-  // `static inline thread_local` pointer at class scope — one storage across
-  // every adaptor instance on a given thread. That broke multi-adaptor
-  // setups (multi-GPU): adaptor A's assign_reservation would set the shared
-  // state, and a deallocation routed through adaptor B on the same thread
-  // would read A's arena, subtract from arena_A.allocated_bytes, and corrupt
-  // A's accounting. On release, do_release_reservation computed released =
-  // arena_size − arena.allocated (with arena.allocated gone negative),
-  // producing released > arena_size, which underflowed _total_allocated_bytes
-  // below zero.
-  //
-  // Keyed by `this` so each adaptor sees only the reservation state assigned
-  // to it. Thread-local storage keeps lookup lock-free within the thread.
-  using state_map = std::unordered_map<ptds_allocation_tracker const*, tracker_slot>;
-  static state_map& tls_states() noexcept
+  // A generation distinguishes trackers even if their storage is reused on another thread.
+  struct thread_slot {
+    std::weak_ptr<std::size_t const> owner;
+    tracker_slot reservation;
+  };
+
+  using state_map = std::unordered_map<std::size_t, thread_slot>;
+
+  static state_map& tls_states()
   {
     thread_local state_map map;
     return map;
   }
 
-  ptds_allocation_tracker() = default;
+  tracker_slot& current_slot()
+  {
+    auto& map = tls_states();
+    auto it   = map.find(*identity);
+    if (it != map.end()) { return it->second.reservation; }
+
+    // Detach expired nodes before destroying them. A policy destructor may call back in.
+    while (true) {
+      auto expired = std::find_if(
+        map.begin(), map.end(), [](auto const& item) { return item.second.owner.expired(); });
+      if (expired == map.end()) { break; }
+      auto dropped = map.extract(expired);
+    }
+    return map.try_emplace(*identity, thread_slot{identity, {}}).first->second.reservation;
+  }
+
+  static inline std::atomic<std::size_t> next_identity{0};
+  std::shared_ptr<std::size_t const> identity =
+    std::make_shared<std::size_t const>(next_identity.fetch_add(1, std::memory_order_relaxed));
 
   void reset_tracker_state([[maybe_unused]] ::cuda::stream_ref stream) override
   {
     auto& map = tls_states();
-    auto it   = map.find(this);
+    auto it   = map.find(*identity);
     if (it == map.end()) { return; }
     // Destroyed last, once the map is consistent: a policy's destructor may call back in.
-    auto const dropped = std::move(it->second.state);
-    if (it->second.overrides == 0) { map.erase(it); }
+    auto const dropped = std::move(it->second.reservation.state);
+    if (it->second.reservation.overrides == 0) { map.erase(it); }
   }
 
   void assign_reservation_to_tracker([[maybe_unused]] ::cuda::stream_ref stream,
@@ -163,8 +176,7 @@ struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
   {
     auto state = std::make_shared<stream_ordered_tracker_state>(
       std::move(arena), std::move(policy), std::move(oom_policy));
-    auto& map  = tls_states();
-    auto& slot = map[this];
+    auto& slot = current_slot();
     if (holds_reservation(slot)) {
       throw rmm::logic_error("Thread already has reservation state set");
     }
@@ -175,17 +187,17 @@ struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
     [[maybe_unused]] ::cuda::stream_ref stream) const override
   {
     auto& map = tls_states();
-    auto it   = map.find(this);
+    auto it   = map.find(*identity);
     if (it == map.end()) { return nullptr; }
     // Owned, though only this thread can replace the state: an OOM policy may reset the key from
     // inside the allocation that is using it.
-    return it->second.state;
+    return it->second.reservation.state;
   }
 
   void begin_override([[maybe_unused]] ::cuda::stream_ref stream,
                       std::shared_ptr<stream_ordered_tracker_state>& state) override
   {
-    auto& slot = tls_states()[this];
+    auto& slot = current_slot();
     ++slot.overrides;
     std::swap(slot.state, state);
   }
@@ -194,10 +206,10 @@ struct ptds_allocation_tracker : public impl_type::allocation_tracker_iface {
                     std::shared_ptr<stream_ordered_tracker_state>& state) noexcept override
   {
     auto& map = tls_states();
-    auto it   = map.find(this);
+    auto it   = map.find(*identity);
     if (it == map.end()) { return; }
-    std::swap(it->second.state, state);
-    if (--it->second.overrides == 0 && !it->second.state) { map.erase(it); }
+    std::swap(it->second.reservation.state, state);
+    if (--it->second.reservation.overrides == 0 && !it->second.reservation.state) { map.erase(it); }
   }
 };
 
@@ -331,6 +343,14 @@ impl_type::reservation_aware_resource_adaptor_impl(
 {
 }
 
+impl_type::~reservation_aware_resource_adaptor_impl()
+{
+  if (auto const active = get_active_reservation_count(); active != 0) {
+    CUCASCADE_LOG_ERROR("GPU memory resource destroyed with {} outstanding reservations", active);
+  }
+  _allocation_tracker.reset();
+}
+
 ::cuda::mr::device_resource_ref impl_type::get_upstream_resource() const noexcept
 {
   return _upstream;
@@ -340,7 +360,7 @@ cudaMemPool_t impl_type::pool_handle() const noexcept { return _pool_handle; }
 
 std::size_t impl_type::get_available_memory() const noexcept
 {
-  auto current_bytes = _total_allocated_bytes.load();
+  auto current_bytes = _accounting->total_allocated_bytes.load();
   return _capacity > current_bytes ? _capacity - current_bytes : 0;
 }
 
@@ -378,11 +398,14 @@ std::size_t impl_type::get_peak_allocated_bytes(::cuda::stream_ref stream) const
                : 0;
 }
 
-std::size_t impl_type::get_total_allocated_bytes() const { return _total_allocated_bytes.load(); }
+std::size_t impl_type::get_total_allocated_bytes() const
+{
+  return _accounting->total_allocated_bytes.load();
+}
 
 std::size_t impl_type::get_peak_total_allocated_bytes() const
 {
-  return _peak_total_allocated_bytes.peak();
+  return _accounting->peak_total_allocated_bytes.peak();
 }
 
 void impl_type::reset_peak_allocated_bytes(::cuda::stream_ref stream)
@@ -391,7 +414,10 @@ void impl_type::reset_peak_allocated_bytes(::cuda::stream_ref stream)
   if (stats) { stats->memory_reservation->peak_allocated_bytes.reset(0); }
 }
 
-std::size_t impl_type::get_total_reserved_bytes() const { return _total_reserved_bytes.load(); }
+std::size_t impl_type::get_total_reserved_bytes() const
+{
+  return _accounting->total_reserved_bytes.load();
+}
 
 bool impl_type::is_stream_tracked(::cuda::stream_ref stream) const
 {
@@ -470,7 +496,7 @@ impl_type::reservation_override impl_type::override_reservation(
   std::shared_ptr<stream_ordered_tracker_state> state;
   if (reserved_bytes) {
     auto* arena = dynamic_cast<device_reserved_arena*>(reserved_bytes->_arena.get());
-    if (arena == nullptr || arena->_impl != this) {
+    if (arena == nullptr || arena->_accounting != _accounting) {
       throw std::invalid_argument(
         "override_reservation: the reservation was not made by this memory resource");
     }
@@ -499,8 +525,8 @@ void impl_type::restore_reservation(::cuda::stream_ref stream,
 std::unique_ptr<reserved_arena> impl_type::reserve(std::size_t bytes,
                                                    std::unique_ptr<event_notifier> release_notifer)
 {
-  if (do_reserve(bytes, _memory_limit)) {
-    _number_of_allocations.fetch_add(1);
+  if (_accounting->reserve(bytes, _memory_limit)) {
+    _accounting->active_reservations.fetch_add(1);
     return std::make_unique<device_reserved_arena>(*this, bytes, std::move(release_notifer));
   }
   return nullptr;
@@ -510,40 +536,41 @@ std::unique_ptr<reserved_arena> impl_type::reserve_upto(
   std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
 {
   auto reserved_size = do_reserve_upto(bytes, _memory_limit);
-  _number_of_allocations.fetch_add(1);
+  _accounting->active_reservations.fetch_add(1);
   return std::make_unique<device_reserved_arena>(*this, reserved_size, std::move(release_notifer));
 }
 
-bool impl_type::grow_reservation_by(device_reserved_arena& arena, std::size_t bytes)
+bool device_reserved_arena::grow_by(std::size_t bytes)
 {
-  std::lock_guard lock(arena._boundary_mutex);
+  std::lock_guard lock(_boundary_mutex);
   // Bytes allocated past the end of the reservation are already charged to
-  // _total_allocated_bytes; growing the reservation over them must not charge them again.
+  // _accounting->total_allocated_bytes; growing the reservation over them must not charge them
+  // again.
   std::size_t already_charged = 0;
-  auto const over             = arena.allocated_bytes.load() - arena.size();
+  auto const over             = allocated_bytes.load() - size();
   if (over > 0) { already_charged = std::min(bytes, static_cast<std::size_t>(over)); }
   auto const new_bytes = bytes - already_charged;
-  if (new_bytes == 0 || do_reserve(new_bytes, _memory_limit)) {
-    _total_reserved_bytes.fetch_add(already_charged);
-    arena._size += static_cast<int64_t>(bytes);
+  if (new_bytes == 0 || _accounting->reserve(new_bytes, _memory_limit)) {
+    _accounting->total_reserved_bytes.fetch_add(already_charged);
+    _size += static_cast<int64_t>(bytes);
     return true;
   }
   return false;
 }
 
-void impl_type::shrink_reservation_to_fit(device_reserved_arena& arena)
+void device_reserved_arena::shrink_to_fit()
 {
-  std::lock_guard lock(arena._boundary_mutex);
-  auto current_bytes = std::max(int64_t{0}, arena.allocated_bytes.load());
-  if (current_bytes < arena.size()) {
-    auto reclaimed_bytes = std::exchange(arena._size, current_bytes) - current_bytes;
-    _total_allocated_bytes.sub(static_cast<std::size_t>(reclaimed_bytes));
+  std::lock_guard lock(_boundary_mutex);
+  auto current_bytes = std::max(int64_t{0}, allocated_bytes.load());
+  if (current_bytes < size()) {
+    auto reclaimed_bytes = std::exchange(_size, current_bytes) - current_bytes;
+    _accounting->total_allocated_bytes.sub(static_cast<std::size_t>(reclaimed_bytes));
   }
 }
 
 std::size_t impl_type::get_active_reservation_count() const noexcept
 {
-  return _number_of_allocations.load();
+  return _accounting->active_reservations.load();
 }
 
 void* impl_type::allocate(::cuda::stream_ref stream,
@@ -604,9 +631,9 @@ void* impl_type::do_allocate_managed(std::size_t bytes,
       // concurrent grow may have counted these bytes as already charged.
       auto const reclaimed = untrack_allocation(*state->memory_reservation, padded_bytes);
       if (tracking_size > reclaimed) {
-        _total_allocated_bytes.add(tracking_size - reclaimed);
+        _accounting->total_allocated_bytes.add(tracking_size - reclaimed);
       } else {
-        _total_allocated_bytes.sub(reclaimed - tracking_size);
+        _accounting->total_allocated_bytes.sub(reclaimed - tracking_size);
       }
       throw;
     }
@@ -617,13 +644,14 @@ void* impl_type::do_allocate_unmanaged(std::size_t allocation_bytes,
                                        std::size_t tracking_bytes,
                                        ::cuda::stream_ref stream)
 {
-  auto [success, post_allocation_size] = _total_allocated_bytes.try_add(tracking_bytes, _capacity);
+  auto [success, post_allocation_size] =
+    _accounting->total_allocated_bytes.try_add(tracking_bytes, _capacity);
   if (success) {
-    _peak_total_allocated_bytes.update_peak(post_allocation_size);
+    _accounting->peak_total_allocated_bytes.update_peak(post_allocation_size);
     try {
       return _upstream.allocate(stream, allocation_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
     } catch (std::exception& e) {
-      _total_allocated_bytes.sub(tracking_bytes);
+      _accounting->total_allocated_bytes.sub(tracking_bytes);
       throw cucascade_out_of_memory(e.what(),
                                     MemoryError::ALLOCATION_FAILED,
                                     allocation_bytes,
@@ -679,7 +707,7 @@ void impl_type::deallocate(::cuda::stream_ref stream,
 #pragma GCC diagnostic ignored "-Wnull-dereference"
   _upstream.deallocate(stream, ptr, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
 #pragma GCC diagnostic pop
-  _total_allocated_bytes.sub(upstream_reclaimed_bytes);
+  _accounting->total_allocated_bytes.sub(upstream_reclaimed_bytes);
 }
 
 bool impl_type::operator==(impl_type const& other) const noexcept
@@ -691,40 +719,46 @@ bool impl_type::operator==(impl_type const& other) const noexcept
 #pragma GCC diagnostic pop
 }
 
-bool impl_type::do_reserve(std::size_t size_bytes, std::size_t limit_bytes)
+bool impl_type::reservation_accounting::reserve(std::size_t size_bytes, std::size_t limit_bytes)
 {
-  auto [success, post_increase_bytes] = _total_allocated_bytes.try_add(size_bytes, limit_bytes);
+  auto [success, post_increase_bytes] = total_allocated_bytes.try_add(size_bytes, limit_bytes);
   if (success) {
-    _peak_total_allocated_bytes.update_peak(post_increase_bytes);
-    _total_reserved_bytes.fetch_add(size_bytes);
+    peak_total_allocated_bytes.update_peak(post_increase_bytes);
+    total_reserved_bytes.fetch_add(size_bytes);
   }
   return success;
 }
 
 std::size_t impl_type::do_reserve_upto(std::size_t size_bytes, std::size_t limit_bytes)
 {
-  auto post_increase_bytes = _total_allocated_bytes.add_bounded(size_bytes, limit_bytes);
+  auto post_increase_bytes =
+    _accounting->total_allocated_bytes.add_bounded(size_bytes, limit_bytes);
   if (post_increase_bytes > 0) {
-    _peak_total_allocated_bytes.update_peak(post_increase_bytes);
-    _total_reserved_bytes.fetch_add(size_bytes);
+    _accounting->peak_total_allocated_bytes.update_peak(post_increase_bytes);
+    _accounting->total_reserved_bytes.fetch_add(size_bytes);
   }
   return size_bytes;
 }
 
-void impl_type::do_release_reservation(device_reserved_arena* arena) noexcept
+device_reserved_arena::device_reserved_arena(impl_type& impl,
+                                             std::size_t bytes,
+                                             std::unique_ptr<event_notifier> notifier)
+  : reserved_arena(static_cast<int64_t>(bytes), std::move(notifier)),
+    _accounting(impl._accounting),
+    _memory_limit(impl._memory_limit)
 {
-  if (!arena) return;
+}
 
-  int64_t allocation_size    = arena->allocated_bytes.load();
-  int64_t arena_size         = arena->size();
-  std::size_t released_bytes = 0;
-  if (arena_size > allocation_size) {
-    released_bytes = static_cast<std::size_t>(arena_size - allocation_size);
+device_reserved_arena::~device_reserved_arena() noexcept
+{
+  auto const allocated = allocated_bytes.load();
+  auto const reserved  = size();
+  if (reserved > allocated) {
+    _accounting->total_allocated_bytes.sub(static_cast<std::size_t>(reserved - allocated));
   }
-
-  _number_of_allocations.fetch_sub(1);
-  _total_reserved_bytes.fetch_sub(static_cast<std::size_t>(std::max(int64_t{0}, arena_size)));
-  _total_allocated_bytes.sub(released_bytes);
+  _accounting->active_reservations.fetch_sub(1);
+  _accounting->total_reserved_bytes.fetch_sub(
+    static_cast<std::size_t>(std::max(int64_t{0}, reserved)));
 }
 
 void impl_type::set_default_policy(std::unique_ptr<reservation_limit_policy> policy)
