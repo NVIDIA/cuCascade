@@ -25,6 +25,7 @@
 
 #include <cuda/memory_resource>
 
+#include <atomic>
 #include <concepts>
 #include <memory>
 #include <string>
@@ -193,7 +194,10 @@ struct reserved_arena {
 
   virtual void shrink_to_fit() = 0;
 
-  [[gnu::always_inline]] int64_t size() const noexcept { return _size; }
+  [[gnu::always_inline]] int64_t size() const noexcept
+  {
+    return _size.load(std::memory_order_relaxed);
+  }
 
  protected:
   /**
@@ -201,7 +205,7 @@ struct reserved_arena {
    *
    * @param size The new size in bytes.
    */
-  void set_size(int64_t size) noexcept { _size = size; }
+  void set_size(int64_t size) noexcept { _size.store(size, std::memory_order_relaxed); }
 
   /**
    * @brief Installs the @c event_notifier posted when this @c reserved_arena is destroyed.
@@ -219,7 +223,7 @@ struct reserved_arena {
   }
 
  private:
-  int64_t _size;
+  std::atomic<int64_t> _size;
   notify_on_exit _on_exit;
 };
 
