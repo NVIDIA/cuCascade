@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -78,10 +79,14 @@
  * to CUDA with one event behind it, so its staging is free as soon as its own copy has run.
  * Smaller chunks whose reads a pass finds finished share a call and an event where they are for
  * one stream, up to a megabyte or so of them (a call costs microseconds, which is what many
- * small chunks would otherwise spend their time on).  Queueing is all the worker does for a
- * copy.  It never waits for one: it asks after the events as it passes, and keeps passing,
- * rather than sleep, while a request waits for staging that a copy holds and while copies are
- * all that is left in flight.
+ * small chunks would otherwise spend their time on).  With `device_copy_options::batch_wait` the
+ * chunks that are read wait for each other instead, until `batch_bytes` of them are (or no read
+ * is in flight, or the staging a request needs is theirs), so that a call moves a batch however
+ * small the leases are; the batch is queued in pieces of `release_bytes`, whole chunks each, with
+ * an event behind each, and the staging of a piece goes back when its own event has run.
+ * Queueing is all the worker does for a copy.  It never waits for one: it asks after the events
+ * as it passes, and keeps passing, rather than sleep, while a request waits for staging that a
+ * copy holds, while chunks wait for a batch, and while copies are all that is left in flight.
  *
  * A copy queued behind unfinished work of its stream waits in one of the few queues CUDA's copy
  * engines take the copies of all streams in (four, measured), and holds up those of other
@@ -100,7 +105,44 @@
  * with the hint, 1 to 3 ms without.
  */
 
-namespace cucascade::io::driver::detail {
+namespace cucascade::io::driver {
+
+/**
+ * @brief How a device planner groups the copies of its chunks to the device.
+ *
+ * The defaults queue the copies of the chunks a pass finds read together, up to a megabyte or so
+ * of them, in one call with one event behind it: a chunk of a megabyte or more is a call and an
+ * event of its own, and its staging is free as soon as its copy has run.
+ *
+ * With `batch_wait` the planner instead lets read chunks wait for each other, so that one call
+ * moves `batch_bytes` or more however small the chunks are (a chunk is as large as a lease, and
+ * a lease as the staging a connection may hold), and splits that call in `release_bytes` pieces
+ * with an event behind each, so that the staging of a piece goes back as soon as its own copies
+ * have run, not when the last of the call has.
+ */
+struct device_copy_options {
+  /// Queue the copies once the chunks waiting for them hold this many bytes (what the reads
+  /// got, not what they could).
+  std::size_t batch_bytes{1UL << 20};
+  /// A call is made of pieces of this many bytes at least (but for the last one), whole chunks
+  /// each, with an event behind each piece: a piece's staging goes back when its event is.  0 is
+  /// one piece for all that is queued at once.
+  std::size_t release_bytes{0};
+  /// The longest a read chunk waits for others to reach `batch_bytes`.  Chunks also go once no
+  /// read is in flight, or when the staging a request waits for is held by chunks that wait.  0
+  /// does not wait: the copies of the chunks a pass finds read are queued at the end of the pass
+  /// (and, mid-pass, once they reach `batch_bytes`).
+  std::chrono::microseconds batch_wait{0};
+};
+
+/// What a device planner has queued to the device since it was made.
+struct device_copy_stats {
+  std::uint64_t calls{0};   ///< calls to CUDA that queued copies, each with an event behind it
+  std::uint64_t chunks{0};  ///< chunks whose copies they queued
+  std::uint64_t bytes{0};   ///< bytes those copies move
+};
+
+namespace detail {
 
 /// What readers want file offsets, sizes and buffers to be multiples of.
 inline constexpr std::size_t planner_alignment = 4096;
@@ -155,7 +197,11 @@ class device_planner {
   ///               which goes back as soon as its reads are over, and a request is done with
   ///               its last read: what the reads and the staging cost without the copies, for
   ///               measurements.  The destinations are left alone.
-  explicit device_planner(int device, bool copies = true) : _device(device), _copies(copies) {}
+  /// @param policy How the copies are grouped (see device_copy_options).
+  explicit device_planner(int device, bool copies = true, device_copy_options policy = {})
+    : _device(device), _copies(copies), _policy(policy)
+  {
+  }
 
   ~device_planner()
   {
@@ -192,6 +238,7 @@ class device_planner {
     _reading.reserve(leases);
     _waiting.reserve(leases);
     _copying.reserve(leases);
+    _staged.reserve(leases);
     _to.reserve(leases * (lease_blocks + windows_per_chunk));  // every chunk's copies at once
     _from.reserve(_to.capacity());
     _sizes.reserve(_to.capacity());
@@ -283,6 +330,14 @@ class device_planner {
     }
   }
 
+  /// What the planner has queued to the device so far.  Any thread.
+  [[nodiscard]] device_copy_stats copy_stats() const noexcept
+  {
+    return {_copy_calls.load(std::memory_order_relaxed),
+            _copy_chunks.load(std::memory_order_relaxed),
+            _copy_bytes.load(std::memory_order_relaxed)};
+  }
+
   /// The reader's reap hook.
   struct ticker {
     device_planner* self;
@@ -293,10 +348,8 @@ class device_planner {
  private:
   /// The most file ranges one chunk reads, beyond one per staging block.
   static constexpr std::size_t windows_per_chunk = 64;
-  /// Copies are queued once a batch holds this much.  Small chunks share a call; large ones,
-  /// which the time of a call is nothing to, have a call and an event each, so that the staging
-  /// of each is free when its own copy has run.
-  static constexpr std::size_t batch_bytes = 1UL << 20;
+  /// Whether read chunks wait for each other (see device_copy_options::batch_wait).
+  [[nodiscard]] bool holding() const noexcept { return _policy.batch_wait.count() != 0; }
 
   [[nodiscard]] static constexpr std::uint64_t down(std::uint64_t at) noexcept
   {
@@ -362,9 +415,11 @@ class device_planner {
     std::vector<segment> host;
     std::vector<part> parts;
     exec::semi_future<std::span<segment>> read;
-    std::size_t runs{0};          ///< file ranges it reads that do not follow each other
-    std::size_t bytes{0};         ///< what the read got of the bytes wanted: to copy
-    chunk* batched{nullptr};      ///< the next chunk whose copies were queued with this one's
+    std::size_t runs{0};        ///< file ranges it reads that do not follow each other
+    std::size_t bytes{0};       ///< what the read got of the bytes wanted: to copy
+    chunk* batched{nullptr};    ///< the next chunk whose copies were queued with this one's
+    std::size_t part_begin{0};  ///< its copies, among those of the chunks waiting to be queued
+    std::size_t part_end{0};
     cudaEvent_t copied{nullptr};  ///< recorded behind its copies and those queued with them
   };
 
@@ -412,7 +467,7 @@ class device_planner {
       _waiting.pop_back();
       batch(*c);
     }
-    flush();
+    if (!holding()) { flush(); }
 
     // Copies that have run: their staging goes back, for the reads started below.
     for (std::size_t i = 0; i < _copying.size();) {
@@ -457,8 +512,18 @@ class device_planner {
     // A request the reader has room for waits for staging: the end of a copy is what frees it.
     auto const starved = _pending != nullptr && free_slots != 0;
 
-    self().after_pass(_reading.empty() && _waiting.empty() && _copying.empty());
-    return !_waiting.empty() || (!_copying.empty() && (starved || _reading.empty()));
+    // Chunks that wait for others go now if they have waited long enough, if nothing is left to
+    // wait for, or if the staging a request waits for is theirs.
+    if (!_staged.empty() && holding() &&
+        (starved || _reading.empty() ||
+         std::chrono::steady_clock::now() - _batch_since >= _policy.batch_wait)) {
+      flush();
+    }
+
+    self().after_pass(_reading.empty() && _waiting.empty() && _copying.empty() && _staged.empty());
+    // Waiting chunks keep the worker passing: nothing else would wake it at their deadline.
+    return !_waiting.empty() || !_staged.empty() ||
+           (!_copying.empty() && (starved || _reading.empty()));
   }
 
   /// Fill @p c with the next bytes of @p request that fit @p lease and @p reads transfers: the
@@ -629,15 +694,16 @@ class device_planner {
     return true;
   }
 
-  /// Add the copies of @p c, whose request's stream is past its mark, to the pass's batch.  A
-  /// batch is for one stream.
+  /// Add the copies of @p c, whose request's stream is past its mark, to the chunks waiting to
+  /// be queued.  They are for one stream.
   void batch(chunk& c) noexcept
   {
     if (c.owner->error != nullptr) {  // it failed while this chunk waited
       drop(c);
       return;
     }
-    if (_batch != nullptr && _batch->owner->stream != c.owner->stream) { flush(); }
+    if (!_staged.empty() && _staged.front()->owner->stream != c.owner->stream) { flush(); }
+    c.part_begin = _to.size();
     for (auto const& p : c.parts) {
       auto const& from = c.host[p.host];
       if (from.size <= p.offset) { continue; }  // the file ended before it
@@ -645,66 +711,100 @@ class device_planner {
       _from.push_back(static_cast<std::byte const*>(from.buffer) + p.offset);
       _sizes.push_back(std::min(p.size, from.size - p.offset));
     }
-    c.batched = std::exchange(_batch, &c);
+    c.part_end = _to.size();
+    if (_staged.empty() && holding()) { _batch_since = std::chrono::steady_clock::now(); }
+    _staged.push_back(&c);
     _batch_bytes += c.bytes;
-    if (_batch_bytes >= batch_bytes) { flush(); }
+    if (_batch_bytes >= _policy.batch_bytes) { flush(); }
   }
 
-  /// Queue the batch's copies on their stream, and behind them the event of the batch's last
-  /// chunk, which then stands for them all.  A request whose last copies these are has its
-  /// answer.
+  /// Queue the copies of the waiting chunks on their stream, in pieces of `release_bytes` or so,
+  /// each with the event of its first chunk behind it, which then stands for the piece.  A
+  /// request whose last copies these are has its answer.
   void flush() noexcept
   {
-    if (_batch == nullptr) { return; }
-    auto* const first = std::exchange(_batch, nullptr);
-    auto const stream = first->owner->stream;
-    // Part of a batch that failed may be queued all the same, and will read the staging and
-    // write the destinations: its chunks wait for the event like any other.
-    auto status       = enqueue(stream);
-    auto const marked = cudaEventRecord(first->copied, stream);
-    if (status == cudaSuccess) { status = marked; }
-    if (status != cudaSuccess) { std::ignore = cudaGetLastError(); }
-    for (auto* c = first; c != nullptr; c = c->batched) {
-      auto& request = *c->owner;
-      --request.unqueued;
-      if (status == cudaSuccess) {
-        request.bytes += c->bytes;
-      } else {
-        fail(request, copy_error(status));
+    if (_staged.empty()) { return; }
+    auto const stream = _staged.front()->owner->stream;
+    auto const limit  = _policy.release_bytes;
+    for (std::size_t first = 0; first < _staged.size();) {
+      // The piece: whole chunks, until it holds `limit` bytes (all of them when there is none).
+      std::size_t last  = first;
+      std::size_t bytes = 0;
+      do {
+        bytes += _staged[last]->bytes;
+        if (last != first) { _staged[last - 1]->batched = _staged[last]; }
+        ++last;
+      } while (last < _staged.size() && (limit == 0 || bytes < limit));
+      _staged[last - 1]->batched = nullptr;
+      auto* const head           = _staged[first];
+      auto const begin           = head->part_begin;
+      auto const end             = _staged[last - 1]->part_end;
+      first                      = last;
+
+      // Part of a piece that failed may be queued all the same, and will read the staging and
+      // write the destinations: its chunks wait for the event like any other.
+      auto status       = enqueue(stream, begin, end - begin);
+      auto const marked = cudaEventRecord(head->copied, stream);
+      if (status == cudaSuccess) { status = marked; }
+      if (status != cudaSuccess) { std::ignore = cudaGetLastError(); }
+      std::uint64_t chunks = 0;
+      for (auto* c = head; c != nullptr; c = c->batched) {
+        auto& request = *c->owner;
+        --request.unqueued;
+        ++chunks;
+        if (status == cudaSuccess) {
+          request.bytes += c->bytes;
+        } else {
+          fail(request, copy_error(status));
+        }
+        tell(request);
       }
-      tell(request);
+      _copy_calls.fetch_add(1, std::memory_order_relaxed);
+      _copy_chunks.fetch_add(chunks, std::memory_order_relaxed);
+      _copy_bytes.fetch_add(bytes, std::memory_order_relaxed);
+      if (marked == cudaSuccess) {
+        _copying.push_back(head);
+        continue;
+      }
+      // Nothing to ask after: wait here for what was queued, before the staging goes back.
+      std::ignore = cudaStreamSynchronize(stream);
+      std::ignore = cudaGetLastError();
+      for (auto* c = head; c != nullptr;) {
+        auto* const next = std::exchange(c->batched, nullptr);
+        release(*c);
+        c = next;
+      }
     }
+    _staged.clear();
     _to.clear();
     _from.clear();
     _sizes.clear();
     _batch_bytes = 0;
-    if (marked == cudaSuccess) {
-      _copying.push_back(first);
-      return;
-    }
-    // Nothing to ask after: wait here for what was queued, before the staging goes back.
-    std::ignore = cudaStreamSynchronize(stream);
-    std::ignore = cudaGetLastError();
-    for (auto* c = first; c != nullptr;) {
-      auto* const next = std::exchange(c->batched, nullptr);
-      release(*c);
-      c = next;
-    }
   }
 
-  /// The batch's copies, on @p stream: one call where CUDA has it, and through the copy engines
-  /// (see the file comment).  Each source is read when the stream reaches its copy.
-  [[nodiscard]] cudaError_t enqueue(cudaStream_t stream) const noexcept
+  /// The @p count copies from @p first of those of the waiting chunks, on @p stream: one call
+  /// where CUDA has it, and through the copy engines (see the file comment).  Each source is
+  /// read when the stream reaches its copy.
+  [[nodiscard]] cudaError_t enqueue(cudaStream_t stream,
+                                    std::size_t first,
+                                    std::size_t count) const noexcept
   {
+    if (count == 0) { return cudaSuccess; }
 #if CUDART_VERSION >= 13000
     cudaMemcpyAttributes attributes{};
     attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     attributes.flags          = cudaMemcpyFlagPreferOverlapWithCompute;
-    std::size_t first         = 0;  // the copy the attributes hold from: all of them
-    return cudaMemcpyBatchAsync(
-      _to.data(), _from.data(), _sizes.data(), _to.size(), &attributes, &first, 1, stream);
+    std::size_t from_first    = 0;  // the copy the attributes hold from: all of them
+    return cudaMemcpyBatchAsync(_to.data() + first,
+                                _from.data() + first,
+                                _sizes.data() + first,
+                                count,
+                                &attributes,
+                                &from_first,
+                                1,
+                                stream);
 #else
-    for (std::size_t i = 0; i < _to.size(); ++i) {
+    for (std::size_t i = first; i < first + count; ++i) {
       auto const status = cudaMemcpyAsync(_to[i], _from[i], _sizes[i], cudaMemcpyDefault, stream);
       if (status != cudaSuccess) { return status; }
     }
@@ -790,24 +890,30 @@ class device_planner {
   }
 
   int const _device;
-  bool const _copies;                    ///< see the constructor
-  std::vector<chunk> _chunks;            ///< as many as the staging has leases
-  std::vector<chunk*> _idle;             ///< not in use
-  std::vector<chunk*> _reading;          ///< read in flight
-  std::vector<chunk*> _waiting;          ///< read over, the caller's stream not past its mark
-  std::vector<chunk*> _copying;          ///< copies queued: the first chunk of each batch
-  cudaStream_t _own{nullptr};            ///< for the copies of requests on the default stream
-  chunk* _batch{nullptr};                ///< chunks whose copies the pass has not queued yet,
-  std::size_t _batch_bytes{0};           ///< how much they copy,
-  std::vector<void*> _to;                ///< and the copies: their destinations,
-  std::vector<void const*> _from;        ///< where their bytes are in the staging,
-  std::vector<std::size_t> _sizes;       ///< and how many each
+  bool const _copies;                 ///< see the constructor
+  device_copy_options const _policy;  ///< how the copies are grouped
+  std::vector<chunk> _chunks;         ///< as many as the staging has leases
+  std::vector<chunk*> _idle;          ///< not in use
+  std::vector<chunk*> _reading;       ///< read in flight
+  std::vector<chunk*> _waiting;       ///< read over, the caller's stream not past its mark
+  std::vector<chunk*> _copying;       ///< copies queued: the first chunk of each batch
+  cudaStream_t _own{nullptr};         ///< for the copies of requests on the default stream
+  std::vector<chunk*> _staged;        ///< chunks whose copies are not queued yet, in order,
+  std::size_t _batch_bytes{0};        ///< how much they copy,
+  std::chrono::steady_clock::time_point _batch_since{};  ///< since when the first has waited,
+  std::vector<void*> _to;                                ///< and the copies: their destinations,
+  std::vector<void const*> _from;                        ///< where their bytes are in the staging,
+  std::vector<std::size_t> _sizes;                       ///< and how many each
   job* _pending{nullptr};                ///< requests with bytes no chunk has yet, oldest first
   job* _last{nullptr};                   ///< the newest of them
   bool _entered{false};                  ///< the worker has made the GPU current
   concurrent_queue<job*> _inbox;         ///< requests the worker has not seen yet
   concurrent_queue<cudaEvent_t> _gates;  ///< idle stream marks, recycled
   std::atomic<std::size_t> _live{0};     ///< requests not done
+  std::atomic<std::uint64_t> _copy_calls{0};  ///< see copy_stats
+  std::atomic<std::uint64_t> _copy_chunks{0};
+  std::atomic<std::uint64_t> _copy_bytes{0};
 };
 
-}  // namespace cucascade::io::driver::detail
+}  // namespace detail
+}  // namespace cucascade::io::driver

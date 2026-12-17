@@ -76,6 +76,10 @@ struct rest_planner_options {
   /// the destinations are left alone.  What the GETs and the staging cost without the copies,
   /// for measurements.
   bool copy_to_device{true};
+  /// How the copies to the device are grouped: a call per pass of the worker by default, or
+  /// calls of `batch_bytes` and more however small the chunks (and so the leases) are, with the
+  /// staging going back piece by piece as the copies run (see device_copy_options).
+  device_copy_options copy{};
 };
 
 /**
@@ -102,7 +106,7 @@ class rest_device_planner : private detail::device_planner<rest_device_planner<r
   rest_device_planner(arena_type::resource_type& staging,
                       rest_planner_options const& options,
                       reader_args_t&&... reader_args)
-    : planning(options.device, options.copy_to_device),
+    : planning(options.device, options.copy_to_device, options.copy),
       _reader(std::in_place, std::forward<reader_args_t>(reader_args)...),
       _arena(staging, sized(options.staging, _reader->depth())),
       _bridge(options.bridge_bytes),
@@ -143,6 +147,9 @@ class rest_device_planner : private detail::device_planner<rest_device_planner<r
   {
     return this->submit(&object, object.size, segments, stream);
   }
+
+  /// What the planner has queued to the device so far.  Any thread.
+  using planning::copy_stats;
 
   /// The reader, for what is not a read into device memory: `stat`, `tail`, `list`, `warm`.
   [[nodiscard]] reader_t& reader() noexcept { return *_reader; }

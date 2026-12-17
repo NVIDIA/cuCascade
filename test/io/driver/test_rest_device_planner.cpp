@@ -283,6 +283,223 @@ TEST_CASE("a planner that makes no copies recycles its staging as the GETs come 
   CHECK(staging.used() <= 4);     // what the arena keeps: its slots' floor and growth
 }
 
+/// Plans for the tests of how the copies are grouped: many small chunks of 128 KiB.
+[[nodiscard]] rest_planner_options grouped(std::size_t batch_bytes,
+                                           std::size_t release_bytes,
+                                           std::chrono::microseconds wait)
+{
+  auto options               = staging_of(8, 2);
+  options.copy.batch_bytes   = batch_bytes;
+  options.copy.release_bytes = release_bytes;
+  options.copy.batch_wait    = wait;
+  return options;
+}
+
+TEST_CASE("by default the copies of the chunks a pass finds read share a call",
+          "[io][driver][planner][rest][copy_groups]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = 3 * mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("default.parquet", object_size);
+  staging_blocks staging(32);
+  planner reads(staging.mr, staging_of(8, 2), options_for(store, 4));
+
+  device_ranges read({{1234, object_size - 5000}});
+  auto bytes = reads.device_readv_async(object, read.segments, read.memory.stream);
+
+  CHECK(std::move(bytes).get(patience) == object_size - 5000);
+  CHECK(read.holds(object_size));
+  auto const stats = reads.copy_stats();
+  CHECK(stats.chunks >= 20);
+  CHECK(stats.calls >= 1);
+  CHECK(stats.calls <= stats.chunks);
+  CHECK(stats.bytes == object_size - 5000);
+}
+
+TEST_CASE("chunks wait for each other so that one call moves a batch of them",
+          "[io][driver][planner][rest][copy_groups]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = 3 * mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("batched.parquet", object_size);
+  staging_blocks staging(32);
+  // Chunks of 128 KiB at most, a call of 1 MiB at least, and the staging holds more than that.
+  planner reads(staging.mr, grouped(mib, 0, 2s), options_for(store, 4));
+
+  device_ranges read({{1234, object_size - 5000}});
+  auto bytes = reads.device_readv_async(object, read.segments, read.memory.stream);
+
+  CHECK(std::move(bytes).get(patience) == object_size - 5000);
+  CHECK(read.holds(object_size));
+  auto const stats = reads.copy_stats();
+  CHECK(stats.chunks >= 20);
+  // A call moves several chunks: a batch also goes when no read is in flight, which a few
+  // connections often leave between waves of reads, so it is not always the 8 chunks of 1 MiB.
+  INFO("calls " << stats.calls << " chunks " << stats.chunks);
+  CHECK(stats.calls * 2 <= stats.chunks);
+  CHECK(stats.bytes == object_size - 5000);
+}
+
+TEST_CASE("a batch goes in pieces, each with an event, so that its staging goes back by piece",
+          "[io][driver][planner][rest][copy_groups]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = 3 * mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("pieces.parquet", object_size);
+  staging_blocks staging(32);
+  // A piece closes with the chunk that makes it 1 byte: every chunk is a piece.
+  planner reads(staging.mr, grouped(mib, 1, 2s), options_for(store, 4));
+
+  device_ranges read({{1234, object_size - 5000}});
+  auto bytes = reads.device_readv_async(object, read.segments, read.memory.stream);
+
+  CHECK(std::move(bytes).get(patience) == object_size - 5000);
+  CHECK(read.holds(object_size));
+  auto const stats = reads.copy_stats();
+  CHECK(stats.chunks >= 20);
+  CHECK(stats.calls == stats.chunks);
+  CHECK(stats.bytes == object_size - 5000);
+
+  // Pieces of 256 KiB: two chunks of 128 KiB a piece, or so.
+  object_store second(patterned(object_size));
+  auto const second_object = object_of("pieces2.parquet", object_size);
+  staging_blocks second_staging(32);
+  planner halves(second_staging.mr, grouped(mib, 256UL << 10, 2s), options_for(second, 4));
+  device_ranges again({{1234, object_size - 5000}});
+  CHECK(
+    halves.device_readv_async(second_object, again.segments, again.memory.stream).get(patience) ==
+    object_size - 5000);
+  CHECK(again.holds(object_size));
+  auto const pieces = halves.copy_stats();
+  CHECK(pieces.calls < pieces.chunks);
+  CHECK(pieces.calls > pieces.chunks / 4);
+}
+
+TEST_CASE("a request smaller than a batch does not wait for the batch to fill",
+          "[io][driver][planner][rest][copy_groups]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("tail.parquet", object_size);
+  staging_blocks staging(32);
+  // A batch of 64 MiB that nothing fills, and a wait much longer than the test takes.
+  planner reads(staging.mr, grouped(64 * mib, 0, 15s), options_for(store, 4));
+
+  device_ranges read({{100, 300000}, {500000, 100}});
+  auto const started = std::chrono::steady_clock::now();
+  auto bytes         = reads.device_readv_async(object, read.segments, read.memory.stream);
+
+  CHECK(std::move(bytes).get(patience) == 300100);
+  CHECK(read.holds(object_size));
+  CHECK(std::chrono::steady_clock::now() - started < 5s);
+}
+
+TEST_CASE("chunks that wait for a batch do not starve the request of the staging they hold",
+          "[io][driver][planner][rest][copy_groups]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = 3 * mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("starved.parquet", object_size);
+  // Room for a few chunks of 64 KiB at once, a request of dozens, and a batch that the staging
+  // cannot hold: the chunks go when the staging is theirs, not when the wait is over.
+  staging_blocks staging(6);
+  auto options             = staging_of(2, 1);
+  options.copy.batch_bytes = 64 * mib;
+  options.copy.batch_wait  = 15s;
+  planner reads(staging.mr, options, options_for(store, 4));
+
+  device_ranges read({{1234, object_size - 5000}});
+  auto const started = std::chrono::steady_clock::now();
+  auto bytes         = reads.device_readv_async(object, read.segments, read.memory.stream);
+
+  CHECK(std::move(bytes).get(patience) == object_size - 5000);
+  CHECK(read.holds(object_size));
+  CHECK(std::chrono::steady_clock::now() - started < 10s);
+}
+
+TEST_CASE("chunks that wait for a batch go when the wait is over",
+          "[io][driver][planner][rest][copy_groups]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = 3 * mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("waited.parquet", object_size);
+  staging_blocks staging(32);
+  // Another request keeps a read in flight, so the first one's chunks are not alone; the batch
+  // is far larger than either, so only the wait lets them go before the other is over.
+  planner reads(staging.mr, grouped(64 * mib, 0, 20ms), options_for(store, 4));
+
+  device_ranges first({{0, 400000}});
+  device_ranges second({{1000000, 1500000}});
+  auto a = reads.device_readv_async(object, first.segments, first.memory.stream);
+  auto b = reads.device_readv_async(object, second.segments, second.memory.stream);
+
+  CHECK(std::move(a).get(patience) == 400000);
+  CHECK(std::move(b).get(patience) == 1500000);
+  CHECK(first.holds(object_size));
+  CHECK(second.holds(object_size));
+}
+
+TEST_CASE("a read that fails while its chunks wait for a batch fails alone and strands nothing",
+          "[io][driver][planner][rest][copy_groups]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = mib;
+  std::unordered_map<std::string, key_response_script> scripts;
+  scripts["bad.parquet"].gets.push_back(scripted_response{});
+  scripts["bad.parquet"].gets.back().status = 404;
+  object_store store(patterned(object_size), {}, {}, scripts);
+  auto const bad_object  = object_of("bad.parquet", object_size);
+  auto const good_object = object_of("good.parquet", object_size);
+  staging_blocks staging(32);
+  planner reads(staging.mr, grouped(mib, 256UL << 10, 2s), options_for(store, 4));
+
+  device_ranges bad({{0, 100}, {4096, 600000}});
+  device_ranges good({{100, 500000}});
+  auto failed = reads.device_readv_async(bad_object, bad.segments, bad.memory.stream);
+  auto bytes  = reads.device_readv_async(good_object, good.segments, good.memory.stream);
+
+  CHECK_THROWS_AS(std::move(failed).get(patience), std::system_error);
+  CHECK(std::move(bytes).get(patience) == 500000);
+  CHECK(good.holds(object_size));
+  CHECK(bad.holds(0));
+
+  device_ranges after({{7, 70000}});
+  CHECK(reads.device_readv_async(good_object, after.segments, after.memory.stream).get(patience) ==
+        70000);
+  CHECK(after.holds(object_size));
+}
+
+TEST_CASE("batched copies behind a held stream wait with their request and strand nothing",
+          "[io][driver][planner][rest][copy_groups]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t object_size = mib;
+  object_store store(patterned(object_size));
+  auto const object = object_of("heldbatch.parquet", object_size);
+  staging_blocks staging(32);
+  planner reads(staging.mr, grouped(mib, 128UL << 10, 2s), options_for(store, 4));
+  device_ranges held({{10, 300000}});
+  device_ranges free({{20, 300000}});
+  stream_hold hold(held.memory.stream);
+  auto waiting = reads.device_readv_async(object, held.segments, held.memory.stream);
+  auto bytes   = reads.device_readv_async(object, free.segments, free.memory.stream);
+
+  CHECK(std::move(bytes).get(patience) == 300000);
+  CHECK(free.holds(object_size));
+  std::this_thread::sleep_for(20ms);
+  CHECK_FALSE(waiting.is_ready());
+
+  hold.release();
+  CHECK(std::move(waiting).get(patience) == 300000);
+  CHECK(held.holds(object_size));
+}
+
 TEST_CASE("a REST device read past the end of the object yields the bytes there are",
           "[io][driver][planner][rest]")
 {
