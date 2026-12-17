@@ -56,14 +56,26 @@
  *      `(dst_row_offset + k + 1) * offset_width <= offsets.capacity_bytes`;
  *    - null mask (when present): `ceil((dst_row_offset + k) / 32) * 4 <= null_mask.capacity_bytes`;
  *    - and `row_begin + k <= num_rows`.
- * 2. `k == 0` only when `row_begin == num_rows` (then `source_exhausted = true`) or a single row
- *    does not fit (then `source_exhausted = false`; the caller grows the slot and retries).
+ *
+ *    The range of 4-byte destination offsets is not one of these terms: a read that passes it
+ *    throws and does not deliver fewer rows (rule 3).
+ * 2. `k == 0` only in these cases:
+ *    - `row_begin == num_rows`: `source_exhausted = true`;
+ *    - `max_rows == 0` while rows are left: `source_exhausted = false`, and nothing was asked
+ *      for, so it does not mean that a slot is too small;
+ *    - a single row does not fit: `source_exhausted = false`; the caller grows the slot and
+ *      retries.
+ *
  *    `row_begin > num_rows` → `std::out_of_range`.
  * 3. **Offsets are rebased:**
  *    `dst.offsets[dst_row_offset + i] =
  *    dst_byte_offset + (src_off[row_begin+i] - src_off[row_begin])`
  *    for `i in [0, k]` — i.e. `k + 1` offsets are written, converting width if needed. When
- *    `k == 0` nothing is written.
+ *    `k == 0` nothing is written. A 4-byte destination offset holds at most INT32_MAX. When the
+ *    last offset of the read, `dst_byte_offset + (src_off[row_begin+k] - src_off[row_begin])`, is
+ *    above that, the reader throws `std::overflow_error` before it writes anything. To avoid
+ *    it, keep `data.capacity_bytes` of the chars slot within INT32_MAX, which by rule 1 bounds
+ *    every offset, or use 8-byte destination offsets.
  * 4. **Null bits** go at bit `dst_row_offset + i`. Bits below `dst_row_offset` and at/after
  *    `dst_row_offset + k` are left untouched (read-modify-write the partial words). Because a
  *    partial word is read back, successive reads that append to the same destination must be
@@ -73,7 +85,8 @@
  *    null_mask slot is absent and the source range may contain nulls (source null_count > 0) →
  *    `row_range_unsupported_error`.
  * 5. Types: all fixed-width cudf types and STRING (INT32/INT64 offsets).
- *    EMPTY/LIST/STRUCT/DICTIONARY32 in the requested columns → `row_range_unsupported_error`.
+ *    EMPTY/LIST/STRUCT/DICTIONARY32 in the requested columns → `row_range_unsupported_error`,
+ *    as is a HOST or DISK source whose STRING offsets are recorded with another type.
  *    `dst.type_id` must equal the source column's type id, else `std::invalid_argument`.
  * 6. **Stream ordering:** all device work is enqueued on `stream`. The registry runs the reader
  *    with the device of `stream` current, whatever device the caller had current, and has already
@@ -87,7 +100,12 @@
  *    has run its copies, so the host memory resource must outlive the work on `stream`. That
  *    keeps the blocks allocated, not unchanged: only the reader event stops a later writer from
  *    overwriting them in place, so a caller that reads a HOST batch through the registry directly
- *    records one with `read_only_data_batch::record_reader_event_any_tier()`.
+ *    records one with `read_only_data_batch::record_reader_event_any_tier()`. A caller that
+ *    reads a HOST source outside a batch keeps the source alive until `stream` has run the read.
+ *    If the source is destroyed earlier, the reader's host callback holds the last reference to
+ *    the blocks and returns them to the host memory resource on CUDA's callback thread, under
+ *    the mutex that resource also holds while it grows its pool. With a reader event recorded,
+ *    the batch keeps the source until the callback has run.
  *    CUDA graph capture is not supported. The registry refuses a `stream` that is capturing a
  *    graph with `std::invalid_argument` before the reader is called, and the built-in readers
  *    refuse one the same way when they are called directly. A read belongs to one run of the
@@ -134,7 +152,9 @@ struct column_destination {
   /// STRING offsets; absent for fixed-width columns. `k + 1` rebased offsets are written (rule 3).
   device_buffer_slot offsets;
   /// Width in bytes of one destination offset: 4 (INT32) or 8 (INT64). The reader converts when
-  /// the source offsets have a different width.
+  /// the source offsets have a different width. With 4, a read whose rebased offsets would pass
+  /// INT32_MAX throws std::overflow_error (rule 3): keep `data.capacity_bytes` within INT32_MAX,
+  /// or use 8.
   uint8_t offset_width{4};
   /// Append position in rows: row `i` of the range lands at destination row `dst_row_offset + i`.
   std::size_t dst_row_offset{0};
@@ -152,7 +172,8 @@ struct row_range_request {
   /// `row_begin == num_rows` reads nothing and reports the source exhausted (rule 2).
   std::size_t row_begin{0};
   /// Upper bound on the rows delivered. The reader delivers the largest `k <= max_rows` that fits
-  /// every destination slot (rule 1).
+  /// every destination slot (rule 1). 0 delivers nothing and, while rows are left, does not
+  /// report the source exhausted (rule 2).
   std::size_t max_rows{0};
 };
 
@@ -160,8 +181,8 @@ struct row_range_request {
  * @brief Outcome of one row-range read.
  */
 struct row_range_result {
-  /// Rows delivered (`k`). 0 only when the source is exhausted or a single row does not fit
-  /// (rule 2).
+  /// Rows delivered (`k`). 0 only when the source is exhausted, `max_rows` was 0, or a single row
+  /// does not fit (rule 2).
   std::size_t rows_written{0};
   /// Per requested column: bytes written to `data` (fixed-width: rows * width; STRING: chars
   /// bytes). Has one entry per requested column.

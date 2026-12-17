@@ -153,6 +153,11 @@ void CUDART_CB release_blocks_reference(void* reference)
  *   would deadlock against a callback still queued on a stream.
  * - A caller that frees a HOST batch to make room sees its blocks back in the pool only once the
  *   stream has reached the callback.
+ * - The resource grows its pool under the same mutex, so a callback that returns blocks can hold
+ *   CUDA's callback thread behind a pool growth. Through read_rows_into() the callback never
+ *   drops the last reference: the batch waits for the reader event, recorded after the callback
+ *   was enqueued, before it lets go of the source. A caller of the registry or of this reader
+ *   keeps the source alive until the stream has run the read (reader-contract rule 6).
  *
  * The stream must not be capturing a graph. A captured callback runs once per launch of the
  * graph: never if the graph is not launched, which leaks the reference, and again on a second
