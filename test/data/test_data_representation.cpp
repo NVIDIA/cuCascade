@@ -27,6 +27,7 @@
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/cudf/host_table.hpp>
 #include <cucascade/cudf/host_table_packed.hpp>
+#include <cucascade/data/disk_data_representation.hpp>
 #include <cucascade/data/representation_converter.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/memory/common.hpp>
@@ -279,6 +280,22 @@ TEST_CASE("gpu_table_representation get_size_in_bytes", "[gpu_data_representatio
 
     REQUIRE(repr.get_size_in_bytes() == 0);
   }
+}
+
+TEST_CASE("host and disk representations refuse a null table", "[data_representation]")
+{
+  auto host_space = make_mock_memory_space(memory::Tier::HOST, 0);
+  auto disk_space = make_mock_memory_space(memory::Tier::DISK, 0);
+
+  REQUIRE_THROWS_AS(
+    host_data_representation(std::unique_ptr<memory::host_table_allocation>{}, host_space.get()),
+    cucascade::logic_error);
+  REQUIRE_THROWS_AS(host_data_packed_representation(
+                      std::unique_ptr<memory::host_table_packed_allocation>{}, host_space.get()),
+                    cucascade::logic_error);
+  REQUIRE_THROWS_AS(
+    disk_data_representation(std::unique_ptr<memory::disk_table_allocation>{}, *disk_space),
+    cucascade::logic_error);
 }
 
 TEST_CASE("gpu_table_representation get_table", "[gpu_data_representation]")

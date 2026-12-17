@@ -311,6 +311,7 @@ std::unique_ptr<cudf::table> gpu_table_representation::take_owned_table(
   cucascade::memory::memory_space const& memory_space,
   ::cuda::stream_ref writer_stream)
 {
+  if (!table) { CUCASCADE_FAIL("gpu_table_representation: the table is null"); }
   validate_writer_stream(writer_stream, memory_space);
   return std::move(table);
 }

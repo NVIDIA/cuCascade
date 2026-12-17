@@ -22,6 +22,9 @@
 #include <cucascade/cuda/event.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
+#include <cucascade/error.hpp>
+
+#include <cudf/table/table.hpp>
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
@@ -394,6 +397,43 @@ TEST_CASE("data_batch last known sizes are readable while the mutable lock is he
   rw.set_data(std::make_unique<compressed_representation>());
   REQUIRE(batch->get_last_known_size_in_bytes() == 512);
   REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 2048);
+}
+
+TEST_CASE("data_batch last known sizes of a GPU table, and a null GPU table is refused",
+          "[data_batch]")
+{
+  auto gpu_space    = make_mock_memory_space(memory::Tier::GPU, 0);
+  auto const stream = ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+  auto make_gpu     = [&](cudf::size_type rows) {
+    auto table = create_simple_cudf_table(rows, gpu_space->get_default_allocator());
+    return std::make_unique<gpu_table_representation>(
+      std::make_unique<cudf::table>(std::move(table)), *gpu_space, stream);
+  };
+
+  SECTION("a null table is refused when the representation is made")
+  {
+    REQUIRE_THROWS_AS(gpu_table_representation(std::unique_ptr<cudf::table>{}, *gpu_space, stream),
+                      cucascade::logic_error);
+  }
+
+  SECTION("an empty table is accepted, and set_data() publishes each table's sizes")
+  {
+    auto batch = data_batch::make(1, make_gpu(0));
+    REQUIRE(batch->get_last_known_size_in_bytes() == 0);
+    REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 0);
+
+    auto rw         = batch->to_mutable();
+    auto rows       = make_gpu(100);
+    auto const size = rows->get_size_in_bytes();
+    REQUIRE(size > 0);
+    rw.set_data(std::move(rows));
+    REQUIRE(batch->get_last_known_size_in_bytes() == size);
+    REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == size);
+
+    rw.set_data(make_gpu(0));
+    REQUIRE(batch->get_last_known_size_in_bytes() == 0);
+    REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 0);
+  }
 }
 
 // =============================================================================

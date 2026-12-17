@@ -77,6 +77,7 @@ class gpu_table_representation : public idata_representation {
    * @param memory_space The memory space where the GPU table resides
    * @param writer_stream The stream on which @p table's data was last written, or a null handle if
    * the writer is unknown
+   * @throws cucascade::logic_error if @p table is null
    * @throws cucascade::logic_error if @p writer_stream is not null and belongs to a different CUDA
    * device, in which case @p table is left untouched
    * @throws cucascade::cuda_error if a CUDA runtime call fails

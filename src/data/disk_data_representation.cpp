@@ -36,6 +36,7 @@ disk_data_representation::disk_data_representation(
   std::unique_ptr<memory::disk_table_allocation> disk_table, memory::memory_space& memory_space)
   : idata_representation(memory_space), _disk_table(std::move(disk_table))
 {
+  if (!_disk_table) { CUCASCADE_FAIL("disk_data_representation: the disk table is null"); }
 }
 
 disk_data_representation::~disk_data_representation() noexcept

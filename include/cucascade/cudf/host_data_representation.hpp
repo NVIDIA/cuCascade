@@ -46,6 +46,7 @@ class host_data_representation : public idata_representation {
    *
    * @param host_table Allocation owning the copied column buffers and their layout metadata
    * @param memory_space The host memory space where the data resides
+   * @throws cucascade::logic_error if @p host_table is null
    */
   host_data_representation(std::unique_ptr<memory::host_table_allocation> host_table,
                            memory::memory_space* memory_space);
@@ -116,6 +117,7 @@ class host_data_packed_representation : public idata_representation {
    *
    * @param host_table The underlying allocation owning the actual data
    * @param memory_space The memory space where the host table resides
+   * @throws cucascade::logic_error if @p host_table is null
    */
   host_data_packed_representation(
     std::unique_ptr<cucascade::memory::host_table_packed_allocation> host_table,
