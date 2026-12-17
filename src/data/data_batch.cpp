@@ -145,7 +145,7 @@ void data_batch::set_data(std::unique_ptr<idata_representation> data)
 
 void data_batch::install_data(std::unique_ptr<idata_representation> data)
 {
-  if (!data) { throw std::runtime_error("converter returned a null representation"); }
+  if (!data) { throw std::runtime_error("cannot install a null representation"); }
   // A virtual getter can throw. Leave the source and both sizes intact until both reads succeed.
   auto const stored       = data->get_size_in_bytes();
   auto const uncompressed = data->get_uncompressed_data_size_in_bytes();

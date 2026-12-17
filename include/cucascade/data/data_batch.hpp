@@ -188,9 +188,12 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
    * that holds it exclusively. While a conversion is in flight this is the size of the source
    * representation; under a read-only or mutable accessor, read the representation instead.
    *
+   * The two getters are separate loads: a representation installed between two calls can make
+   * them report sizes of different representations.
+   *
    * @return idata_representation::get_size_in_bytes() of that representation.
    */
-  size_t get_last_known_size_in_bytes() const
+  [[nodiscard]] size_t get_last_known_size_in_bytes() const
   {
     return _last_known_size.load(std::memory_order_relaxed);
   }
@@ -198,11 +201,11 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
   /**
    * @brief Uncompressed size of the data as of the last time a representation was installed.
    *
-   * Atomic, lock-free. See get_last_known_size_in_bytes().
+   * Atomic, lock-free, and read independently of get_last_known_size_in_bytes(); see there.
    *
    * @return idata_representation::get_uncompressed_data_size_in_bytes() of that representation.
    */
-  size_t get_last_known_uncompressed_size_in_bytes() const
+  [[nodiscard]] size_t get_last_known_uncompressed_size_in_bytes() const
   {
     return _last_known_uncompressed_size.load(std::memory_order_relaxed);
   }
