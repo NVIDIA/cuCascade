@@ -307,6 +307,62 @@ every claim exactly once.
   ioctx's destructor (they belong to the context's host memory resource), then fails every write
   and flush (`operation_canceled`); its upload is not aborted.
 
+### Zero-copy request bodies
+
+`send_zerocopy` (off by default) sends the request bodies of plain-HTTP connections with io_uring
+`SENDMSG_ZC` (`SEND_ZC` for a single buffer): the kernel builds the packets from the caller's
+pages instead of copying them. A zero-copy send posts its result (`IORING_CQE_F_MORE`: a
+notification follows) and, once the kernel no longer references the pages (the data is
+acknowledged), a notification (`IORING_CQE_F_NOTIF`) under the same id. The transport counts the
+notifications each connection awaits and parks an exchange's completion until they are in, so the
+caller never gets its body back while the kernel may still read it; a parked connection is busy.
+Sends smaller than `send_zerocopy_min_bytes` (64 KiB) and TLS connections copy. The pages a
+zero-copy send pins count against `RLIMIT_MEMLOCK` (unless the process has `CAP_IPC_LOCK`); a send
+the kernel refuses for it (`ENOMEM`) is copied instead (`zc_refused`), so the limit must cover the
+bodies in flight for the zero-copy path to be taken (8 MiB is systemd's default: services need
+`LimitMEMLOCK=infinity`). `max_send_iovecs` (64) is how many buffers one send call gathers, and
+`notsent_lowat` sets `TCP_NOTSENT_LOWAT` per socket. `rest_driver_stats` counts zero-copy sends,
+those the kernel copied after all (`IORING_SEND_ZC_REPORT_USAGE`) and those refused.
+
+Measured with `cucascade_tpch_s3_spill_benchmark` (`benchmark/tpch_s3_configs/`) on a
+g7e.12xlarge (ENA, 400 Gbps, Linux 7.0), rest_writer over plain HTTP to S3 in-region, bodies in
+pinned 1 MiB host blocks, 16 MiB objects, every ETag checked against the MD5 of the bytes
+(`--verify`):
+
+| one writer thread | connections | GiB/s |
+|---|---|---|
+| copying | 256 | 3.85 |
+| zero-copy, `notsent_lowat` 128 KiB (the system's) | 256 | 10.5 |
+| zero-copy, one 1 MiB buffer per call (`max_send_iovecs 1`) | 256 | 8.6 |
+| zero-copy, `notsent_lowat` 1 MiB | 256 | 20.1 |
+| zero-copy, `notsent_lowat` 4 MiB | 256 | 21.3 (24 steady) |
+| zero-copy, `notsent_lowat` 4 MiB | 512 | 24.9 (35 steady) |
+| zero-copy, `notsent_lowat` 4 MiB | 1024 | 29.8 (46 steady) |
+
+Two GPUs, 64 connections per writer: 4 writer threads per GPU reach line rate with zero-copy
+(39.1 GiB/s, 45.5 steady) against 21 copying; copying needs 8.
+
+- Copying, a writer thread is one CPU: 31 % copying bodies into socket buffers
+  (`rep_movs_alternative`), 17 % zeroing the new pages (`kernel_init_pages`: `init_on_alloc`, on
+  by default in Ubuntu's kernels). That caps it near 3.5 GiB/s whatever its connections.
+- Zero-copy, the thread uses ~0.7 CPU and is bound by its connections: S3 takes a PUT stream at
+  about 90 MiB/s, so throughput grows with connections until the NIC. Past ~500 connections on
+  one thread the bursts cost retransmissions (6-7 % of segments).
+- `TCP_NOTSENT_LOWAT` matters as much as the copy: the system's 128 KiB ends a send once that much
+  is unsent, so a 16 MiB body takes many sends (and as many notifications). 1-4 MiB is enough;
+  16 MiB is no better.
+- Gathering a PUT's blocks into one `SENDMSG_ZC` is ~20 % faster than one `SEND_ZC` per block.
+- Uploads run in the softirq of the CPUs that take the ACKs (`tcp_write_xmit`, GSO: ENA has no
+  TSO). With the NIC's IRQs steered to 8 CPUs, they run at 80 % in ksoftirqd and cap writes at
+  25-28 GiB/s; 16 queues (8 more on the IRQ cores' hyperthreads) reach line rate, RFS on 8 queues
+  37-40 GiB/s. Reads were ~10 % slower with 16 queues.
+- PUTs under 4 MiB are capped by S3's request rate on a new prefix (~4,000-4,500 PUT/s, then 503
+  SlowDown), not by the transport.
+- Reads have no counterpart on this NIC: receive zero-copy (`TCP_ZEROCOPY_RECEIVE`, io_uring
+  zero-copy receive, devmem TCP into GPU memory) needs header/data split, which ENA lacks
+  (`TCP data split: n/a`). With kTLS the decryption already writes the plaintext into the
+  destination once.
+
 ## Pool size and placement
 
 `rest_n_reactors` is the number of reactors per served GPU (default 2).
@@ -341,6 +397,11 @@ the whole pool would decrypt on the IRQ CPUs: on a g7e.12xlarge (8 IRQ CPUs of 4
 ran at 12 GiB/s pinned without this, 32 GiB/s with it and 35 GiB/s unpinned. Raising the
 reactors' priority (nice -20 or `SCHED_FIFO`, `raise_reactor_priority`) measured within noise
 there.
+
+On Linux 7.0 the registered io-wq mask only narrows: io-wq workers run on its CPUs that the
+submitting thread may run on too (measured: a thread pinned to one CPU that registers all 48
+gets its io-wq workers on that CPU alone), so a wider io-wq needs a wider thread mask.
+`driver::thread_options::iowq_cpus` documents the same for the drivers.
 
 `planned_reactor_cpus(n_reactors, rest_config)` returns the CPUs a pool built now would pin to,
 without starting it, so an embedder can keep its own thread pools off them.
