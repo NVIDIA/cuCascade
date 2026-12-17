@@ -29,7 +29,9 @@
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/types.hpp>
+#include <cucascade/memory/column_metadata.hpp>
 #include <cucascade/memory/config.hpp>
+#include <cucascade/memory/disk_table.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
 #include <cudf/column/column.hpp>
@@ -54,6 +56,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -296,6 +299,7 @@ struct host_column {
   std::size_t width{0};               ///< bytes per row; 0 for STRING
   std::vector<std::uint8_t> data;     ///< fixed-width values, or STRING chars
   std::vector<std::int32_t> offsets;  ///< STRING only: num_rows + 1 offsets
+  bool wide_offsets{false};           ///< STRING only: spill the offsets as INT64, not INT32
   std::vector<std::uint32_t> mask;    ///< validity words; empty when the column has no mask
   cudf::size_type null_count{0};
 
@@ -361,10 +365,14 @@ host_column make_fixed_column(
   return col;
 }
 
-host_column make_string_column(std::size_t num_rows, bool nullable, std::uint32_t seed)
+host_column make_string_column(std::size_t num_rows,
+                               bool nullable,
+                               std::uint32_t seed,
+                               bool wide_offsets = false)
 {
   host_column col;
-  col.type = cudf::type_id::STRING;
+  col.type         = cudf::type_id::STRING;
+  col.wide_offsets = wide_offsets;
   col.offsets.reserve(num_rows + 1);
   col.offsets.push_back(0);
   for (std::size_t row = 0; row < num_rows; ++row) {
@@ -380,10 +388,13 @@ host_column make_string_column(std::size_t num_rows, bool nullable, std::uint32_
 }
 
 /// A non-nullable STRING column of 90..110-byte strings.
-host_column make_long_string_column(std::size_t num_rows, std::uint32_t seed)
+host_column make_long_string_column(std::size_t num_rows,
+                                    std::uint32_t seed,
+                                    bool wide_offsets = false)
 {
   host_column col;
-  col.type = cudf::type_id::STRING;
+  col.type         = cudf::type_id::STRING;
+  col.wide_offsets = wide_offsets;
   col.offsets.reserve(num_rows + 1);
   col.offsets.push_back(0);
   for (std::size_t row = 0; row < num_rows; ++row) {
@@ -403,10 +414,16 @@ std::unique_ptr<cudf::column> to_cudf_column(const host_column& col, std::size_t
   auto mask = col.mask.empty() ? cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream)
                                : test::make_null_mask_from_host(rows, col.mask, stream);
   if (col.is_string()) {
+    // cudf picks INT32 offsets for a column this small; a wide column gets the same values as
+    // INT64, which is what a large-strings column spills.
+    std::vector<std::int64_t> wide;
+    if (col.wide_offsets) { wide.assign(col.offsets.begin(), col.offsets.end()); }
     auto offsets = std::make_unique<cudf::column>(
-      cudf::data_type{cudf::type_id::INT32},
+      cudf::data_type{col.wide_offsets ? cudf::type_id::INT64 : cudf::type_id::INT32},
       rows + 1,
-      to_column_data(col.offsets.data(), col.offsets.size() * sizeof(std::int32_t)),
+      col.wide_offsets
+        ? to_column_data(wide.data(), wide.size() * sizeof(std::int64_t))
+        : to_column_data(col.offsets.data(), col.offsets.size() * sizeof(std::int32_t)),
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
       0);
     return cudf::make_strings_column(
@@ -462,10 +479,43 @@ disk_source make_source_from(std::vector<host_column> columns, std::size_t num_r
   src.rep = registry.convert<disk_data_representation>(
     *gpu_rep, shared_disk_space().get(), shared_stream());
   shared_stream().sync();
+
+  // The spill keeps the offsets type, so a wide column reaches the reader with INT64 offsets.
+  const auto& spilled = src.rep->get_disk_table().columns;
+  REQUIRE(spilled.size() == src.columns.size());
+  for (std::size_t i = 0; i < src.columns.size(); ++i) {
+    if (!src.columns[i].is_string() || spilled[i].children.empty()) { continue; }
+    const auto expected = src.columns[i].wide_offsets ? cudf::type_id::INT64 : cudf::type_id::INT32;
+    REQUIRE(spilled[i].children.front().type_id == static_cast<std::int32_t>(expected));
+  }
   return src;
 }
 
-disk_source make_source(std::size_t num_rows)
+/// @p src again, over a copy of its file, with the column layout the file records edited by
+/// @p change. The bytes of the file are the same; the host ground truth is the one of @p src.
+disk_source with_changed_layout(
+  const disk_source& src, const std::function<void(std::vector<memory::column_metadata>&)>& change)
+{
+  const auto& table = src.rep->get_disk_table();
+  // The copy is deleted by the representation that owns it, like any batch file.
+  auto path = memory::generate_disk_file_path(shared_temp_dir().path.string());
+  std::filesystem::copy_file(
+    table.file_path, path, std::filesystem::copy_options::overwrite_existing);
+  auto layout = table.columns;
+  change(layout);
+
+  disk_source changed;
+  changed.num_rows = src.num_rows;
+  changed.columns  = src.columns;
+  changed.rep      = std::make_unique<disk_data_representation>(
+    std::make_unique<memory::disk_table_allocation>(
+      std::move(path), std::move(layout), table.data_size),
+    *shared_disk_space());
+  return changed;
+}
+
+/// The multi-type source table; @p wide_offsets spills both STRING columns with INT64 offsets.
+disk_source make_source(std::size_t num_rows, bool wide_offsets = false)
 {
   std::vector<host_column> columns;
   columns.push_back(make_fixed_column(cudf::type_id::INT8, 1, num_rows, false, 11));
@@ -476,8 +526,8 @@ disk_source make_source(std::size_t num_rows)
   columns.push_back(make_fixed_column(cudf::type_id::BOOL8, 1, num_rows, false, 66));
   columns.push_back(
     make_fixed_column(cudf::type_id::TIMESTAMP_MILLISECONDS, 8, num_rows, false, 77));
-  columns.push_back(make_string_column(num_rows, true, 88));
-  columns.push_back(make_string_column(num_rows, false, 99));
+  columns.push_back(make_string_column(num_rows, true, 88, wide_offsets));
+  columns.push_back(make_string_column(num_rows, false, 99, wide_offsets));
   return make_source_from(std::move(columns), num_rows);
 }
 
@@ -688,8 +738,11 @@ TEST_CASE("disk row-range reader reads a multi-type table in windows", "[row_ran
 {
   constexpr std::size_t num_rows = 5000;
   constexpr std::size_t window   = 777;
-  const auto src                 = make_source(num_rows);
-  const auto columns             = all_columns(src);
+  // INT32 source offsets, and the INT64 ones of a spilled large-strings column.
+  const bool wide_source = GENERATE(false, true);
+  CAPTURE(wide_source);
+  const auto src     = make_source(num_rows, wide_source);
+  const auto columns = all_columns(src);
 
   std::vector<slot> slots;
   for (const auto& col : src.columns) {
@@ -779,8 +832,10 @@ TEST_CASE("disk row-range reader handles unaligned row ranges", "[row_range_read
 TEST_CASE("disk row-range reader truncates to the STRING byte budget", "[row_range_reader_disk]")
 {
   constexpr std::size_t num_rows = 2000;
-  const auto src                 = make_source(num_rows);
-  const auto& str                = src.columns[col_string];
+  const bool wide_source         = GENERATE(false, true);
+  CAPTURE(wide_source);
+  const auto src  = make_source(num_rows, wide_source);
+  const auto& str = src.columns[col_string];
   const std::vector<std::size_t> columns{col_string};
 
   SECTION("chars capacity fits only some rows")
@@ -911,9 +966,11 @@ TEST_CASE("disk row-range reader rebases STRING offsets at the append position",
   constexpr std::size_t max_rows        = 333;
   constexpr std::size_t dst_row_offset  = 17;
   constexpr std::size_t dst_byte_offset = 29;
-  const auto src                        = make_source(num_rows);
-  const auto width                      = GENERATE(std::uint8_t{4}, std::uint8_t{8});
-  CAPTURE(static_cast<int>(width));
+  // Every pair of source and destination offset widths: the rebase converts between them.
+  const bool wide_source = GENERATE(false, true);
+  const auto width       = GENERATE(std::uint8_t{4}, std::uint8_t{8});
+  CAPTURE(wide_source, static_cast<int>(width));
+  const auto src = make_source(num_rows, wide_source);
 
   const std::vector<std::size_t> columns{col_string, col_string_all, col_int32};
   std::vector<slot> slots;
@@ -1427,12 +1484,108 @@ TEST_CASE("disk row-range reader refuses offsets that do not fit 4-byte destinat
   }
 }
 
+TEST_CASE("disk row-range reader refuses STRING offsets that are neither INT32 nor INT64",
+          "[row_range_reader_disk]")
+{
+  constexpr std::size_t num_rows = 300;
+  const auto src                 = make_source(num_rows);
+  // Only the type the file records for the offsets child changes. UINT32 is as wide as a type
+  // the reader takes, and is refused like the others.
+  const auto offsets_type = GENERATE(cudf::type_id::UINT32, cudf::type_id::INT16);
+  CAPTURE(static_cast<int>(offsets_type));
+  const auto changed = with_changed_layout(src, [&](std::vector<memory::column_metadata>& layout) {
+    layout.at(col_string_all).children.at(0).type_id = static_cast<std::int32_t>(offsets_type);
+  });
+  const auto backend = make_recording_backend();
+
+  SECTION("before the file is read or a destination written")
+  {
+    // The supported column comes first: a refused read must not have written it either.
+    const std::vector<std::size_t> columns{col_int8, col_string_all};
+    std::vector<slot> slots;
+    for (const auto c : columns) {
+      slots.push_back(make_roomy_slot(changed.columns[c], 0, num_rows));
+    }
+    REQUIRE_THROWS_AS(read_rows(changed, columns, slots, 0, num_rows, backend),
+                      row_range_unsupported_error);
+    shared_stream().sync();
+    REQUIRE(backend->host_reads() == 0);
+    REQUIRE(backend->device_requests() == 0);
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+      check_slot(changed.columns[columns[i]], slots[i], 0, 0, 0, 0);
+    }
+  }
+
+  SECTION("the other columns of the same file still read")
+  {
+    const std::vector<std::size_t> columns{col_int8, col_string};
+    std::vector<slot> slots;
+    for (const auto c : columns) {
+      slots.push_back(make_roomy_slot(changed.columns[c], 0, num_rows));
+    }
+    const auto result = read_rows(changed, columns, slots, 0, num_rows, backend);
+    check_read(changed, columns, slots, result, 0, num_rows);
+  }
+}
+
+TEST_CASE("disk row-range reader writes nothing when the file layout of a later column is refused",
+          "[row_range_reader_disk]")
+{
+  constexpr std::size_t num_rows  = 400;
+  constexpr std::size_t row_begin = 33;
+  constexpr std::size_t rows      = 200;
+  const auto src                  = make_source(num_rows);
+
+  // The refused column comes last. The two before it are the ones a reader would enqueue work
+  // for as it visits them: the offsets of the STRING column and the null bits of both.
+  std::vector<std::size_t> columns{col_string_all, col_int8};
+  disk_source changed;
+  SECTION("a fixed-width data buffer shorter than the rows")
+  {
+    changed = with_changed_layout(src, [&](std::vector<memory::column_metadata>& layout) {
+      layout.at(col_int64).data_size = (row_begin + rows) * sizeof(std::int64_t) - 1;
+    });
+    columns.push_back(col_int64);
+  }
+  SECTION("a null mask shorter than the rows")
+  {
+    REQUIRE(src.columns[col_int32].null_count > 0);
+    changed = with_changed_layout(src, [&](std::vector<memory::column_metadata>& layout) {
+      // One word short of the words that hold bits [row_begin, row_begin + rows).
+      layout.at(col_int32).null_mask_size =
+        ((row_begin + rows + 31) / 32 - 1) * sizeof(std::uint32_t);
+    });
+    columns.push_back(col_int32);
+  }
+
+  std::vector<slot> slots;
+  for (const auto c : columns) {
+    slots.push_back(make_roomy_slot(changed.columns[c], row_begin, rows, 5, 7));
+  }
+  REQUIRE_THROWS_WITH(read_rows(changed, columns, slots, row_begin, rows),
+                      Catch::Matchers::ContainsSubstring("is shorter than the requested rows"));
+  shared_stream().sync();
+  for (std::size_t i = 0; i < columns.size(); ++i) {
+    check_slot(changed.columns[columns[i]],
+               slots[i],
+               row_begin,
+               0,
+               slots[i].dst.dst_row_offset,
+               slots[i].dst.dst_byte_offset);
+  }
+}
+
 TEST_CASE("disk row-range reader reads only the STRING offsets it needs", "[row_range_reader_disk]")
 {
-  constexpr std::size_t num_rows     = 20000;
-  constexpr std::size_t offset_width = 4;
+  constexpr std::size_t num_rows         = 20000;
+  constexpr std::size_t dst_offset_width = 4;
+  const bool wide_source                 = GENERATE(false, true);
+  CAPTURE(wide_source);
+  // The host reads are of source offsets, so their size follows the source width.
+  const std::size_t src_offset_width     = wide_source ? 8 : 4;
+  const std::size_t source_offsets_bytes = (num_rows + 1) * src_offset_width;
   std::vector<host_column> source_columns;
-  source_columns.push_back(make_long_string_column(num_rows, 7));
+  source_columns.push_back(make_long_string_column(num_rows, 7, wide_source));
   source_columns.push_back(make_fixed_column(cudf::type_id::INT32, 4, num_rows, false, 8));
   const auto src  = make_source_from(std::move(source_columns), num_rows);
   const auto& str = src.columns[0];
@@ -1457,7 +1610,7 @@ TEST_CASE("disk row-range reader reads only the STRING offsets it needs", "[row_
 
     slot_spec spec;
     spec.data_bytes    = chars_capacity;
-    spec.offsets_bytes = (num_rows + 1) * offset_width;
+    spec.offsets_bytes = (num_rows + 1) * dst_offset_width;
     std::vector<slot> slots;
     slots.push_back(make_slot(str, spec));
     slots.push_back(make_roomy_slot(src.columns[1], row_begin, num_rows, 0, 0, 4, false));
@@ -1469,10 +1622,11 @@ TEST_CASE("disk row-range reader reads only the STRING offsets it needs", "[row_
     // Chunks double from 1024 rows and stop at the first one that overflows the chars slot, so at
     // most max(1024, 2 * delivered) rows' offsets (plus one) are read, whatever the offsets slot
     // and max_rows allow.
-    const std::size_t read_bound = (std::max<std::size_t>(1024, 2 * expected) + 1) * offset_width;
-    CHECK(backend->host_read_bytes() >= (expected + 1) * offset_width);
+    const std::size_t read_bound =
+      (std::max<std::size_t>(1024, 2 * expected) + 1) * src_offset_width;
+    CHECK(backend->host_read_bytes() >= (expected + 1) * src_offset_width);
     CHECK(backend->host_read_bytes() <= read_bound);
-    if (expected < 4096) { CHECK(backend->host_read_bytes() < spec.offsets_bytes / 4); }
+    if (expected < 4096) { CHECK(backend->host_read_bytes() < source_offsets_bytes / 4); }
 
     row_begin += expected;
   }

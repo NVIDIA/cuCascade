@@ -256,6 +256,33 @@ struct mask_copy {
   throw std::runtime_error("row-range read (disk): column " + std::to_string(column) + ": " + what);
 }
 
+/// Width in bytes of one source offset of a STRING column, from the type the file records for
+/// its offsets child. Only INT32 and INT64 offsets are read (rule 5).
+[[nodiscard]] std::uint8_t source_offset_width(const memory::column_metadata& offsets_child,
+                                               std::size_t request_index)
+{
+  const auto type = static_cast<cudf::type_id>(offsets_child.type_id);
+  if (type == cudf::type_id::INT32) { return 4; }
+  if (type == cudf::type_id::INT64) { return 8; }
+  throw row_range_unsupported_error(
+    "row-range read (disk): requested column " + std::to_string(request_index) +
+    ": STRING offsets have type id " + std::to_string(offsets_child.type_id) +
+    ", expected INT32 or INT64");
+}
+
+/// The part of a source null mask that holds the bits of a run of rows, in whole 32-bit words.
+struct mask_extent {
+  std::size_t first;  ///< Byte offset of the first word within the mask
+  std::size_t bytes;  ///< Bytes of the words
+};
+
+[[nodiscard]] mask_extent mask_words_of(std::size_t row_begin, std::size_t rows)
+{
+  const std::size_t first_word = row_begin / 32;
+  const std::size_t last_word  = (row_begin + rows + 31) / 32;
+  return {first_word * sizeof(std::uint32_t), (last_word - first_word) * sizeof(std::uint32_t)};
+}
+
 }  // namespace
 
 row_range_result read_rows_disk(const idata_representation& source,
@@ -301,11 +328,16 @@ row_range_result read_rows_disk(const idata_representation& source,
     type_ids[i] = metas[i]->type_id;
   }
   validate_request(request, std::span<const column_destination>{dst}, type_ids, num_rows);
+  // Width of one source offset, for the STRING columns that have an offsets child.
+  std::vector<std::uint8_t> source_offset_widths(num_columns, 4);
   for (std::size_t i = 0; i < num_columns; ++i) {
     if (dst[i].null_mask.data == nullptr && may_have_nulls(*metas[i])) {
       throw row_range_unsupported_error("row-range read (disk): requested column " +
                                         std::to_string(i) +
                                         " may contain nulls but its destination has no null mask");
+    }
+    if (is_string(*metas[i]) && !metas[i]->children.empty()) {
+      source_offset_widths[i] = source_offset_width(metas[i]->children.front(), i);
     }
   }
 
@@ -345,9 +377,9 @@ row_range_result read_rows_disk(const idata_representation& source,
       // No offsets child: the first-pass stub already describes the column (see
       // host_offsets::in_file).
       if (meta.children.empty()) { continue; }
-      const auto& child = meta.children.front();
-      auto& host        = offsets[i];
-      host.width        = static_cast<cudf::type_id>(child.type_id) == cudf::type_id::INT64 ? 8 : 4;
+      const auto& child       = meta.children.front();
+      auto& host              = offsets[i];
+      host.width              = source_offset_widths[i];
       const std::size_t first = request.row_begin * host.width;
       if (!child.has_data || first + (k_bound + 1) * host.width > child.data_size) {
         fail_layout(i, "STRING offsets buffer is shorter than the requested rows");
@@ -376,23 +408,37 @@ row_range_result read_rows_disk(const idata_representation& source,
   result.source_exhausted = request.row_begin + k == num_rows;
   if (k == 0) { return result; }
 
-  // Size every STRING column before anything is enqueued, so a refused read leaves the
-  // destination untouched.
+  // Size every column and check it against the layout the file records before anything is
+  // enqueued, so a read refused for either leaves the destination untouched.
   for (std::size_t i = 0; i < num_columns; ++i) {
-    if (!fit[i].is_string) { continue; }
-    std::size_t chars = 0;
-    if (offsets[i].in_file) {
-      const auto& meta         = *metas[i];
-      const std::int64_t begin = offsets[i].at(0);
-      const std::int64_t end   = offsets[i].at(k);
-      if (begin < 0 || end < begin) { fail_layout(i, "STRING offsets are not ascending"); }
-      chars = static_cast<std::size_t>(end - begin);
-      if (chars > 0 && (!meta.has_data || static_cast<std::size_t>(end) > meta.data_size)) {
-        fail_layout(i, "STRING chars buffer is shorter than the requested rows");
+    const auto& meta = *metas[i];
+    if (fit[i].is_string) {
+      std::size_t chars = 0;
+      if (offsets[i].in_file) {
+        const std::int64_t begin = offsets[i].at(0);
+        const std::int64_t end   = offsets[i].at(k);
+        if (begin < 0 || end < begin) { fail_layout(i, "STRING offsets are not ascending"); }
+        chars = static_cast<std::size_t>(end - begin);
+        if (chars > 0 && (!meta.has_data || static_cast<std::size_t>(end) > meta.data_size)) {
+          fail_layout(i, "STRING chars buffer is shorter than the requested rows");
+        }
+      }
+      check_offsets_fit(dst[i], chars, i);
+      result.data_bytes_written[i] = chars;
+    } else {
+      const std::size_t width = fit[i].fixed_width;
+      const std::size_t bytes = k * width;
+      if (!meta.has_data || request.row_begin * width + bytes > meta.data_size) {
+        fail_layout(i, "data buffer is shorter than the requested rows");
+      }
+      result.data_bytes_written[i] = bytes;
+    }
+    if (dst[i].null_mask.data != nullptr && may_have_nulls(meta)) {
+      const auto words = mask_words_of(request.row_begin, k);
+      if (words.first + words.bytes > meta.null_mask_size) {
+        fail_layout(i, "null mask is shorter than the requested rows");
       }
     }
-    check_offsets_fit(dst[i], chars, i);
-    result.data_bytes_written[i] = chars;
   }
 
   // ---- device reads, all ordered on `stream` ----
@@ -446,15 +492,9 @@ row_range_result read_rows_disk(const idata_representation& source,
         stream);
     } else {
       const std::size_t width = fit[i].fixed_width;
-      const std::size_t first = request.row_begin * width;
-      const std::size_t bytes = k * width;
-      if (!meta.has_data || first + bytes > meta.data_size) {
-        fail_layout(i, "data buffer is shorter than the requested rows");
-      }
       reader.read_into(static_cast<std::byte*>(out.data.data) + out.dst_row_offset * width,
-                       bytes,
-                       meta.data_offset + first);
-      result.data_bytes_written[i] = bytes;
+                       result.data_bytes_written[i],
+                       meta.data_offset + request.row_begin * width);
     }
 
     // Null bits (rule 4).
@@ -464,16 +504,11 @@ row_range_result read_rows_disk(const idata_representation& source,
       copy_bits(dst_mask, out.dst_row_offset, nullptr, 0, k, stream);
       continue;
     }
-    const std::size_t word_size  = sizeof(std::uint32_t);
-    const std::size_t first_word = request.row_begin / 32;
-    const std::size_t last_word  = (request.row_begin + k + 31) / 32;
-    const std::size_t first      = first_word * word_size;
-    const std::size_t bytes      = (last_word - first_word) * word_size;
-    if (first + bytes > meta.null_mask_size) {
-      fail_layout(i, "null mask is shorter than the requested rows");
-    }
-    // `first` is a multiple of 4 and the mask starts on a block boundary, so the words are aligned.
-    const auto* src_mask = reader.read_aligned_superset(bytes, meta.null_mask_offset + first);
+    // The words start at a multiple of 4 bytes and the mask on a block boundary, so they are
+    // aligned.
+    const auto words = mask_words_of(request.row_begin, k);
+    const auto* src_mask =
+      reader.read_aligned_superset(words.bytes, meta.null_mask_offset + words.first);
     mask_copies.push_back({dst_mask,
                            out.dst_row_offset,
                            reinterpret_cast<const std::uint32_t*>(src_mask),
