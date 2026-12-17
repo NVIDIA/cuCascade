@@ -178,6 +178,42 @@ if(CUCASCADE_BUILD_IO)
 
   target_link_libraries(cucascade_parquet_io_benchmark
                         PRIVATE cucascade_cudf cucascade_io CUDA::cudart_static)
+
+  # TPC-H column scans from S3 into GPU memory through the REST drivers and
+  # their device planners (src-private headers), decoded with cuDF's hybrid scan
+  # reader. CLI; needs AWS credentials and a bucket at run time only.
+  add_executable(cucascade_tpch_s3_scan_benchmark
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tpch_s3_scan_benchmark.cpp)
+
+  target_include_directories(cucascade_tpch_s3_scan_benchmark
+                             PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+  target_compile_options(
+    cucascade_tpch_s3_scan_benchmark
+    PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:${CUCASCADE_CXX_WARNING_FLAGS};-Wno-null-dereference>
+      ${CUCASCADE_CUDA_WARNING_FLAGS})
+
+  target_link_libraries(cucascade_tpch_s3_scan_benchmark
+                        PRIVATE cucascade_cudf cucascade_io CUDA::cudart_static)
+
+  # Spills of GPU tables to S3: fills the GPUs with decoded TPC-H tables,
+  # converts them to host tables and writes them with the REST writers. Shares
+  # tpch_s3_common.hpp with the scan.
+  add_executable(cucascade_tpch_s3_spill_benchmark
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tpch_s3_spill_benchmark.cpp)
+
+  target_include_directories(cucascade_tpch_s3_spill_benchmark
+                             PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+  target_compile_options(
+    cucascade_tpch_s3_spill_benchmark
+    PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:${CUCASCADE_CXX_WARNING_FLAGS};-Wno-null-dereference>
+      ${CUCASCADE_CUDA_WARNING_FLAGS})
+
+  target_link_libraries(cucascade_tpch_s3_spill_benchmark
+                        PRIVATE cucascade_cudf cucascade_io CUDA::cudart_static)
 endif()
 
 # =============================================================================

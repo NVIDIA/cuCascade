@@ -26,6 +26,12 @@
 #define CUCASCADE_CUDF_NEW_NULL_MASK \
   (CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12))
 
+/// cudf 26.12 hands its readers a `cudf::memory_resources` (output and temporary resources)
+/// where 26.10 takes one `rmm::device_async_resource_ref`, and builds the hybrid scan reader
+/// from a `std::span` footer where 26.10 takes a `cudf::host_span`.
+#define CUCASCADE_CUDF_MEMORY_RESOURCES \
+  (CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12))
+
 #if CUCASCADE_CUDF_NEW_NULL_MASK
 #include <cuda/buffer>
 #include <cuda/memory_resource>

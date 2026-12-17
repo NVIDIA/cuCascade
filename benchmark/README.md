@@ -280,6 +280,62 @@ threads, read the CPU column: it is the cost of one call on its thread.
 ./build/release/benchmark/cucascade_staging_arena_benchmarks --benchmark_filter='memory:2'
 ```
 
+### TPC-H scans from S3 into GPU memory
+
+`cucascade_tpch_s3_scan_benchmark` (built with `CUCASCADE_BUILD_IO`; source
+`tpch_s3_scan_benchmark.cpp`) reads the columns TPC-H queries need from parquet files in S3
+into GPU memory through the REST drivers and their device planners (io_uring, kTLS, pinned
+staging, batched host-to-device copies), and decodes them with cuDF's hybrid scan reader.
+The columns of each query are hardcoded (the union over its scans, per table). A query's
+tables are cut into tasks of about `--batch_size` decoded bytes (whole row groups, estimated
+from the footers, across files when needed); all tasks go to one queue. Per GPU, `--n_threads`
+task threads (CUDA stream each, pinned to CPUs that do not serve the NIC's queue IRQs) share
+`--readers_per_gpu` drivers. Each task allocates one device buffer for its column chunks,
+calls `device_readv_async` per file, waits, runs `materialize_all_columns` and syncs; the read
+and decode times are taken around that.
+
+The dataset profile (`--profile`, JSON plus a `.footers` sidecar) caches the file list and
+the footers; it is built from the bucket on first use. Credentials come from `AWS_*` or
+`aws configure export-credentials` (the instance role). `--mode io` skips the decode, `--mode
+host` reads into host memory through the drivers alone. Every run prints, and with `--json`
+appends, throughput (whole run, steady 10-90 %, best second, NIC), GET counts, sizes, latency
+and concurrency, staging leased per driver, CPU use on the IRQ and other CPUs, and ENA
+allowance counters. `--help` lists the knobs.
+
+```bash
+./build/release/benchmark/cucascade_tpch_s3_scan_benchmark \
+  --dataset s3://<bucket>/datasets/tpch_sf3000_regenerated --profile sf3000.json \
+  --queries 1,5,6,7,18,21 --n_gpu 2 --n_threads 24 --readers_per_gpu 8 \
+  --connection_per_driver 256 --h2d_chunk 4MiB --staging_slots 128 --thread_pin set \
+  --min_mtu 8000 --receive_buffer 1MiB --so_rcvbuf 256KiB
+```
+
+`tpch_s3_configs/` holds the configurations and host settings of the recorded experiments
+(scripts per experiment, the NIC queue layouts, a settings check).
+
+`scripts/tpch_s3_sweep.py run` interleaves configurations (S3 is faster on data it served
+recently, so configurations are compared round-robin) and `summary` tabulates the JSON lines.
+
+### Spilling GPU tables to S3
+
+`cucascade_tpch_s3_spill_benchmark` (source `tpch_s3_spill_benchmark.cpp`, sharing
+`tpch_s3_common.hpp` with the scan) fills each GPU with decoded TPC-H tables (the scan's tasks,
+until `--fill_fraction` of the GPU space), converts them with cuCascade's GPU -> HOST converter
+(uncompressed column buffers in pinned 1 MiB blocks) and writes them to S3: for each
+`--writer_threads` x `--put_sizes` pair, per GPU that many threads, each with a `rest_writer` of
+`--write_connections` connections, put the host tables as objects of the PUT size, the body
+pointing at the host blocks. Writes go over plain HTTP by default (`--write_endpoint`) under
+`s3://<dataset bucket>/spill_bench/` (`--spill_uri`), with a hashed key prefix; everything written
+is deleted at the end (`--cleanup 0` keeps it). Each run reports the PUT throughput, the NIC's
+transmit rate (whole run, steady, best second), every thread's rate, PUT latency, retries and
+503s, CPU use and TCP retransmissions.
+
+```bash
+./build/release/benchmark/cucascade_tpch_s3_spill_benchmark --profile sf3000.json --queries 1 \
+  --n_gpu 2 --n_threads 8 --fill_fraction 0.6 --put_sizes 1,2,4,8,16 --writer_threads 4,8 \
+  --write_connections 64 --json spill.jsonl
+```
+
 ## Adding New Benchmarks
 
 To add new benchmarks:
