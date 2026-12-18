@@ -97,4 +97,30 @@ class stream_gate {
   std::jthread _timer;
 };
 
+/// Captures what is enqueued on a stream into a CUDA graph instead of running it, for as long
+/// as the object lives. The destructor ends the capture and discards the graph.
+class stream_capture {
+ public:
+  explicit stream_capture(cudaStream_t stream) : _stream(stream)
+  {
+    // Relaxed mode: the capture does not make CUDA refuse this thread's other calls.
+    REQUIRE(cudaStreamBeginCapture(_stream, cudaStreamCaptureModeRelaxed) == cudaSuccess);
+  }
+  ~stream_capture()
+  {
+    cudaGraph_t graph{nullptr};
+    (void)cudaStreamEndCapture(_stream, &graph);
+    if (graph != nullptr) { (void)cudaGraphDestroy(graph); }
+    // Ending a capture that CUDA invalidated fails. That failure is ignored here, so it must not
+    // stay behind as the thread's last CUDA error for a later check to find.
+    (void)cudaGetLastError();
+  }
+
+  stream_capture(stream_capture const&)            = delete;
+  stream_capture& operator=(stream_capture const&) = delete;
+
+ private:
+  cudaStream_t _stream;
+};
+
 }  // namespace cucascade::test

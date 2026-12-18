@@ -1589,6 +1589,43 @@ TEST_CASE("reader event pool sustains cycles with a pending head and completed t
   }
 }
 
+TEST_CASE("record_reader_event_any_tier keeps a writer out of a non-GPU batch",
+          "[data_batch][reader_event]")
+{
+  auto tier = GENERATE(memory::Tier::HOST, memory::Tier::DISK);
+  rmm::cuda_stream reader_stream;
+  rmm::device_buffer scratch(64, reader_stream);
+  std::atomic<bool> read_retired{false};
+  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(tier));
+  // Declared after the batch: on an early exit the gate opens and the stream drains before the
+  // batch waits for its reader events.
+  stream_gate gate;
+  stream_gate_release_guard release_gate_on_exit{gate, reader_stream};
+
+  {
+    auto reader = batch->to_read_only();
+    CUCASCADE_CUDA_TRY(::cudaLaunchHostFunc(reader_stream.value(), stream_gate_callback, &gate));
+    CUCASCADE_CUDA_TRY(
+      ::cudaMemsetAsync(scratch.data(), 0x5A, scratch.size(), reader_stream.value()));
+    CUCASCADE_CUDA_TRY(
+      ::cudaLaunchHostFunc(reader_stream.value(), set_flag_callback, &read_retired));
+    reader.record_reader_event_any_tier(reader_stream);
+    std::ignore = data_batch::to_idle(std::move(reader));
+  }
+
+  // The read is parked behind the gate: no writer gets in.
+  REQUIRE_FALSE(read_retired.load(std::memory_order_acquire));
+  REQUIRE_FALSE(batch->try_to_mutable().has_value());
+
+  gate.release();
+  {
+    // to_mutable() waits for the recorded read.
+    auto writer = batch->to_mutable();
+    REQUIRE(read_retired.load(std::memory_order_acquire));
+  }
+  REQUIRE(batch->try_to_mutable().has_value());
+}
+
 TEST_CASE("record_reader_event accepts the legacy default stream",
           "[data_batch][reader_event][gpu]")
 {
