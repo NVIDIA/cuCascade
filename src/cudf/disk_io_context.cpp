@@ -42,6 +42,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace cucascade {
 namespace {
@@ -199,6 +200,28 @@ bool mount_supports_gds([[maybe_unused]] std::string const& mount_path, unsigned
 
 namespace {
 
+// A disk space held by a global can outlive the driver. Construct this guard after
+// cuFile starts so its workers are joined before the driver's exit handlers run.
+// Weak references leave normal last-owner teardown unchanged.
+struct cufile_shutdown_guard {
+  std::mutex mutex;
+  std::vector<std::weak_ptr<io::ioctx>> contexts;
+
+  void track(std::shared_ptr<io::ioctx> const& context)
+  {
+    std::lock_guard lock(mutex);
+    std::erase_if(contexts, [](auto const& entry) { return entry.expired(); });
+    contexts.emplace_back(context);
+  }
+
+  ~cufile_shutdown_guard()
+  {
+    for (auto const& entry : contexts) {
+      if (auto context = entry.lock()) { context->shutdown(); }
+    }
+  }
+};
+
 /// The process-shared context of @p backend (uring or cufile), built on first use and cached
 /// through a weak reference: see default_disk_io_context().
 [[nodiscard]] std::shared_ptr<io::ioctx> shared_disk_io_context(disk_io_backend backend)
@@ -229,6 +252,10 @@ std::shared_ptr<io::ioctx> make_disk_io_context(disk_io_context_options const& o
     throw std::runtime_error("make_disk_io_context: failed to build the io context");
   }
   context->start();
+  if (backend == disk_io_backend::cufile) {
+    static cufile_shutdown_guard guard;
+    guard.track(context);
+  }
   return context;
 }
 
