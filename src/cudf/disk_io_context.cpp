@@ -32,7 +32,6 @@
 
 #include <liburing.h>
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <exception>
@@ -43,7 +42,6 @@
 #include <string>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 namespace cucascade {
 namespace {
@@ -201,43 +199,6 @@ bool mount_supports_gds([[maybe_unused]] std::string const& mount_path, unsigned
 
 namespace {
 
-// Global disk spaces may outlive CUDA and cuFile. Register shutdown after each backend
-// has started, so its workers are joined while that backend's runtime is still available.
-class live_disk_contexts {
- public:
-  void remember(std::shared_ptr<io::ioctx> const& context)
-  {
-    std::lock_guard lock(_mutex);
-    std::erase_if(_contexts, [](auto const& ref) { return ref.expired(); });
-    _contexts.emplace_back(context);
-  }
-
-  ~live_disk_contexts()
-  {
-    for (auto const& ref : _contexts) {
-      if (auto context = ref.lock()) {
-        context->shutdown_cache();
-        context->shutdown();
-      }
-    }
-  }
-
- private:
-  std::mutex _mutex;
-  std::vector<std::weak_ptr<io::ioctx>> _contexts;
-};
-
-void remember_started_context(disk_io_backend backend, std::shared_ptr<io::ioctx> const& context)
-{
-  if (backend == disk_io_backend::cufile) {
-    static live_disk_contexts cufile_contexts;
-    cufile_contexts.remember(context);
-  } else {
-    static live_disk_contexts uring_contexts;
-    uring_contexts.remember(context);
-  }
-}
-
 /// The process-shared context of @p backend (uring or cufile), built on first use and cached
 /// through a weak reference: see default_disk_io_context().
 [[nodiscard]] std::shared_ptr<io::ioctx> shared_disk_io_context(disk_io_backend backend)
@@ -268,7 +229,6 @@ std::shared_ptr<io::ioctx> make_disk_io_context(disk_io_context_options const& o
     throw std::runtime_error("make_disk_io_context: failed to build the io context");
   }
   context->start();
-  remember_started_context(backend, context);
   return context;
 }
 

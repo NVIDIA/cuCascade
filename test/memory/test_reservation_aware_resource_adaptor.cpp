@@ -59,6 +59,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -570,6 +571,77 @@ TEST_CASE("Reservation growth uses a bounded deficit", "[reservation_aware][rese
                       rmm::out_of_memory);
     REQUIRE((arena.attempts == std::vector<std::size_t>{max_growth, chunk}));
   }
+}
+
+TEST_CASE("Competing requests on one stream grow from the latest allocation count",
+          "[reservation_aware][reservation_growth][gpu]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+  using namespace std::chrono_literals;
+  struct gated_growth : increase_reservation_limit_policy {
+    gated_growth() : increase_reservation_limit_policy(1.0) {}
+    std::promise<void> first_callback;
+    std::promise<void> competing_request;
+    std::vector<std::size_t> observed;
+
+    void handle_over_reservation(::cuda::stream_ref stream,
+                                 std::size_t bytes,
+                                 std::size_t allocated,
+                                 reserved_arena* arena) override
+    {
+      observed.push_back(allocated);
+      if (observed.size() == 1) {
+        first_callback.set_value();
+        if (competing_request.get_future().wait_for(5s) != std::future_status::ready) {
+          throw std::runtime_error("timed out waiting for competing allocation");
+        }
+        // Allow the contender to reach arbitration while this request still owns it.
+        std::this_thread::sleep_for(50ms);
+      }
+      increase_reservation_limit_policy::handle_over_reservation(stream, bytes, allocated, arena);
+    }
+  };
+  auto memory = make_gpu_memory(8 * chunk);
+  auto* mr    = gpu_adaptor(*memory);
+  rmm::cuda_stream stream;
+  auto policy  = std::make_unique<gated_growth>();
+  auto* gate   = policy.get();
+  auto entered = gate->first_callback.get_future();
+  REQUIRE(mr->attach_reservation_to_tracker(
+    stream,
+    memory->request_reservation(specific_memory_space{Tier::GPU, 0}, chunk),
+    std::move(policy)));
+  auto allocate = [&] { return mr->allocate(stream, 2 * chunk, 256); };
+  auto first    = std::async(std::launch::async, allocate);
+  REQUIRE(entered.wait_for(5s) == std::future_status::ready);
+  gate->competing_request.set_value();
+  auto* second_ptr = allocate();
+  auto* first_ptr  = first.get();
+  CHECK((gate->observed == std::vector<std::size_t>{0, 2 * chunk}));
+  CHECK(mr->get_total_reserved_bytes() == 4 * chunk);
+  mr->deallocate(stream, first_ptr, 2 * chunk, 256);
+  mr->deallocate(stream, second_ptr, 2 * chunk, 256);
+  mr->reset_stream_reservation(stream);
+}
+
+TEST_CASE("A free from before stream attachment credits the next reservation growth",
+          "[reservation_aware][reservation_growth][gpu]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+  auto memory = make_gpu_memory(4 * chunk);
+  auto* mr    = gpu_adaptor(*memory);
+  rmm::cuda_stream stream;
+  auto* original = mr->allocate(stream, chunk, 256);
+  REQUIRE(mr->attach_reservation_to_tracker(
+    stream,
+    memory->request_reservation(specific_memory_space{Tier::GPU, 0}, 2 * chunk),
+    std::make_unique<increase_reservation_limit_policy>(1.0)));
+  mr->deallocate(stream, original, chunk, 256);
+  auto* allocation = mr->allocate(stream, 4 * chunk, 256);
+  CHECK(mr->get_total_reserved_bytes() == 3 * chunk);
+  mr->deallocate(stream, allocation, 4 * chunk, 256);
+  mr->reset_stream_reservation(stream);
+  CHECK(mr->get_total_reserved_bytes() == 0);
 }
 
 TEST_CASE("A policy that grows a device reservation charges the triggering allocation once",

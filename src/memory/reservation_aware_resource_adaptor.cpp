@@ -239,6 +239,8 @@ std::size_t impl_type::stream_ordered_tracker_state::check_reservation_and_handl
   int64_t stream_tracking_size       = static_cast<int64_t>(allocation_size);
   std::size_t upstream_tracking_size = allocation_size;
 
+  // Keep a replaced default policy alive through lock release, including callback unwinding.
+  std::shared_ptr<reservation_limit_policy> default_policy;
   // Count the allocation while the size cannot change, see _boundary_mutex.
   std::unique_lock boundary_lock(memory_reservation->_boundary_mutex);
   auto reservation_size = static_cast<int64_t>(memory_reservation->size());
@@ -255,12 +257,15 @@ std::size_t impl_type::stream_ordered_tracker_state::check_reservation_and_handl
       post_allocation_inc = allocated;
     } else {
       boundary_lock.unlock();  // the policy may grow the reservation, which takes the lock
-      auto const default_policy =
-        reservation_policy ? nullptr : adaptor.default_reservation_policy();
-      auto* policy = reservation_policy ? reservation_policy.get() : default_policy.get();
+      default_policy = reservation_policy ? nullptr : adaptor.default_reservation_policy();
+      auto* policy   = reservation_policy ? reservation_policy.get() : default_policy.get();
       if (policy != nullptr) {
+        // The unsigned policy interface represents a credit by reducing the charged request.
+        auto charged_request = allocated < 0
+                                 ? static_cast<std::size_t>(stream_tracking_size + allocated)
+                                 : allocation_size;
         policy->handle_over_reservation(stream,
-                                        allocation_size,
+                                        charged_request,
                                         static_cast<std::size_t>(std::max(int64_t{0}, allocated)),
                                         memory_reservation.get());
       }
