@@ -47,6 +47,8 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch2/catch_all.hpp>
 
 #include <cstddef>
@@ -333,7 +335,7 @@ SCENARIO("Peak Tracking On Streams with Reservation", "[memory_space][tracking]"
     WHEN("allocation within reservation on reserved stream, upstream peak doesn't change")
     {
       ptrs.emplace_back(
-        chunk_size, reserved_stream, rmm::device_async_resource_ref{*mr});  // within reservation
+        chunk_size, reserved_stream, ::cuda::mr::device_resource_ref{*mr});  // within reservation
 
       THEN("upstream peak allocated bytes remain the same, only stream peak changes")
       {
@@ -346,11 +348,11 @@ SCENARIO("Peak Tracking On Streams with Reservation", "[memory_space][tracking]"
     WHEN("allocation exceeds reservation on reserved stream, upstream tracks overflow")
     {
       ptrs.emplace_back(
-        chunk_size, reserved_stream, rmm::device_async_resource_ref{*mr});  // within reservation
+        chunk_size, reserved_stream, ::cuda::mr::device_resource_ref{*mr});  // within reservation
       ptrs.emplace_back(
-        chunk_size, reserved_stream, rmm::device_async_resource_ref{*mr});  // fills reservation
+        chunk_size, reserved_stream, ::cuda::mr::device_resource_ref{*mr});  // fills reservation
       ptrs.emplace_back(
-        chunk_size, reserved_stream, rmm::device_async_resource_ref{*mr});  // exceeds reservation
+        chunk_size, reserved_stream, ::cuda::mr::device_resource_ref{*mr});  // exceeds reservation
 
       THEN("peak allocated bytes are tracked correctly")
       {

@@ -28,7 +28,6 @@
 
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 
@@ -238,7 +237,7 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
    *        is called concurrently, so it must be thread-safe.
    */
   explicit fixed_size_host_memory_resource(int device_id,
-                                           rmm::device_async_resource_ref upstream_mr,
+                                           ::cuda::mr::device_resource_ref upstream_mr,
                                            std::size_t mem_limit,
                                            std::size_t capacity,
                                            std::size_t block_size    = default_block_size,
@@ -298,9 +297,9 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   /**
    * @brief Get the upstream memory resource.
    *
-   * @return rmm::device_async_resource_ref Reference to the upstream resource
+   * @return ::cuda::mr::device_resource_ref Reference to the upstream resource
    */
-  [[nodiscard]] rmm::device_async_resource_ref get_upstream_resource() noexcept;
+  [[nodiscard]] ::cuda::mr::device_resource_ref get_upstream_resource() noexcept;
 
   /**
    * @brief Get total reserved bytes.
@@ -500,10 +499,10 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   memory_space_id _space_id;
   std::size_t _memory_limit;
   std::size_t _memory_capacity;
-  std::size_t _block_size;                      ///< Size of each block
-  std::size_t _pool_size;                       ///< Number of blocks in pool
-  rmm::device_async_resource_ref _upstream_mr;  ///< Upstream memory resource
-  std::vector<void*> _allocated_blocks;         ///< All allocated blocks
+  std::size_t _block_size;                       ///< Size of each block
+  std::size_t _pool_size;                        ///< Number of blocks in pool
+  ::cuda::mr::device_resource_ref _upstream_mr;  ///< Upstream memory resource
+  std::vector<void*> _allocated_blocks;          ///< All allocated blocks
   /// Currently free blocks.  Invariant: `capacity() >= _allocated_blocks.size() * _pool_size`,
   /// room for every block the resource owns, so returning blocks never allocates.
   /// reserve_for_pools() keeps it before a pool's upstream memory is taken.

@@ -49,6 +49,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
@@ -395,7 +396,7 @@ static std::vector<T> make_row_pattern(std::size_t rows, std::uint64_t seed)
 
 template <typename T>
 static std::unique_ptr<cudf::column> make_column_from_host(std::vector<T> const& values,
-                                                           rmm::device_async_resource_ref mr,
+                                                           ::cuda::mr::device_resource_ref mr,
                                                            ::cuda::stream_ref stream)
 {
   auto column = cudf::make_numeric_column(cudf::data_type{cudf::type_to_id<T>()},
@@ -2539,7 +2540,7 @@ namespace {
 /// Build a GPU table with four primitive columns, each filled with a distinct byte pattern so a
 /// mis-routed slice (wrong column or wrong bytes) is detectable byte-for-byte.
 std::unique_ptr<cudf::table> build_four_column_gpu_table(::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr,
+                                                         ::cuda::mr::device_resource_ref mr,
                                                          int num_rows)
 {
   auto fill = [&](cudf::data_type dt, std::size_t bytes_per_row, uint8_t pattern) {

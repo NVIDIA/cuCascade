@@ -40,7 +40,6 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/cuda_stream_pool.hpp>
-#include <rmm/resource_ref.hpp>
 
 namespace cucascade {
 
@@ -142,7 +141,7 @@ class memory_space {
   [[nodiscard]] size_t get_max_memory() const noexcept;
 
   // Allocator management
-  [[nodiscard]] rmm::device_async_resource_ref get_default_allocator() const noexcept;
+  [[nodiscard]] ::cuda::mr::device_resource_ref get_default_allocator() const noexcept;
 
   /**
    * @brief Probe the underlying allocator for the `chunked_resource_info` mixin.
@@ -241,10 +240,9 @@ class memory_space {
     std::make_shared<notification_channel>();
 
   // Memory resources owned by this memory_space
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> _allocator;
+  ::cuda::mr::any_device_resource _allocator;
   reserving_adaptor_type _reservation_allocator;
-  std::optional<::cuda::mr::any_resource<::cuda::mr::device_accessible>>
-    _reservation_allocator_resource;
+  std::optional<::cuda::mr::any_device_resource> _reservation_allocator_resource;
   std::unique_ptr<rmm::cuda_stream_pool> _stream_pool;
   const bool _allow_gds = false;  ///< disk_memory_space_config::allow_gds (DISK tier only)
   /// io context serving a DISK space's files (null for other tiers and until set or adopted).

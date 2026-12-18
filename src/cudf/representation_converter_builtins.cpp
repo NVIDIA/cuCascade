@@ -51,8 +51,8 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
 
@@ -701,7 +701,7 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
                                                            int src_device,
                                                            int dst_device,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   assert(src.offset() == 0 && "column_view with non-zero offset is not supported");
 
@@ -945,7 +945,7 @@ static cudf_compat::data_buffer alloc_and_schedule_h2d(
   std::size_t alloc_offset,
   std::size_t size,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   BatchCopyAccumulator& batch)
 {
   auto buf = cudf_compat::make_data_buffer(0, stream, mr);
@@ -995,7 +995,7 @@ static cudf_compat::null_mask_buffer alloc_and_copy_h2d_sync(
   std::size_t alloc_offset,
   cudf::size_type rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scope range{"convert:host_to_gpu:nullmask_sync"};
   auto buf = [&] {
@@ -1045,7 +1045,7 @@ static std::unique_ptr<cudf::column> reconstruct_column(
   const memory::column_metadata& meta,
   memory::fixed_size_host_memory_resource::multiple_blocks_allocation& alloc,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   BatchCopyAccumulator& batch)
 {
   // Null mask — copied synchronously because cudf factories access it on construction.
@@ -1783,7 +1783,7 @@ static bool reads_data_buffer(const memory::column_metadata& meta)
  */
 static disk_column_buffers allocate_disk_column(const memory::column_metadata& meta,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                ::cuda::mr::device_resource_ref mr,
                                                 std::vector<io::slice>& slices)
 {
   // create_null_mask(num_rows) allocates exactly cudf::bitmask_allocation_size_bytes(num_rows),
@@ -1823,7 +1823,7 @@ static disk_column_buffers allocate_disk_column(const memory::column_metadata& m
 static std::unique_ptr<cudf::column> assemble_disk_column(const memory::column_metadata& meta,
                                                           disk_column_buffers& buffers,
                                                           ::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          ::cuda::mr::device_resource_ref mr)
 {
   const cudf::size_type null_count = meta.has_null_mask ? meta.null_count : 0;
   auto const type                  = as_cudf_type_id(meta.type_id);

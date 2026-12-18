@@ -47,8 +47,8 @@
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_async_view_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
@@ -75,7 +75,7 @@ namespace {
 constexpr std::size_t tiny_capacity   = 1024;
 constexpr std::size_t oversized_bytes = 1ULL << 20;  // 1 MiB >> tiny_capacity
 
-reservation_aware_resource_adaptor make_adaptor(rmm::device_async_resource_ref upstream,
+reservation_aware_resource_adaptor make_adaptor(::cuda::mr::device_resource_ref upstream,
                                                 cudaMemPool_t pool = nullptr)
 {
   return reservation_aware_resource_adaptor{
@@ -97,7 +97,7 @@ bool has_cuda_device()
 
 // Builds an adaptor over `upstream` with a tiny capacity, forces an OOM, and
 // returns the pool handle carried by the thrown cucascade_out_of_memory.
-cudaMemPool_t oom_pool_handle_for(rmm::device_async_resource_ref upstream)
+cudaMemPool_t oom_pool_handle_for(::cuda::mr::device_resource_ref upstream)
 {
   reservation_aware_resource_adaptor adaptor{
     memory_space_id{Tier::GPU, 0}, upstream, tiny_capacity, tiny_capacity};
@@ -326,7 +326,7 @@ TEST_CASE("Pool accessor exposes pools discovered from supported RMM resources",
   SECTION("cuda_async_memory_resource")
   {
     rmm::mr::cuda_async_memory_resource upstream{};
-    auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream});
+    auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream});
     CHECK(adaptor.pool_handle() == upstream.pool_handle());
   }
 
@@ -335,7 +335,7 @@ TEST_CASE("Pool accessor exposes pools discovered from supported RMM resources",
     cudaMemPool_t default_pool = nullptr;
     REQUIRE(cudaDeviceGetDefaultMemPool(&default_pool, 0) == cudaSuccess);
     rmm::mr::cuda_async_view_memory_resource upstream{default_pool};
-    auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream});
+    auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream});
     CHECK(adaptor.pool_handle() == upstream.pool_handle());
   }
 
@@ -343,7 +343,7 @@ TEST_CASE("Pool accessor exposes pools discovered from supported RMM resources",
   SECTION("cuda_async_managed_memory_resource")
   {
     rmm::mr::cuda_async_managed_memory_resource upstream{};
-    auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream});
+    auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream});
     CHECK(adaptor.pool_handle() == upstream.pool_handle());
   }
 #endif
@@ -355,7 +355,7 @@ TEST_CASE("Pool accessor is null when the upstream pool is unknown",
   if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
 
   rmm::mr::cuda_memory_resource upstream{};
-  auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream});
+  auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream});
   CHECK(adaptor.pool_handle() == nullptr);
 }
 
@@ -371,7 +371,7 @@ TEST_CASE("Pool accessor preserves explicit handles through shared wrapper copie
   REQUIRE(explicit_pool != upstream.pool_handle());
 
   auto copy = [&] {
-    auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream}, explicit_pool);
+    auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream}, explicit_pool);
     CHECK(adaptor.pool_handle() == explicit_pool);
     // Construct from an lvalue so the shared wrapper is copied rather than moved or elided.
     return reservation_aware_resource_adaptor{adaptor};
@@ -386,7 +386,7 @@ TEST_CASE("OOM reports the pool of a cuda_async_memory_resource upstream",
   if (!has_cuda_device()) { return; }
 
   rmm::mr::cuda_async_memory_resource async_mr{};
-  auto reported = oom_pool_handle_for(rmm::device_async_resource_ref{async_mr});
+  auto reported = oom_pool_handle_for(::cuda::mr::device_resource_ref{async_mr});
 
   CHECK(reported != nullptr);
   CHECK(reported == async_mr.pool_handle());
@@ -402,7 +402,7 @@ TEST_CASE("OOM reports the viewed pool of a cuda_async_view_memory_resource upst
   REQUIRE(default_pool != nullptr);
 
   rmm::mr::cuda_async_view_memory_resource view_mr{default_pool};
-  auto reported = oom_pool_handle_for(rmm::device_async_resource_ref{view_mr});
+  auto reported = oom_pool_handle_for(::cuda::mr::device_resource_ref{view_mr});
 
   CHECK(reported == default_pool);
   CHECK(reported == view_mr.pool_handle());
@@ -417,7 +417,7 @@ TEST_CASE("OOM reports the default managed pool of a cuda_async_managed_memory_r
   if (!has_cuda_device()) { return; }
 
   rmm::mr::cuda_async_managed_memory_resource managed_mr{};
-  auto reported = oom_pool_handle_for(rmm::device_async_resource_ref{managed_mr});
+  auto reported = oom_pool_handle_for(::cuda::mr::device_resource_ref{managed_mr});
 
   CHECK(reported != nullptr);
   CHECK(reported == managed_mr.pool_handle());
@@ -430,7 +430,7 @@ TEST_CASE("OOM reports a null pool for a non-pool upstream (cuda_memory_resource
   if (!has_cuda_device()) { return; }
 
   rmm::mr::cuda_memory_resource cuda_mr{};
-  auto reported = oom_pool_handle_for(rmm::device_async_resource_ref{cuda_mr});
+  auto reported = oom_pool_handle_for(::cuda::mr::device_resource_ref{cuda_mr});
 
   CHECK(reported == nullptr);
 }
@@ -449,7 +449,7 @@ TEST_CASE("An explicitly supplied pool handle overrides upstream introspection",
 
   reservation_aware_resource_adaptor adaptor{
     memory_space_id{Tier::GPU, 0},
-    rmm::device_async_resource_ref{async_mr},
+    ::cuda::mr::device_resource_ref{async_mr},
     tiny_capacity,
     tiny_capacity,
     nullptr,

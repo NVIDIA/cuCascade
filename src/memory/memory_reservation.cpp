@@ -21,6 +21,9 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <rmm/cuda_device.hpp>
+#include <rmm/detail/error.hpp>
+
+#include <cuda/memory_resource>
 
 namespace cucascade {
 namespace memory {
@@ -49,7 +52,7 @@ reservation::reservation(const memory_space* space, std::unique_ptr<reserved_are
 
 reservation::~reservation() = default;
 
-rmm::device_async_resource_ref reservation::get_memory_resource() const noexcept
+::cuda::mr::device_resource_ref reservation::get_memory_resource() const noexcept
 {
   return _space->get_default_allocator();
 }
