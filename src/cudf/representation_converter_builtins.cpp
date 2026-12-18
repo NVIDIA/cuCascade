@@ -44,6 +44,7 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/pinned_memory.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
@@ -63,6 +64,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -683,6 +685,94 @@ Buffer peer_copy_into_async(Buffer buf,
   return buf;
 }
 
+struct string_size_request {
+  void const* offset;
+  std::size_t width;
+  std::size_t index;
+};
+
+// Match reconstruction order, including a zero slot for each empty STRING.
+void collect_string_sizes(cudf::column_view const& col,
+                          std::vector<string_size_request>& requests,
+                          std::vector<std::size_t>& sizes)
+{
+  if (col.type().id() == cudf::type_id::STRING) {
+    auto const index = sizes.size();
+    sizes.push_back(0);
+    if (col.num_children() == 0 || col.size() == 0 || col.data<char>() == nullptr) { return; }
+
+    auto const offsets = col.child(0);
+    if (offsets.size() <= col.size() || offsets.head() == nullptr) {
+      throw std::invalid_argument("Missing terminal STRING offset");
+    }
+    if (offsets.type().id() == cudf::type_id::INT32) {
+      requests.push_back({offsets.head<int32_t>() + col.size(), sizeof(int32_t), index});
+    } else if (offsets.type().id() == cudf::type_id::INT64) {
+      requests.push_back({offsets.head<int64_t>() + col.size(), sizeof(int64_t), index});
+    } else {
+      throw std::invalid_argument("Expected INT32 or INT64 STRING offsets");
+    }
+    return;
+  }
+  for (cudf::size_type i = 0; i < col.num_children(); ++i) {
+    collect_string_sizes(col.child(i), requests, sizes);
+  }
+}
+
+std::vector<std::size_t> read_string_sizes(gpu_table_representation const& source,
+                                           cudf::table_view const& table)
+{
+  std::vector<string_size_request> requests;
+  std::vector<std::size_t> sizes;
+  for (auto const& col : table) {
+    collect_string_sizes(col, requests, sizes);
+  }
+  if (requests.empty()) { return sizes; }
+
+  // Reading pool allocations from a different device can silently leave host
+  // memory untouched. Keep both the stream and the D2H reads on the source.
+  rmm::cuda_set_device_raii guard{rmm::cuda_device_id{source.get_device_id()}};
+  auto stream      = source.get_memory_space().acquire_stream();
+  auto pinned      = cudf::get_pinned_memory_resource();
+  auto const bytes = requests.size() * sizeof(int64_t);
+  auto release     = [&pinned, bytes](void* ptr) noexcept {
+    pinned.deallocate_sync(ptr, bytes, alignof(int64_t));
+  };
+  std::unique_ptr<void, decltype(release)> storage{pinned.allocate_sync(bytes, alignof(int64_t)),
+                                                   release};
+  auto* slots = static_cast<std::byte*>(storage.get());
+
+  // The caller already synchronized the source device for an unknown writer.
+  if (source.get_writer_event() != nullptr) { source.wait_for_writer(stream); }
+  try {
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto const& req = requests[i];
+      CUCASCADE_CUDA_TRY(cudaMemcpyAsync(
+        slots + i * sizeof(int64_t), req.offset, req.width, cudaMemcpyDeviceToHost, stream.get()));
+    }
+    stream.sync();
+  } catch (...) {
+    // Keep the pinned slots alive until all submitted copies have drained.
+    if (cudaStreamSynchronize(stream.get()) != cudaSuccess) { std::ignore = cudaGetLastError(); }
+    throw;
+  }
+
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    auto const& req = requests[i];
+    int64_t size    = 0;
+    if (req.width == sizeof(int32_t)) {
+      int32_t narrow;
+      std::memcpy(&narrow, slots + i * sizeof(int64_t), sizeof(narrow));
+      size = narrow;
+    } else {
+      std::memcpy(&size, slots + i * sizeof(int64_t), sizeof(size));
+    }
+    if (size < 0) { throw std::invalid_argument("Negative terminal STRING offset"); }
+    sizes[req.index] = static_cast<std::size_t>(size);
+  }
+  return sizes;
+}
+
 /**
  * @brief Recursively rebuild a cudf::column on the target device, peer-copying each
  * leaf buffer (null mask, data, offsets, children) directly. Mirrors the structure
@@ -696,11 +786,13 @@ Buffer peer_copy_into_async(Buffer buf,
  * @note Assumes the source column_view has offset == 0 (no slicing), matching the
  *       same constraint imposed by plan_column_copy() on the GPU↔Host fast path.
  */
-std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_view& src,
-                                                           int src_device,
-                                                           int dst_device,
-                                                           ::cuda::stream_ref stream,
-                                                           ::cuda::mr::device_resource_ref mr)
+std::unique_ptr<cudf::column> reconstruct_column_p2p_async(
+  const cudf::column_view& src,
+  int src_device,
+  int dst_device,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr,
+  std::span<std::size_t const>& string_sizes)
 {
   assert(src.offset() == 0 && "column_view with non-zero offset is not supported");
 
@@ -718,6 +810,9 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
   cudf::size_type const null_count = src.nullable() ? src.null_count() : 0;
 
   if (src.type().id() == cudf::type_id::STRING) {
+    if (string_sizes.empty()) { throw std::logic_error("Missing STRING size"); }
+    auto const chars_bytes = string_sizes.front();
+    string_sizes           = string_sizes.subspan(1);
     if (src.num_children() < 1) {
       // Empty / degenerate STRING column with no offsets child (cudf produces
       // these for empty intermediate results). Use cudf::make_empty_column
@@ -728,50 +823,16 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
     // Copy offsets as-is (preserve source's INT32 vs INT64 type). make_strings_column
     // accepts either offset type.
     auto offsets_col =
-      reconstruct_column_p2p_async(src.child(0), src_device, dst_device, stream, mr);
+      reconstruct_column_p2p_async(src.child(0), src_device, dst_device, stream, mr, string_sizes);
 
     auto chars_buf = cudf_compat::make_data_buffer(0, stream, mr);
-    if (src.size() > 0 && src.data<char>() != nullptr) {
-      // Read total chars size from offsets[size-1]. Reading from the *source* column
-      // here is unsafe: cudf::strings_column_view::chars_size() ultimately calls
-      // cudaMemcpyAsync(... cudaMemcpyDefault ...), which on cudaMallocAsync pool
-      // memory across devices silently returns success without copying bytes — the
-      // host buffer keeps its uninitialized stack value (often -1). Read instead
-      // from the target-side offsets buffer we just peer-copied; that's a same-device
-      // D→H read on the target stream and works reliably regardless of pool peer
-      // access semantics.
-      const cudf::column_view offsets_view = offsets_col->view();
-      const int last_idx                   = offsets_view.size() - 1;
-      int64_t chars_bytes                  = 0;
-      if (offsets_view.type().id() == cudf::type_id::INT32) {
-        int32_t value = 0;
-        CUCASCADE_CUDA_TRY(cudaMemcpyAsync(&value,
-                                           offsets_view.head<int32_t>() + last_idx,
-                                           sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost,
-                                           stream.get()));
-        stream.sync();
-        chars_bytes = value;
-      } else {
-        int64_t value = 0;
-        CUCASCADE_CUDA_TRY(cudaMemcpyAsync(&value,
-                                           offsets_view.head<int64_t>() + last_idx,
-                                           sizeof(int64_t),
-                                           cudaMemcpyDeviceToHost,
-                                           stream.get()));
-        stream.sync();
-        chars_bytes = value;
-      }
-      if (chars_bytes > 0) {
-        const auto data_size_in_bytes = static_cast<std::size_t>(chars_bytes);
-        chars_buf =
-          peer_copy_into_async(cudf_compat::make_data_buffer(data_size_in_bytes, stream, mr),
-                               src.data<char>(),
-                               src_device,
-                               data_size_in_bytes,
-                               dst_device,
-                               stream);
-      }
+    if (chars_bytes > 0) {
+      chars_buf = peer_copy_into_async(cudf_compat::make_data_buffer(chars_bytes, stream, mr),
+                                       src.data<char>(),
+                                       src_device,
+                                       chars_bytes,
+                                       dst_device,
+                                       stream);
     }
     return cudf::make_strings_column(src.size(),
                                      std::move(offsets_col),
@@ -787,9 +848,9 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
     }
     // Preserve source's offsets type — make_lists_column accepts INT32 or INT64.
     auto offsets_col =
-      reconstruct_column_p2p_async(src.child(0), src_device, dst_device, stream, mr);
+      reconstruct_column_p2p_async(src.child(0), src_device, dst_device, stream, mr, string_sizes);
     auto values_col =
-      reconstruct_column_p2p_async(src.child(1), src_device, dst_device, stream, mr);
+      reconstruct_column_p2p_async(src.child(1), src_device, dst_device, stream, mr, string_sizes);
     return cudf::make_lists_column(
       src.size(), std::move(offsets_col), std::move(values_col), null_count, std::move(null_mask));
   }
@@ -798,8 +859,8 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
     std::vector<std::unique_ptr<cudf::column>> fields;
     fields.reserve(static_cast<std::size_t>(src.num_children()));
     for (cudf::size_type i = 0; i < src.num_children(); ++i) {
-      fields.push_back(
-        reconstruct_column_p2p_async(src.child(i), src_device, dst_device, stream, mr));
+      fields.push_back(reconstruct_column_p2p_async(
+        src.child(i), src_device, dst_device, stream, mr, string_sizes));
     }
     // Construct directly to skip make_structs_column's superimpose_nulls kernel —
     // our peer-copied null masks are already consistent (mirrors reconstruct_column()).
@@ -820,8 +881,9 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
     // cudf DICTIONARY32 child order: [0]=indices, [1]=keys.
     // make_dictionary_column parameter order: (keys, indices, ...).
     auto indices_col =
-      reconstruct_column_p2p_async(src.child(0), src_device, dst_device, stream, mr);
-    auto keys_col = reconstruct_column_p2p_async(src.child(1), src_device, dst_device, stream, mr);
+      reconstruct_column_p2p_async(src.child(0), src_device, dst_device, stream, mr, string_sizes);
+    auto keys_col =
+      reconstruct_column_p2p_async(src.child(1), src_device, dst_device, stream, mr, string_sizes);
     return cudf::make_dictionary_column(
       std::move(keys_col), std::move(indices_col), std::move(null_mask), null_count);
   }
@@ -899,13 +961,16 @@ std::unique_ptr<idata_representation> convert_gpu_to_gpu(
 
     cudf::table_view const src_view = gpu_source.get_table_view();
 
+    auto const sizes = read_string_sizes(gpu_source, src_view);
+    std::span<std::size_t const> string_sizes{sizes};
     std::vector<std::unique_ptr<cudf::column>> target_columns;
     target_columns.reserve(static_cast<std::size_t>(src_view.num_columns()));
     for (const cudf::column_view& col : src_view) {
-      target_columns.push_back(
-        reconstruct_column_p2p_async(col, src_device_id, dst_device_id, target_stream, mr));
+      target_columns.push_back(reconstruct_column_p2p_async(
+        col, src_device_id, dst_device_id, target_stream, mr, string_sizes));
     }
 
+    if (!string_sizes.empty()) { throw std::logic_error("Unused STRING sizes"); }
     new_table = std::make_unique<cudf::table>(std::move(target_columns));
 
     // Sync for the source's lifetime, not for readers of the result (the writer event recorded

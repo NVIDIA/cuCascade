@@ -100,6 +100,15 @@ TEST_CASE("gpu_to_gpu conversion copies content correctly across GPUs",
   int64_t* source_ids            = source_table->get_column(0).mutable_view().data<int64_t>();
   rmm::device_buffer saved_ids{
     source_ids, kIdBytes, source_producer_stream, source_mem_space->get_default_allocator()};
+  // Make the last wide offset stale too. Waiting only on the target stream
+  // would let a source-side size read race the producer and allocate zero bytes.
+  auto offsets = source_table->get_column(7).mutable_view().child(0);
+  REQUIRE(offsets.type().id() == cudf::type_id::INT64);
+  auto* terminal = offsets.data<int64_t>() + kRows;
+  rmm::device_buffer saved_offset{
+    terminal, sizeof(int64_t), source_producer_stream, source_mem_space->get_default_allocator()};
+  CUCASCADE_CUDA_TRY(cudaMemsetAsync(terminal, 0, sizeof(int64_t), source_producer_stream.value()));
+
   // a copy that misses the producer dependency via the writer event would see incorrect IDs, not
   // ready-made data.
   CUCASCADE_CUDA_TRY(cudaMemsetAsync(source_ids, 0, kIdBytes, source_producer_stream.value()));
@@ -115,6 +124,11 @@ TEST_CASE("gpu_to_gpu conversion copies content correctly across GPUs",
   CUCASCADE_CUDA_TRY(cudaMemcpyAsync(source_ids,
                                      saved_ids.data(),
                                      kIdBytes,
+                                     cudaMemcpyDeviceToDevice,
+                                     source_producer_stream.value()));
+  CUCASCADE_CUDA_TRY(cudaMemcpyAsync(terminal,
+                                     saved_offset.data(),
+                                     sizeof(int64_t),
                                      cudaMemcpyDeviceToDevice,
                                      source_producer_stream.value()));
   auto source_data = std::make_unique<gpu_table_representation>(
@@ -143,9 +157,8 @@ TEST_CASE("gpu_to_gpu conversion copies content correctly across GPUs",
 
   workers_ready.wait();
 
-  // resume the halted producer after a 100ms grace period. Each converter has enqueued its copies
-  // only up to the first STRING offset readback, which blocks behind the gate. Timing affects
-  // coverage only; the ID check above proves ordering either way.
+  // Give both converters time to reach the batched size read. Releasing the
+  // gate restores the IDs and the final offset before the writer event.
   // TODO: make this fully deterministic, eg by using a custom allocator of the test that
   // notifies on first allocation signalling the copies have been enqueued.
   producer_gate.release_after(std::chrono::milliseconds{100});
