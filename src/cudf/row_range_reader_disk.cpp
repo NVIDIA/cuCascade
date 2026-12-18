@@ -51,8 +51,6 @@ namespace {
 /// Rows whose offsets the first host read of a STRING column covers.
 constexpr std::size_t first_offset_chunk_rows = 1024;
 
-/// A STRING column's source offsets for a run of rows starting at the request's row_begin, read
-/// from the file into host memory on demand.
 /// Synchronizes the stream on scope exit when a copy out of pageable host memory was enqueued on
 /// it. CUDA may stage such a copy on a worker thread after cudaMemcpyAsync returns, so the host
 /// bytes must stay alive until the stream has run it. Rule 6 allows this reader the wait.
@@ -79,6 +77,12 @@ struct host_copy_guard {
                            std::to_string(expected) + " bytes");
 }
 
+[[noreturn]] void fail_layout(std::size_t column, const std::string& what)
+{
+  throw std::runtime_error("row-range read (disk): column " + std::to_string(column) + ": " + what);
+}
+
+/// A STRING column's source offsets starting at the request's row_begin, read on demand.
 struct host_offsets {
   std::vector<std::byte> bytes;  ///< The offsets read so far, `width` bytes each
   std::uint8_t width{4};         ///< 4 (INT32) or 8 (INT64)
@@ -94,7 +98,10 @@ struct host_offsets {
   }
 
   /// Extend the host copy to the offsets of the first @p rows rows (`rows + 1` offsets).
-  void fetch_up_to(std::size_t rows, io::ioctx& ctx, const io::io_object& object)
+  void fetch_up_to(std::size_t rows,
+                   io::ioctx& ctx,
+                   const io::io_object& object,
+                   std::size_t column)
   {
     const std::size_t have = bytes.size();
     const std::size_t want = (rows + 1) * width;
@@ -106,6 +113,16 @@ struct host_offsets {
                                              want - have,
                                              reinterpret_cast<std::uint8_t*>(bytes.data() + have));
     if (got != want - have) { throw_short_read(object, got, want - have); }
+
+    // Fitting assumes nonnegative, nondecreasing offsets. Check only the new entries,
+    // including the transition from the last offset of the previous chunk.
+    const std::size_t first = have / width;
+    std::int64_t previous   = first == 0 ? 0 : at(first - 1);
+    for (std::size_t i = first; i <= rows; ++i) {
+      const auto current = at(i);
+      if (current < previous) { fail_layout(column, "STRING offsets are not ascending"); }
+      previous = current;
+    }
   }
 };
 
@@ -248,12 +265,7 @@ struct mask_copy {
 [[nodiscard]] bool may_have_nulls(const memory::column_metadata& meta)
 {
   // Anything but 0 counts, so a domain-defined "unknown" null count is treated as "has nulls".
-  return meta.has_null_mask && meta.null_mask_size > 0 && meta.null_count != 0;
-}
-
-[[noreturn]] void fail_layout(std::size_t column, const std::string& what)
-{
-  throw std::runtime_error("row-range read (disk): column " + std::to_string(column) + ": " + what);
+  return meta.has_null_mask && meta.null_count != 0;
 }
 
 /// Width in bytes of one source offset of a STRING column, from the type the file records for
@@ -395,8 +407,8 @@ row_range_result read_rows_disk(const idata_representation& source,
       k_bound = probe_offsets_for_fit(
         fit, request.row_begin, k_bound, first_offset_chunk_rows, [&](std::size_t rows) {
           // Every STRING column is read up to `rows`: the fit below indexes all of them.
-          for (auto& host : offsets) {
-            if (host.in_file) { host.fetch_up_to(rows, ctx, file()); }
+          for (std::size_t i = 0; i < offsets.size(); ++i) {
+            if (offsets[i].in_file) { offsets[i].fetch_up_to(rows, ctx, file(), i); }
           }
         });
     }
@@ -417,8 +429,7 @@ row_range_result read_rows_disk(const idata_representation& source,
       if (offsets[i].in_file) {
         const std::int64_t begin = offsets[i].at(0);
         const std::int64_t end   = offsets[i].at(k);
-        if (begin < 0 || end < begin) { fail_layout(i, "STRING offsets are not ascending"); }
-        chars = static_cast<std::size_t>(end - begin);
+        chars                    = static_cast<std::size_t>(end - begin);
         if (chars > 0 && (!meta.has_data || static_cast<std::size_t>(end) > meta.data_size)) {
           fail_layout(i, "STRING chars buffer is shorter than the requested rows");
         }

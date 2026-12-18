@@ -56,6 +56,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -1550,10 +1551,12 @@ TEST_CASE("disk row-range reader writes nothing when the file layout of a later 
   SECTION("a null mask shorter than the rows")
   {
     REQUIRE(src.columns[col_int32].null_count > 0);
+    // A zero-byte mask still represents a nullable column and must fail the same check.
+    constexpr std::size_t words = (row_begin + rows + 31) / 32;
+    const auto mask_words       = GENERATE(std::size_t{0}, words - 1);
+    CAPTURE(mask_words);
     changed = with_changed_layout(src, [&](std::vector<memory::column_metadata>& layout) {
-      // One word short of the words that hold bits [row_begin, row_begin + rows).
-      layout.at(col_int32).null_mask_size =
-        ((row_begin + rows + 31) / 32 - 1) * sizeof(std::uint32_t);
+      layout.at(col_int32).null_mask_size = mask_words * sizeof(std::uint32_t);
     });
     columns.push_back(col_int32);
   }
@@ -1572,6 +1575,44 @@ TEST_CASE("disk row-range reader writes nothing when the file layout of a later 
                0,
                slots[i].dst.dst_row_offset,
                slots[i].dst.dst_byte_offset);
+  }
+}
+
+TEST_CASE("disk row-range reader refuses decreasing interior STRING offsets before writing",
+          "[row_range_reader_disk]")
+{
+  constexpr std::size_t row_begin = 33;
+  constexpr std::size_t rows      = 1500;
+  const bool wide_source          = GENERATE(false, true);
+  // Inside the first chunk, or the first new offset after the 1024-row probe.
+  const auto index = GENERATE(std::size_t{2}, std::size_t{1025});
+  CAPTURE(wide_source, index);
+  const auto src = make_source(row_begin + rows, wide_source);
+
+  // Keep both endpoints intact. Only the comparison with the preceding offset detects the drop.
+  const auto& table       = src.rep->get_disk_table();
+  const auto& child       = table.columns.at(col_string_all).children.at(0);
+  const std::size_t width = wide_source ? 8 : 4;
+  REQUIRE(src.columns[col_string_all].offsets.at(row_begin + index - 1) > 0);
+  std::fstream file(table.file_path, std::ios::binary | std::ios::in | std::ios::out);
+  file.seekp(static_cast<std::streamoff>(child.data_offset + (row_begin + index) * width));
+  const char zero[8]{};
+  file.write(zero, static_cast<std::streamsize>(width));
+  file.close();
+  REQUIRE(file.good());
+
+  const auto backend = make_recording_backend();
+  const std::vector<std::size_t> columns{col_int8, col_string_all};
+  std::vector<slot> slots;
+  for (const auto c : columns) {
+    slots.push_back(make_roomy_slot(src.columns[c], row_begin, rows));
+  }
+  REQUIRE_THROWS_WITH(read_rows(src, columns, slots, row_begin, rows, backend),
+                      Catch::Matchers::ContainsSubstring("STRING offsets are not ascending"));
+  shared_stream().sync();
+  REQUIRE(backend->device_requests() == 0);
+  for (std::size_t i = 0; i < columns.size(); ++i) {
+    check_slot(src.columns[columns[i]], slots[i], row_begin, 0, 0, 0);
   }
 }
 
