@@ -239,28 +239,40 @@ std::size_t impl_type::stream_ordered_tracker_state::check_reservation_and_handl
   int64_t stream_tracking_size       = static_cast<int64_t>(allocation_size);
   std::size_t upstream_tracking_size = allocation_size;
 
+  // Keep a replaced default policy alive through lock release, including callback unwinding.
+  std::shared_ptr<reservation_limit_policy> default_policy;
   // Count the allocation while the size cannot change, see _boundary_mutex.
   std::unique_lock boundary_lock(memory_reservation->_boundary_mutex);
   auto reservation_size = static_cast<int64_t>(memory_reservation->size());
   auto [success, post_allocation_inc] =
     memory_reservation->allocated_bytes.try_add(stream_tracking_size, reservation_size);
   if (!success) {
-    boundary_lock.unlock();  // the policy may grow the reservation, which takes the lock
-    // An override that names no policy uses the resource's default, kept alive while it runs.
-    auto const default_policy = reservation_policy ? nullptr : adaptor.default_reservation_policy();
-    auto* policy = reservation_policy ? reservation_policy.get() : default_policy.get();
-    if (policy != nullptr) {
-      std::lock_guard lock(_arbitration_mutex);
-      policy->handle_over_reservation(stream,
-                                      allocation_size,
-                                      static_cast<std::size_t>(post_allocation_inc),
-                                      memory_reservation.get());
-    }
-    // The allocation crosses the end of the reservation. Count it against the current size (the
-    // policy may just have grown it).
+    boundary_lock.unlock();  // always acquire arbitration before the boundary lock
+    std::lock_guard arbitration_lock(_arbitration_mutex);
     boundary_lock.lock();
-    reservation_size    = memory_reservation->size();
-    post_allocation_inc = memory_reservation->allocated_bytes.add(stream_tracking_size);
+    reservation_size = memory_reservation->size();
+    auto [fits, allocated] =
+      memory_reservation->allocated_bytes.try_add(stream_tracking_size, reservation_size);
+    if (fits) {
+      post_allocation_inc = allocated;
+    } else {
+      boundary_lock.unlock();  // the policy may grow the reservation, which takes the lock
+      default_policy = reservation_policy ? nullptr : adaptor.default_reservation_policy();
+      auto* policy   = reservation_policy ? reservation_policy.get() : default_policy.get();
+      if (policy != nullptr) {
+        // The unsigned policy interface represents a credit by reducing the charged request.
+        auto charged_request = allocated < 0
+                                 ? static_cast<std::size_t>(stream_tracking_size + allocated)
+                                 : allocation_size;
+        policy->handle_over_reservation(stream,
+                                        charged_request,
+                                        static_cast<std::size_t>(std::max(int64_t{0}, allocated)),
+                                        memory_reservation.get());
+      }
+      boundary_lock.lock();
+      reservation_size    = memory_reservation->size();
+      post_allocation_inc = memory_reservation->allocated_bytes.add(stream_tracking_size);
+    }
   }
   boundary_lock.unlock();
   memory_reservation->peak_allocated_bytes.update_peak(post_allocation_inc);
@@ -536,7 +548,8 @@ void impl_type::shrink_reservation_to_fit(device_reserved_arena& arena)
   std::lock_guard lock(arena._boundary_mutex);
   auto current_bytes = std::max(int64_t{0}, arena.allocated_bytes.load());
   if (current_bytes < arena.size()) {
-    auto reclaimed_bytes = std::exchange(arena._size, current_bytes) - current_bytes;
+    auto reclaimed_bytes =
+      arena._size.exchange(current_bytes, std::memory_order_relaxed) - current_bytes;
     _total_allocated_bytes.sub(static_cast<std::size_t>(reclaimed_bytes));
   }
 }
