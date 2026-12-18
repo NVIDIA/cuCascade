@@ -2387,7 +2387,7 @@ TEMPLATE_TEST_CASE("Round-trip fast: STRING column content preserved",
   cudf::table_view back_tv = back->get_table_view();
   REQUIRE(back_tv.column(0).type().id() == cudf::type_id::STRING);
   // Offset type should be preserved.
-  REQUIRE(back_tv.column(0).child(0).type() == offset_dtype);
+  REQUIRE(back_tv.column(0).child(0).type().id() == offset_dtype);
   // Chars should be preserved
   auto char_bytes =
     gpu_bytes(back_tv.column(0).data<uint8_t>(), static_cast<std::size_t>(total_chars));
