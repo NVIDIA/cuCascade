@@ -16,6 +16,7 @@
  */
 
 #include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/error.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -218,6 +219,7 @@ host_data_representation::host_data_representation(
   std::unique_ptr<memory::host_table_allocation> host_table, memory::memory_space* memory_space)
   : idata_representation(*memory_space), _host_table(std::move(host_table))
 {
+  if (!_host_table) { CUCASCADE_FAIL("host_data_representation: the host table is null"); }
 }
 
 std::size_t host_data_representation::get_size_in_bytes() const { return _host_table->data_size; }
@@ -266,6 +268,7 @@ host_data_packed_representation::host_data_packed_representation(
   cucascade::memory::memory_space* memory_space)
   : idata_representation(*memory_space), _host_table(std::move(host_table))
 {
+  if (!_host_table) { CUCASCADE_FAIL("host_data_packed_representation: the host table is null"); }
 }
 
 std::size_t host_data_packed_representation::get_size_in_bytes() const

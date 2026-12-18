@@ -41,6 +41,7 @@ class disk_data_representation : public idata_representation {
    *
    * @param disk_table Allocation describing the on-disk file and column layout.
    * @param memory_space The disk memory space where the data resides.
+   * @throws cucascade::logic_error if @p disk_table is null.
    */
   disk_data_representation(std::unique_ptr<memory::disk_table_allocation> disk_table,
                            memory::memory_space& memory_space);

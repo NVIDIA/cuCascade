@@ -22,6 +22,9 @@
 #include <cucascade/cuda/event.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
+#include <cucascade/error.hpp>
+
+#include <cudf/table/table.hpp>
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
@@ -41,6 +44,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -375,6 +379,61 @@ TEST_CASE("data_batch set_data via mutable accessor", "[data_batch]")
 
   auto ro = batch->to_read_only();
   REQUIRE(ro.get_current_tier() == memory::Tier::HOST);
+}
+
+TEST_CASE("data_batch last known sizes are readable while the mutable lock is held", "[data_batch]")
+{
+  auto data  = std::make_unique<mock_data_representation>(memory::Tier::GPU, 1024);
+  auto batch = data_batch::make(1, std::move(data));
+  REQUIRE(batch->get_last_known_size_in_bytes() == 1024);
+  REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 1024);
+
+  auto rw = batch->to_mutable();
+  REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 1024);
+  struct compressed_representation : mock_data_representation {
+    compressed_representation() : mock_data_representation(memory::Tier::HOST, 512) {}
+    std::size_t get_uncompressed_data_size_in_bytes() const override { return 2048; }
+  };
+  rw.set_data(std::make_unique<compressed_representation>());
+  REQUIRE(batch->get_last_known_size_in_bytes() == 512);
+  REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 2048);
+}
+
+TEST_CASE("data_batch last known sizes of a GPU table, and a null GPU table is refused",
+          "[data_batch]")
+{
+  auto gpu_space    = make_mock_memory_space(memory::Tier::GPU, 0);
+  auto const stream = ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+  auto make_gpu     = [&](cudf::size_type rows) {
+    auto table = create_simple_cudf_table(rows, gpu_space->get_default_allocator());
+    return std::make_unique<gpu_table_representation>(
+      std::make_unique<cudf::table>(std::move(table)), *gpu_space, stream);
+  };
+
+  SECTION("a null table is refused when the representation is made")
+  {
+    REQUIRE_THROWS_AS(gpu_table_representation(std::unique_ptr<cudf::table>{}, *gpu_space, stream),
+                      cucascade::logic_error);
+  }
+
+  SECTION("an empty table is accepted, and set_data() publishes each table's sizes")
+  {
+    auto batch = data_batch::make(1, make_gpu(0));
+    REQUIRE(batch->get_last_known_size_in_bytes() == 0);
+    REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 0);
+
+    auto rw         = batch->to_mutable();
+    auto rows       = make_gpu(100);
+    auto const size = rows->get_size_in_bytes();
+    REQUIRE(size > 0);
+    rw.set_data(std::move(rows));
+    REQUIRE(batch->get_last_known_size_in_bytes() == size);
+    REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == size);
+
+    rw.set_data(make_gpu(0));
+    REQUIRE(batch->get_last_known_size_in_bytes() == 0);
+    REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 0);
+  }
 }
 
 // =============================================================================
@@ -1186,6 +1245,40 @@ static void CUDART_CB stream_gate_callback(void* user_data)
   gate->released.wait(false, std::memory_order_acquire);
 }
 
+TEST_CASE("a failed size lookup leaves the batch and both published sizes unchanged",
+          "[data_batch][convert_to]")
+{
+  struct failing_representation : mock_data_representation {
+    failing_representation() : mock_data_representation(memory::Tier::HOST, 128) {}
+    std::size_t get_uncompressed_data_size_in_bytes() const override
+    {
+      throw std::runtime_error("size unavailable");
+    }
+  };
+
+  auto batch =
+    data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU, 1024));
+  auto mut = batch->to_mutable();
+  SECTION("direct replacement")
+  {
+    REQUIRE_THROWS_WITH(mut.set_data(std::make_unique<failing_representation>()),
+                        "size unavailable");
+  }
+  SECTION("conversion")
+  {
+    rmm::cuda_stream stream;
+    auto host = make_mock_memory_space(memory::Tier::HOST, 0);
+    representation_converter_registry registry;
+    registry.register_converter<mock_data_representation, failing_representation>(
+      [](auto const&, auto*, auto, auto*) { return std::make_unique<failing_representation>(); });
+    REQUIRE_THROWS_WITH(mut.convert_to<failing_representation>(registry, host.get(), stream),
+                        "size unavailable");
+  }
+  CHECK(mut.get_current_tier() == memory::Tier::GPU);
+  CHECK(batch->get_last_known_size_in_bytes() == 1024);
+  CHECK(batch->get_last_known_uncompressed_size_in_bytes() == 1024);
+}
+
 TEST_CASE("mutable_data_batch holds exclusive lock during convert_to stream sync",
           "[data_batch][convert_to]")
 {
@@ -1222,7 +1315,7 @@ TEST_CASE("mutable_data_batch holds exclusive lock during convert_to stream sync
       // callback finishes, regardless of GPU speed.
       observer.event.record(s);
       converter_returned.store(true, std::memory_order_release);
-      return std::make_unique<mock_data_representation>(memory::Tier::HOST, buf_size);
+      return std::make_unique<mock_data_representation>(memory::Tier::HOST, buf_size / 2);
     });
 
   auto gpu_data = std::make_unique<observed_gpu_representation>(std::move(gpu_buf), observer);
@@ -1244,8 +1337,10 @@ TEST_CASE("mutable_data_batch holds exclusive lock during convert_to stream sync
 
   // mutable_data_batch holds _rw_mutex exclusively for its entire lifetime,
   // including during stream.synchronize().  try_to_mutable() must fail.
-  auto try_result        = batch->try_to_mutable();
-  auto state_during_sync = batch->get_state();
+  auto try_result         = batch->try_to_mutable();
+  auto state_during_sync  = batch->get_state();
+  auto const stored       = batch->get_last_known_size_in_bytes();
+  auto const uncompressed = batch->get_last_known_uncompressed_size_in_bytes();
 
   // Confirm the stream work was still in progress when we called try_to_mutable.
   // cudaErrorNotReady means the event (recorded after the 50 ms callback) hasn't
@@ -1261,6 +1356,10 @@ TEST_CASE("mutable_data_batch holds exclusive lock during convert_to stream sync
   REQUIRE(state_during_sync == batch_state::mutable_locked);
   // The event must still have been pending, confirming we polled during the sync.
   REQUIRE(accessed_during_sync);
+  CHECK(stored == buf_size);
+  CHECK(uncompressed == buf_size);
+  CHECK(batch->get_last_known_size_in_bytes() == buf_size / 2);
+  CHECK(batch->get_last_known_uncompressed_size_in_bytes() == buf_size / 2);
   // After the mutable_data_batch is destroyed, state returns to idle.
   REQUIRE(batch->get_state() == batch_state::idle);
 
