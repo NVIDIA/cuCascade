@@ -935,25 +935,14 @@ TEST_CASE("a GPU keeps its arena when a larger one cannot be allocated", "[io][c
   cucascade::io::cufile::reserve_arena(0, cfg);
   auto const reserved = buffer_registrations.load();
 
-  {
-    // Leave the GPU no memory for a larger arena.
-    struct hog {
-      std::vector<void*> chunks;
-      ~hog()
-      {
-        for (auto* chunk : chunks) {
-          std::ignore = cudaFree(chunk);
-        }
-      }
-    } taken;
-    for (void* chunk = nullptr; cudaMalloc(&chunk, 16 * MiB) == cudaSuccess; chunk = nullptr) {
-      taken.chunks.push_back(chunk);
-    }
-    std::ignore       = cudaGetLastError();
-    auto larger       = cfg;
-    larger.lane_bytes = 64 * MiB;
-    CHECK_THROWS(cucascade::io::cufile::reserve_arena(0, larger));
-  }
+  // Request more than the device can hold without consuming memory shared with other jobs.
+  cudaDeviceProp properties{};
+  REQUIRE(cudaGetDeviceProperties(&properties, 0) == cudaSuccess);
+  auto larger       = cfg;
+  auto const slots  = cfg.lanes * (cfg.read_slots_per_lane + 1);
+  larger.lane_bytes = (properties.totalGlobalMem / slots / MiB + 1) * MiB;
+  CHECK_THROWS(cucascade::io::cufile::reserve_arena(0, larger));
+  std::ignore = cudaGetLastError();
 
   // The arena it had still serves a context of its shape: nothing new is registered.
   {
