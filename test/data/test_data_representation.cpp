@@ -2331,7 +2331,10 @@ TEST_CASE("Round-trip fast: FLOAT64 byte integrity", "[fast][roundtrip]")
   REQUIRE(data_bytes[N * sizeof(double) - 1] == 0xCD);
 }
 
-TEST_CASE("Round-trip fast: STRING column content preserved", "[fast][roundtrip]")
+TEMPLATE_TEST_CASE("Round-trip fast: STRING column content preserved",
+                   "[fast][roundtrip]",
+                   int32_t,
+                   int64_t)
 {
   memory::memory_reservation_manager mgr(create_conversion_test_configs());
   representation_converter_registry registry;
@@ -2344,13 +2347,15 @@ TEST_CASE("Round-trip fast: STRING column content preserved", "[fast][roundtrip]
   constexpr int num_strings = 4;
   constexpr int total_chars = 10;
 
-  std::vector<int32_t> host_offsets = {0, 2, 5, 7, 10};
-  auto offsets_buf                  = test::copy_column_data(host_offsets.data(),
-                                            host_offsets.size() * sizeof(int32_t),
+  using OffsetType                     = TestType;
+  std::vector<OffsetType> host_offsets = {0, 2, 5, 7, 10};
+  auto offsets_buf                     = test::copy_column_data(host_offsets.data(),
+                                            host_offsets.size() * sizeof(OffsetType),
                                             stream,
                                             gpu_space->get_default_allocator());
+  auto offset_dtype                    = cudf::type_to_id<OffsetType>();
   auto offsets_col =
-    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
+    std::make_unique<cudf::column>(cudf::data_type{offset_dtype},
                                    static_cast<cudf::size_type>(host_offsets.size()),
                                    std::move(offsets_buf),
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
@@ -2381,6 +2386,8 @@ TEST_CASE("Round-trip fast: STRING column content preserved", "[fast][roundtrip]
   REQUIRE(back->get_table_view().num_rows() == num_strings);
   cudf::table_view back_tv = back->get_table_view();
   REQUIRE(back_tv.column(0).type().id() == cudf::type_id::STRING);
+  // Offset type should be preserved.
+  REQUIRE(back_tv.column(0).child(0).type() == offset_dtype);
   // Chars should be preserved
   auto char_bytes =
     gpu_bytes(back_tv.column(0).data<uint8_t>(), static_cast<std::size_t>(total_chars));
