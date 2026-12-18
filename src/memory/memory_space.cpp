@@ -31,6 +31,8 @@
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_async_view_memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -119,8 +121,8 @@ memory_space::memory_space(const gpu_memory_space_config& config)
     _allocator = config.mr_factory_fn(config.device_id, config.memory_capacity);
   } else {
     rmm::cuda_set_device_raii set_device(rmm::cuda_device_id{config.device_id});
-    _allocator = cuda::mr::any_resource<cuda::mr::device_accessible>(
-      rmm::mr::cuda_async_memory_resource(config.memory_capacity));
+    _allocator =
+      ::cuda::mr::any_device_resource(rmm::mr::cuda_async_memory_resource(config.memory_capacity));
   }
 
   // The reservation adaptor recovers the CUDA memory pool handle (used for OOM
@@ -128,7 +130,7 @@ memory_space::memory_space(const gpu_memory_space_config& config)
   // whether the allocator came from a factory or the default path above.
   _reservation_allocator = std::make_unique<reservation_aware_resource_adaptor>(
     _id,
-    rmm::device_async_resource_ref(_allocator),
+    ::cuda::mr::device_resource_ref(_allocator),
     _memory_limit,
     _capacity,
     nullptr,
@@ -151,7 +153,7 @@ memory_space::memory_space(const host_memory_space_config& config)
 {
   _reservation_allocator =
     std::make_unique<fixed_size_host_memory_resource>(_id.device_id,
-                                                      rmm::device_async_resource_ref(_allocator),
+                                                      ::cuda::mr::device_resource_ref(_allocator),
                                                       _memory_limit,
                                                       _capacity,
                                                       config.block_size,
@@ -353,21 +355,21 @@ size_t memory_space::get_total_reserved_memory() const
 
 size_t memory_space::get_max_memory() const noexcept { return _memory_limit; }
 
-rmm::device_async_resource_ref memory_space::get_default_allocator() const noexcept
+::cuda::mr::device_resource_ref memory_space::get_default_allocator() const noexcept
 {
   return std::visit(
     utils::overloaded{
       [&](const std::unique_ptr<reservation_aware_resource_adaptor>& mr) {
-        return rmm::device_async_resource_ref{const_cast<reservation_aware_resource_adaptor&>(*mr)};
+        return ::cuda::mr::device_resource_ref{
+          const_cast<reservation_aware_resource_adaptor&>(*mr)};
       },
       [&](const std::unique_ptr<fixed_size_host_memory_resource>&) {
-        return rmm::device_async_resource_ref{
-          const_cast<cuda::mr::any_resource<cuda::mr::device_accessible>&>(
-            *_reservation_allocator_resource)};
+        return ::cuda::mr::device_resource_ref{
+          const_cast<::cuda::mr::any_device_resource&>(*_reservation_allocator_resource)};
       },
       [&](const std::unique_ptr<disk_access_limiter>&) {
-        return rmm::device_async_resource_ref{
-          const_cast<cuda::mr::any_resource<cuda::mr::device_accessible>&>(_allocator)};
+        return ::cuda::mr::device_resource_ref{
+          const_cast<::cuda::mr::any_device_resource&>(_allocator)};
       }},
     _reservation_allocator);
 }

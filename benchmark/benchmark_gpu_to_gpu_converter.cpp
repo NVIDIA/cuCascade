@@ -49,6 +49,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <benchmark/benchmark.h>
@@ -138,7 +139,7 @@ std::unique_ptr<cudf::table> make_table(cudf::size_type rows,
 {
   // make_mixed_table records an event on the current device, which must own @p stream.
   rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{space.get_device_id()}};
-  rmm::device_async_resource_ref const mr = space.get_default_allocator();
+  ::cuda::mr::device_resource_ref const mr = space.get_default_allocator();
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   for (int i = 0; i < kMixedTablesPerInput; ++i) {

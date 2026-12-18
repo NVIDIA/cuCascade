@@ -22,7 +22,8 @@
 #include <cucascade/memory/notification_channel.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <concepts>
 #include <memory>
@@ -227,7 +228,7 @@ class reservation {
 
   [[nodiscard]] int device_id() const noexcept;
 
-  [[nodiscard]] rmm::device_async_resource_ref get_memory_resource() const noexcept;
+  [[nodiscard]] ::cuda::mr::device_resource_ref get_memory_resource() const noexcept;
 
   [[nodiscard]] const memory_space& get_memory_space() const noexcept;
 

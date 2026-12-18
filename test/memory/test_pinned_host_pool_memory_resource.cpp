@@ -30,7 +30,6 @@
 #include <cucascade/utils/cleanup_utils.hpp>
 
 #include <rmm/error.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
@@ -435,7 +434,7 @@ TEST_CASE("Satisfies resource_with and round-trips through any_resource", "[pinn
                                         cuda::mr::host_accessible>);
   static_assert(std::is_copy_constructible_v<pinned_host_pool_memory_resource>);
   static_assert(std::is_copy_assignable_v<pinned_host_pool_memory_resource>);
-  static_assert(std::is_constructible_v<rmm::host_device_async_resource_ref,
+  static_assert(std::is_constructible_v<::cuda::mr::host_device_resource_ref,
                                         pinned_host_pool_memory_resource&>);
 
   pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};

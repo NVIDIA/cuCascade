@@ -20,7 +20,6 @@
 #include <cucascade/memory/config.hpp>
 
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
@@ -33,7 +32,7 @@ namespace cucascade::test {
 
 class shared_device_resource {
  public:
-  explicit shared_device_resource(rmm::device_async_resource_ref upstream) : upstream_(upstream) {}
+  explicit shared_device_resource(::cuda::mr::device_resource_ref upstream) : upstream_(upstream) {}
 
   void* allocate(::cuda::stream_ref stream,
                  std::size_t bytes,
@@ -67,13 +66,12 @@ class shared_device_resource {
   friend void get_property(shared_device_resource const&, ::cuda::mr::device_accessible) noexcept {}
 
  private:
-  rmm::device_async_resource_ref upstream_;
+  ::cuda::mr::device_resource_ref upstream_;
 };
 
-inline ::cuda::mr::any_resource<::cuda::mr::device_accessible> make_shared_current_device_resource(
-  int, size_t)
+inline ::cuda::mr::any_device_resource make_shared_current_device_resource(int, size_t)
 {
-  return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+  return ::cuda::mr::any_device_resource{
     shared_device_resource{rmm::mr::get_current_device_resource_ref()}};
 }
 
@@ -129,7 +127,7 @@ inline memory::host_memory_space_config malloc_host_space_config(int numa_id,
   config.pool_size                  = pool_size;
   config.initial_number_pools       = 1;
   config.mr_factory_fn              = [](int, std::size_t) {
-    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{malloc_host_resource{}};
+    return ::cuda::mr::any_device_resource{malloc_host_resource{}};
   };
   return config;
 }

@@ -20,8 +20,6 @@
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/memory/detail/reservation_aware_resource_adaptor_impl.hpp>
 
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
@@ -81,7 +79,7 @@ class reservation_aware_resource_adaptor
    */
   explicit reservation_aware_resource_adaptor(
     memory_space_id space_id,
-    rmm::device_async_resource_ref upstream,
+    ::cuda::mr::device_resource_ref upstream,
     std::size_t capacity,
     std::unique_ptr<reservation_limit_policy> stream_reservation_policy = nullptr,
     std::unique_ptr<oom_handling_policy> default_oom_policy             = nullptr,
@@ -103,7 +101,7 @@ class reservation_aware_resource_adaptor
    */
   explicit reservation_aware_resource_adaptor(
     memory_space_id space_id,
-    rmm::device_async_resource_ref upstream,
+    ::cuda::mr::device_resource_ref upstream,
     std::size_t memory_limit,
     std::size_t capacity,
     std::unique_ptr<reservation_limit_policy> stream_reservation_policy = nullptr,
@@ -115,7 +113,7 @@ class reservation_aware_resource_adaptor
    * @brief Gets the upstream memory resource.
    * @return Reference to the upstream resource
    */
-  rmm::device_async_resource_ref get_upstream_resource() const noexcept;
+  ::cuda::mr::device_resource_ref get_upstream_resource() const noexcept;
 
   /**
    * @brief Returns the CUDA memory pool associated with the upstream resource

@@ -29,7 +29,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -74,7 +75,7 @@ std::size_t probe_max_chunk_bytes(const memory::memory_space& space)
 /// Build a single-column INT32 cudf::table of approximately `size_bytes` bytes, allocated
 /// through the provided GPU memory resource reference.
 std::unique_ptr<cudf::table> make_gpu_table_of_size(std::size_t size_bytes,
-                                                    rmm::device_async_resource_ref gpu_mr,
+                                                    ::cuda::mr::device_resource_ref gpu_mr,
                                                     ::cuda::stream_ref stream)
 {
   constexpr std::size_t bytes_per_row = sizeof(std::int32_t);
