@@ -44,7 +44,6 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table_view.hpp>
-#include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
@@ -1070,15 +1069,6 @@ static std::unique_ptr<cudf::column> reconstruct_column(
         "reconstruct_column: STRING column metadata must have at least one child (offsets)");
     }
     auto offsets_col = reconstruct_column(meta.children[0], alloc, stream, mr, batch);
-    if (offsets_col->type().id() == cudf::type_id::INT32) {
-      // Flush pending H2D copies so the INT32 offsets buffer has valid data on device
-      // before the cast reads from it. The cast replaces offsets_col, freeing the old
-      // INT32 buffer, so batch must not hold dangling pointers to it.
-      nvtx_scope cast_range{"convert:host_to_gpu:offsets_cast"};
-      batch.flush(stream, cudaMemcpySrcAccessOrderDuringApiCall);
-      offsets_col =
-        cudf::cast(offsets_col->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
-    }
     return cudf::make_strings_column(
       meta.num_rows,
       std::move(offsets_col),
