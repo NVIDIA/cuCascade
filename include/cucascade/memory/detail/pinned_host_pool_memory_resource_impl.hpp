@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -83,7 +84,7 @@ using stream_handle = std::unique_ptr<std::remove_pointer_t<cudaStream_t>, strea
  */
 class private_stream {
  public:
-  explicit private_stream(int device);
+  explicit private_stream(int device, std::string_view component);
 
   [[nodiscard]] CUcontext context() const noexcept { return _context.get(); }
   [[nodiscard]] cudaStream_t get() const noexcept { return _stream.get(); }
