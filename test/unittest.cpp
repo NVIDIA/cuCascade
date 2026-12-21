@@ -18,7 +18,6 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
@@ -33,14 +32,13 @@
 
 namespace {
 
-using current_device_resource_handle = cuda::mr::any_resource<cuda::mr::device_accessible>;
+using current_device_resource_handle = ::cuda::mr::any_device_resource;
 
 current_device_resource_handle replace_current_device_resource(std::size_t initial_bytes,
                                                                std::size_t max_bytes)
 {
   rmm::mr::cuda_async_memory_resource resource{initial_bytes, max_bytes};
-  return rmm::mr::set_current_device_resource(
-    cuda::mr::any_resource<cuda::mr::device_accessible>{std::move(resource)});
+  return rmm::mr::set_current_device_resource(::cuda::mr::any_device_resource{std::move(resource)});
 }
 
 void restore_current_device_resource(current_device_resource_handle previous)

@@ -26,8 +26,6 @@
 #include <cucascade/memory/oom_handling_policy.hpp>
 #include <cucascade/utils/atomics.hpp>
 
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
@@ -171,7 +169,7 @@ class reservation_aware_resource_adaptor_impl {
 
   explicit reservation_aware_resource_adaptor_impl(
     memory_space_id space_id,
-    rmm::device_async_resource_ref upstream,
+    ::cuda::mr::device_resource_ref upstream,
     std::size_t capacity,
     std::unique_ptr<reservation_limit_policy> stream_reservation_policy = nullptr,
     std::unique_ptr<oom_handling_policy> default_oom_policy             = nullptr,
@@ -180,7 +178,7 @@ class reservation_aware_resource_adaptor_impl {
 
   explicit reservation_aware_resource_adaptor_impl(
     memory_space_id space_id,
-    rmm::device_async_resource_ref upstream,
+    ::cuda::mr::device_resource_ref upstream,
     std::size_t memory_limit,
     std::size_t capacity,
     std::unique_ptr<reservation_limit_policy> stream_reservation_policy = nullptr,
@@ -198,7 +196,7 @@ class reservation_aware_resource_adaptor_impl {
   reservation_aware_resource_adaptor_impl& operator=(reservation_aware_resource_adaptor_impl&&) =
     delete;
 
-  rmm::device_async_resource_ref get_upstream_resource() const noexcept;
+  ::cuda::mr::device_resource_ref get_upstream_resource() const noexcept;
   [[nodiscard]] cudaMemPool_t pool_handle() const noexcept;
   std::size_t get_available_memory() const noexcept;
   std::size_t get_available_memory(::cuda::stream_ref stream) const noexcept;
@@ -299,7 +297,7 @@ class reservation_aware_resource_adaptor_impl {
                            std::shared_ptr<stream_ordered_tracker_state> replaced) noexcept;
 
   memory_space_id _space_id;
-  rmm::device_async_resource_ref _upstream;
+  ::cuda::mr::device_resource_ref _upstream;
   cudaMemPool_t _pool_handle{nullptr};
   const std::size_t _memory_limit;
   const std::size_t _capacity;

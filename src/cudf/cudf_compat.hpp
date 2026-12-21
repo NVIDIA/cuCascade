@@ -24,7 +24,6 @@
 
 #include <rmm/aligned.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/buffer>
 #include <cuda/memory_resource>
@@ -53,7 +52,7 @@ using data_buffer = typename decltype(cudf::column::contents::data)::element_typ
 template <typename Buffer = data_buffer>
 [[nodiscard]] Buffer make_data_buffer(std::size_t bytes,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   if constexpr (std::is_same_v<Buffer, rmm::device_buffer>) {
     return Buffer(bytes, stream, mr);

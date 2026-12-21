@@ -378,7 +378,7 @@ memory_reservation_manager manager(std::move(configs));
 ```cpp
 // Custom GPU allocator factory (a DeviceMemoryResourceFactoryFn)
 auto custom_gpu_factory = [](int device_id, std::size_t capacity)
-    -> ::cuda::mr::any_resource<::cuda::mr::device_accessible> {
+    -> ::cuda::mr::any_device_resource {
     // Use your own pool or allocator
     return my_custom_gpu_allocator{device_id, capacity};
 };
