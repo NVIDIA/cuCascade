@@ -23,6 +23,7 @@
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/data/row_range_read.hpp>
+#include <cucascade/utils/cleanup_utils.hpp>
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
@@ -35,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -711,7 +713,9 @@ TEST_CASE("row-range reader registry serves lookups and reads during concurrent 
   constexpr std::size_t num_types          = 16;
   constexpr std::size_t num_reader_threads = 8;
   constexpr std::size_t num_registrars     = 2;
+  constexpr std::size_t num_workers        = num_reader_threads + num_registrars;
   constexpr int min_reader_passes          = 200;
+  constexpr auto timeout                   = std::chrono::seconds{30};
 
   row_range_reader_registry registry;
   const auto types = make_stress_types(std::make_index_sequence<num_types>{});
@@ -730,7 +734,14 @@ TEST_CASE("row-range reader registry serves lookups and reads during concurrent 
     };
   };
 
-  std::atomic<bool> start{false};
+  std::counting_semaphore<num_workers> start{0};
+  bool all_started = false;
+  std::atomic<bool> timed_out{false};
+  auto await_start = [&] {
+    if (start.try_acquire_for(timeout)) { return all_started; }
+    timed_out = true;
+    return false;
+  };
   std::atomic<std::size_t> registrars_done{0};
   // Catch2 assertions are not thread-safe: the threads count, the main thread asserts.
   std::atomic<std::size_t> successful_reads{0};
@@ -743,13 +754,18 @@ TEST_CASE("row-range reader registry serves lookups and reads during concurrent 
   std::atomic<std::size_t> shared_type_wins{0};
 
   auto read_loop = [&] {
-    std::vector<std::size_t> columns{0};
-    std::vector<column_destination> dst(1);
+    if (!await_start()) { return; }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::array<std::size_t, 1> columns{0};
+    std::array<column_destination, 1> dst{};
     std::array<bool, num_types> seen{};
-    start.wait(false, std::memory_order_acquire);
 
     bool final_pass = false;
     for (int pass = 0; !final_pass; ++pass) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        timed_out = true;
+        return;
+      }
       // The last pass starts after every registration, so it must find every reader.
       final_pass = pass >= min_reader_passes &&
                    registrars_done.load(std::memory_order_acquire) == num_registrars;
@@ -776,7 +792,7 @@ TEST_CASE("row-range reader registry serves lookups and reads during concurrent 
 
   // Registrar `r` owns the types with `i % 2 == r`; both race for the last type.
   auto register_loop = [&](std::size_t registrar) {
-    start.wait(false, std::memory_order_acquire);
+    if (!await_start()) { return; }
     auto try_register = [&](std::size_t i) {
       try {
         types[i].register_reader(registry, make_tagged_reader(i));
@@ -805,16 +821,20 @@ TEST_CASE("row-range reader registry serves lookups and reads during concurrent 
 
   {
     std::vector<std::jthread> threads;
+    // Publish all_started before joining. If thread creation throws, every worker sees
+    // false and exits without waiting for a registrar that never started.
+    auto const release_workers =
+      utils::on_scope_exit([&]() noexcept { start.release(num_workers); });
     for (std::size_t t = 0; t < num_reader_threads; ++t) {
       threads.emplace_back(read_loop);
     }
     for (std::size_t r = 0; r < num_registrars; ++r) {
       threads.emplace_back(register_loop, r);
     }
-    start.store(true, std::memory_order_release);
-    start.notify_all();
+    all_started = true;
   }
 
+  REQUIRE_FALSE(timed_out.load());
   // Every type was registered exactly once. Refused: the second attempt on each owned type, and
   // three of the four attempts on the shared type.
   REQUIRE(registrations.load() == num_types);
