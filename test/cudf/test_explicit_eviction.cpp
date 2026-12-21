@@ -366,10 +366,10 @@ TEST_CASE("prepare does not publish a request the retry's eviction left short of
   REQUIRE(victim->prepare_prefetch(false) == prepare_result::prepared);
   auto target = fixture.open(object_path, 2ULL << 30);
   REQUIRE(target != nullptr);
-  std::array<cudf::io::text::byte_range_info, 2> ranges{
-    cudf::io::text::byte_range_info{0, static_cast<std::int64_t>(32 * mib)},
-    cudf::io::text::byte_range_info{static_cast<std::int64_t>(36 * mib),
-                                    static_cast<std::int64_t>(32 * mib)}};
+  std::array<cucascade::io::byte_range, 2> ranges{
+    cucascade::io::byte_range{0, static_cast<std::int64_t>(32 * mib)},
+    cucascade::io::byte_range{static_cast<std::int64_t>(36 * mib),
+                              static_cast<std::int64_t>(32 * mib)}};
   target->fadvise(ranges, 0);
   auto const pressure_bytes = host->get_available_memory();
   REQUIRE(pressure_bytes > 0);

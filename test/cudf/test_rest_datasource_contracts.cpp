@@ -20,7 +20,7 @@
 #include "io/rest/rest_contract_test_utils.hpp"
 #include "utils/cuda_test_utils.hpp"
 
-#include <cucascade/cudf/datasource.hpp>
+#include <cucascade/io/datasource.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
 #include <rmm/cuda_stream.hpp>

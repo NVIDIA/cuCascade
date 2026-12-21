@@ -114,8 +114,8 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// Open the backend-appropriate io_object for @p path (local fds / an
   /// object-store HEAD / ...).  Throws on unsupported / unreachable paths
   /// (callers that want a check-without-open should use @c supports()).
-  /// The cudf-coupled datasource layer wraps the result in a
-  /// @c cucascade::io::datasource; cudf-free callers drive the read APIs
+  /// @c open_datasource wraps the result in a @c cucascade::io::datasource
+  /// (<cucascade/io/datasource.hpp>); callers can also drive the read APIs
   /// below directly.
   ///
   /// A leading @c file: URI scheme is stripped HERE, at the single funnel above
@@ -191,8 +191,8 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   // -- Backend capabilities ---------------------------------------------------
 
   /// Whether the backend can stream data directly into device memory
-  /// (e.g. via O_DIRECT + GDS).  Used by @c datasource to answer the
-  /// equivalent cudf::io::datasource queries.
+  /// (e.g. via O_DIRECT + GDS).  Used by @c datasource (and through it the
+  /// @c cudf_datasource adapter) to answer the equivalent queries.
   [[nodiscard]] virtual bool supports_device_read() const noexcept = 0;
 
   [[nodiscard]] virtual bool supports_host_to_device_read() const noexcept = 0;

@@ -41,9 +41,9 @@
 #include "launched_read.hpp"
 #include "utils/test_memory_resources.hpp"
 
-#include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/config.hpp>
+#include <cucascade/io/datasource.hpp>
 #include <cucascade/io/datasource_factory.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/io_errors.hpp>

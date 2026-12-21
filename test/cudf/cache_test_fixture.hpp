@@ -21,8 +21,9 @@
 #include "io/cache/controlled_reactor.hpp"
 #include "utils/test_memory_resources.hpp"
 
-#include <cucascade/cudf/datasource.hpp>
+#include <cucascade/io/byte_range.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
+#include <cucascade/io/datasource.hpp>
 #include <cucascade/memory/config.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
@@ -77,7 +78,7 @@ inline io::cache::config identity_cache_config()
 /// Hint [0, size) of @p ds and take staging buffers for it, as a scan does.
 inline void advise(io::datasource& ds, std::size_t size)
 {
-  std::vector<cudf::io::text::byte_range_info> ranges;
+  std::vector<io::byte_range> ranges;
   ranges.emplace_back(0, static_cast<std::int64_t>(size));
   ds.fadvise(ranges, 0);
   REQUIRE(ds.prepare_prefetch(false) == io::prepare_result::prepared);
@@ -88,8 +89,8 @@ inline void advise_range(io::datasource& source,
                          std::size_t size,
                          std::uint8_t eviction_priority = 0)
 {
-  std::array<cudf::io::text::byte_range_info, 1> ranges{cudf::io::text::byte_range_info{
-    static_cast<std::int64_t>(offset), static_cast<std::int64_t>(size)}};
+  std::array<io::byte_range, 1> ranges{
+    io::byte_range{static_cast<std::int64_t>(offset), static_cast<std::int64_t>(size)}};
   source.fadvise(ranges, 0, eviction_priority);
 }
 

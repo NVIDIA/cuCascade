@@ -436,10 +436,10 @@ TEST_CASE("a prefetch's vectored host request carries a NUMA hint on every slice
   // The controlled reactor has no affinity, so dispatch adds no hint of its
   // own: whatever the backend sees was stamped by the cache's prefetch.
   arbitration_fixture fixture;
-  std::array<cudf::io::text::byte_range_info, 2> const ranges{
-    cudf::io::text::byte_range_info{0, static_cast<std::int64_t>(read_size)},
-    cudf::io::text::byte_range_info{static_cast<std::int64_t>(2 * controlled_chunk_bytes),
-                                    static_cast<std::int64_t>(read_size)}};
+  std::array<cucascade::io::byte_range, 2> const ranges{
+    cucascade::io::byte_range{0, static_cast<std::int64_t>(read_size)},
+    cucascade::io::byte_range{static_cast<std::int64_t>(2 * controlled_chunk_bytes),
+                              static_cast<std::int64_t>(read_size)}};
   fixture.datasource->fadvise(ranges, 0);
   REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
   std::array<held_request, 2> fills;
@@ -775,7 +775,7 @@ TEST_CASE("prefetch coverage distinguishes resident extents from successful subm
   SECTION("all requested bytes already resident") { include_b = false; }
   SECTION("resident A and failed B") { fail_b = true; }
   auto ds = fixture.open_version("controlled://resident-coverage", "v1");
-  std::vector<cudf::io::text::byte_range_info> ranges{
+  std::vector<cucascade::io::byte_range> ranges{
     {0, static_cast<std::int64_t>(wider_a ? 2 * read_size : read_size)}};
   if (include_b) { ranges.emplace_back(controlled_chunk_bytes, read_size); }
   ds->fadvise(ranges, 0);
@@ -815,9 +815,9 @@ TEST_CASE("a prefetch beaten to a chunk by a demand read completes uncovered",
   if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
   arbitration_fixture fixture;
   bool const device_read = GENERATE(false, true);
-  std::array<cudf::io::text::byte_range_info, 2> const ranges{
-    cudf::io::text::byte_range_info{0, read_size},
-    cudf::io::text::byte_range_info{static_cast<std::int64_t>(controlled_chunk_bytes), read_size}};
+  std::array<cucascade::io::byte_range, 2> const ranges{
+    cucascade::io::byte_range{0, read_size},
+    cucascade::io::byte_range{static_cast<std::int64_t>(controlled_chunk_bytes), read_size}};
   fixture.datasource->fadvise(ranges, 0);
   REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
 

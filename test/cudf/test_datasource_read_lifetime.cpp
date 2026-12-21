@@ -19,7 +19,11 @@
 #include "io/cache/controlled_reactor.hpp"
 
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/io/byte_range.hpp>
+#include <cucascade/io/datasource.hpp>
 #include <cucascade/io/io_errors.hpp>
+
+#include <cudf/io/text/byte_range_info.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
@@ -31,6 +35,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -41,12 +46,14 @@ using namespace cucascade::test;
 
 constexpr std::size_t read_size = 4096;
 
-/// Reads through one datasource, each held by the test until it fails or completes it.
+/// Reads through one datasource, each held by the test until it fails or completes it.  The
+/// reads go through the cudf adapter (@c cudf_datasource) over the cuCascade datasource @ref core.
 struct held_reads {
   held_reads()
     : context(std::make_shared<controlled_ioctx>()),
-      source(std::make_unique<cucascade::io::datasource>(
+      core(std::make_shared<cucascade::io::datasource>(
         context, held_object("held.bin", "\"one\"", 2 * read_size))),
+      source(std::make_unique<cucascade::io::cudf_datasource>(core)),
       destination(2 * read_size, stream)
   {
     context->start();
@@ -86,7 +93,8 @@ struct held_reads {
   }
 
   std::shared_ptr<controlled_ioctx> context;
-  std::unique_ptr<cucascade::io::datasource> source;
+  std::shared_ptr<cucascade::io::datasource> core;
+  std::unique_ptr<cucascade::io::cudf_datasource> source;
   rmm::cuda_stream stream;
   rmm::device_buffer destination;
   held_request first;
@@ -190,4 +198,45 @@ TEST_CASE("dropping a host read that owns its buffer waits for the read",
 
   reads.first.complete(0x5a);
   CHECK(dropper.wait_for(2s) == std::future_status::ready);
+}
+
+TEST_CASE("dropping a cuCascade datasource read's future waits for the read",
+          "[datasource][gpu_execution]")
+{
+  held_reads reads;
+  std::vector<std::uint8_t> bytes(read_size);
+  auto read = reads.core->host_read_async(0, read_size, bytes.data());
+  reads.hold(reads.first);
+
+  auto dropper = started([read = std::move(read)]() mutable { read = {}; });
+  cancel_on_exit const cancel{reads};
+  CHECK(dropper.wait_for(100ms) == std::future_status::timeout);
+
+  reads.first.complete(0x5a);
+  CHECK(dropper.wait_for(2s) == std::future_status::ready);
+}
+
+TEST_CASE("the cudf adapter forwards to the datasource it shares", "[datasource]")
+{
+  held_reads reads;
+  CHECK(&reads.source->source() == reads.core.get());
+  CHECK(reads.source->shared_source() == reads.core);
+  CHECK(reads.source->size() == reads.core->size());
+  CHECK(reads.source->size() == 2 * read_size);
+  CHECK(reads.source->supports_device_read() == reads.core->supports_device_read());
+  CHECK(reads.source->is_device_read_preferred(read_size) ==
+        reads.core->is_device_read_preferred(read_size));
+  CHECK_THROWS_AS(cucascade::io::cudf_datasource{nullptr}, std::invalid_argument);
+}
+
+TEST_CASE("to_byte_ranges converts cudf byte ranges", "[datasource]")
+{
+  std::vector<cudf::io::text::byte_range_info> const cudf_ranges{{0, 10}, {4096, 1 << 20}, {7, 0}};
+  auto const ranges = cucascade::io::to_byte_ranges(cudf_ranges);
+  REQUIRE(ranges.size() == cudf_ranges.size());
+  for (std::size_t i = 0; i < ranges.size(); ++i) {
+    CHECK(ranges[i].offset() == cudf_ranges[i].offset());
+    CHECK(ranges[i].size() == cudf_ranges[i].size());
+  }
+  CHECK(cucascade::io::to_byte_ranges({}).empty());
 }

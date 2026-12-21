@@ -133,7 +133,7 @@ cuCascade/
 │   ├── cuda/                    # CUDA stream/event wrappers, batched device copies
 │   ├── utils/                   # atomics, overloaded, cleanup and error helpers
 │   ├── cudf/                    # cudf-coupled layer: GPU/host representations, built-in converters,
-│   │                            # bandwidth profiler, cudf datasource bridge
+│   │                            # bandwidth profiler, cudf_datasource adapter
 │   ├── io/                      # I/O layer: io_uring, REST/S3 contexts, prefetching cache
 │   ├── exec/                    # Thread pool, semi-futures, admission control (part of the I/O layer)
 │   ├── log/                     # Logging macros

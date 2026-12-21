@@ -46,9 +46,9 @@ cuCascade is built as layered libraries. At the bottom, `cucascade_topology_disc
 
 Optional layers (built by default; disable with the options below) build on the core:
 
-- **cuDF Layer** (`include/cucascade/cudf/`, `src/cudf/`; library `cucascade_cudf`, option `CUCASCADE_BUILD_CUDF`): cuDF-backed GPU and host representations, the built-in GPU/host/disk converters, the bandwidth profiler, and (when `CUCASCADE_BUILD_IO` is on) the `cudf::io::datasource` bridge to the I/O layer.
+- **cuDF Layer** (`include/cucascade/cudf/`, `src/cudf/`; library `cucascade_cudf`, option `CUCASCADE_BUILD_CUDF`): cuDF-backed GPU and host representations, the built-in GPU/host/disk converters, the bandwidth profiler, and (when `CUCASCADE_BUILD_IO` is on) `cucascade::io::cudf_datasource`, the `cudf::io::datasource` adapter over the I/O layer's `cucascade::io::datasource`.
 
-- **I/O and Execution Layer** (`include/cucascade/io/`, `include/cucascade/exec/`, `src/io/`, `src/exec/`; library `cucascade_io`, option `CUCASCADE_BUILD_IO`): Async I/O contexts (`ioctx`: io_uring for local files, REST/S3 for object stores; S3-over-RDMA is planned) selected per path by `io_context_registry`, a prefetching cache, and the thread pool, futures and admission control they run on. The `cudf::io::datasource` built on these lives in the cuDF layer. See the [REST transport design](io/rest-transport.md) and the I/O headers.
+- **I/O and Execution Layer** (`include/cucascade/io/`, `include/cucascade/exec/`, `src/io/`, `src/exec/`; library `cucascade_io`, option `CUCASCADE_BUILD_IO`): Async I/O contexts (`ioctx`: io_uring for local files, REST/S3 for object stores; S3-over-RDMA is planned) selected per path by `io_context_registry`, a prefetching cache, and the thread pool, futures and admission control they run on. `cucascade::io::datasource` (`io/datasource.hpp`) is the cudf-free per-reader handle over one object (fadvise/prefetch, vectored host/device reads, read routes); its `cudf::io::datasource` adapter (`cudf_datasource`) lives in the cuDF layer. See the [REST transport design](io/rest-transport.md) and the I/O headers.
 
 ## Related Resources
 

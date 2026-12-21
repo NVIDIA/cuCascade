@@ -457,8 +457,8 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     cucascade_cudf_objects PROPERTIES CXX_EXTENSIONS OFF
                                       POSITION_INDEPENDENT_CODE ON)
 
-  # The datasource bridge (src/cudf/datasource.cpp) compiles against the io
-  # core's headers, which need the io usage requirements (concurrentqueue
+  # The cudf_datasource adapter (src/cudf/datasource.cpp) compiles against the
+  # io core's headers, which need the io usage requirements (concurrentqueue
   # include dir, uring types, ...).
   if(CUCASCADE_BUILD_IO)
     target_link_libraries(cucascade_cudf_objects PUBLIC cucascade_io_objects)
@@ -562,7 +562,7 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
       target_link_libraries(cucascade_cudf_static PUBLIC cudf::cudf
                                                          cucascade_static)
       if(CUCASCADE_BUILD_IO)
-        # The datasource bridge references io-core symbols.
+        # The cudf_datasource adapter references io-core symbols.
         target_link_libraries(cucascade_cudf_static PUBLIC cucascade_io_static)
       endif()
       target_compile_features(cucascade_cudf_static PUBLIC cxx_std_20)
@@ -644,7 +644,7 @@ if(CUCASCADE_BUILD_SHARED_LIBS)
       target_link_libraries(cucascade_cudf_shared PUBLIC cudf::cudf
                                                          cucascade_shared)
       if(CUCASCADE_BUILD_IO)
-        # The datasource bridge references io-core symbols.
+        # The cudf_datasource adapter references io-core symbols.
         target_link_libraries(cucascade_cudf_shared PUBLIC cucascade_io_shared)
       endif()
       target_compile_features(cucascade_cudf_shared PUBLIC cxx_std_20)

@@ -16,6 +16,7 @@
  */
 
 #include <cucascade/io/config.hpp>
+#include <cucascade/io/datasource.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/uring/uring_reactor.hpp>
 

@@ -25,7 +25,8 @@
 //   io_context – the native cucascade::io ioctx.  host reads go through the
 //                vector-I/O primitive (host_read_ranges_async_io); device reads
 //                through device_read_async.
-//   cudf       – the cucascade::io::datasource (a cudf::io::datasource) whose
+//   cudf       – a cucascade::io::cudf_datasource (the cudf::io::datasource
+//                adapter over cucascade::io::datasource) whose
 //                host_read_async / device_read_async are issued per range.
 // All async operations are collected first and synchronized at the end.
 
@@ -124,14 +125,14 @@ static std::vector<std::string> expand_paths(std::string const& spec)
 
 static void usage(char const* prog)
 {
-  std::cerr << "usage: " << prog
-            << " <path|glob> <io_context|cudf> <host|device> <num_rows> [n_threads]\n"
-            << "  path|glob  – parquet file path, or shell glob (e.g. 'dir/*.parquet')\n"
-            << "  io_context – native cucascade::io ioctx (host=vector-io, device=device_read)\n"
-            << "  cudf       – cucascade::io::datasource per-range host_read/device_read_async\n"
-            << "  host|device– destination tier the ranges are read into\n"
-            << "  num_rows   – rows to read (0 = all)\n"
-            << "  n_threads  – reader threads and uring reactors per GPU (default 2)\n";
+  std::cerr
+    << "usage: " << prog << " <path|glob> <io_context|cudf> <host|device> <num_rows> [n_threads]\n"
+    << "  path|glob  – parquet file path, or shell glob (e.g. 'dir/*.parquet')\n"
+    << "  io_context – native cucascade::io ioctx (host=vector-io, device=device_read)\n"
+    << "  cudf       – cucascade::io::cudf_datasource per-range host_read/device_read_async\n"
+    << "  host|device– destination tier the ranges are read into\n"
+    << "  num_rows   – rows to read (0 = all)\n"
+    << "  n_threads  – reader threads and uring reactors per GPU (default 2)\n";
 }
 
 // One coalesced column-chunk byte range in a specific file.
@@ -320,7 +321,7 @@ int main(int argc, char** argv)
   // shared read-only across worker threads (no cache is wired, so per-scan
   // datasource state is inert).
   std::vector<std::shared_ptr<cucascade::io::io_object>> io_objects;
-  std::vector<std::unique_ptr<cucascade::io::datasource>> datasources;
+  std::vector<std::unique_ptr<cucascade::io::cudf_datasource>> datasources;
   if (backend == Backend::io_context) {
     io_objects.reserve(paths.size());
     for (auto const& path : paths)
@@ -328,7 +329,8 @@ int main(int argc, char** argv)
   } else {
     datasources.reserve(paths.size());
     for (auto const& path : paths)
-      datasources.push_back(cucascade::io::open_datasource(io_ctx, path));
+      datasources.push_back(std::make_unique<cucascade::io::cudf_datasource>(
+        cucascade::io::open_datasource(io_ctx, path)));
   }
 
   // Per-range destination buffers (untimed).  host → pinned; device → rmm.

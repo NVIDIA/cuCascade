@@ -332,7 +332,8 @@ int main(int argc, char** argv)
     std::vector<std::unique_ptr<cudf::io::datasource>> sources;
     sources.reserve(paths.size());
     for (auto const& path : paths) {
-      sources.push_back(cucascade::io::open_datasource(io_ctx, path));
+      sources.push_back(std::make_unique<cucascade::io::cudf_datasource>(
+        cucascade::io::open_datasource(io_ctx, path)));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
 

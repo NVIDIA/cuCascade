@@ -31,9 +31,9 @@
 #include "launched_read.hpp"
 #include "utils/test_memory_resources.hpp"
 
-#include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/config.hpp>
+#include <cucascade/io/datasource.hpp>
 #include <cucascade/io/datasource_factory.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
@@ -361,11 +361,11 @@ TEST_CASE("a prefetch of adjacent chunks is fetched with segment-sized GETs",
     fusion_fixture fixture(server);
     auto source = fixture.open();
     // [100 KiB, 300 KiB) and [9 MiB + 100 KiB, 10 MiB): two partly filled chunks far apart.
-    std::array<cudf::io::text::byte_range_info, 2> ranges{
-      cudf::io::text::byte_range_info{static_cast<std::int64_t>(100 * KiB),
-                                      static_cast<std::int64_t>(200 * KiB)},
-      cudf::io::text::byte_range_info{static_cast<std::int64_t>(9 * MiB + 100 * KiB),
-                                      static_cast<std::int64_t>(MiB - 100 * KiB)}};
+    std::array<cucascade::io::byte_range, 2> ranges{
+      cucascade::io::byte_range{static_cast<std::int64_t>(100 * KiB),
+                                static_cast<std::int64_t>(200 * KiB)},
+      cucascade::io::byte_range{static_cast<std::int64_t>(9 * MiB + 100 * KiB),
+                                static_cast<std::int64_t>(MiB - 100 * KiB)}};
     source->fadvise(ranges, 0);
     REQUIRE(source->prepare_prefetch(false) == cucascade::io::prepare_result::prepared);
     auto const before = server.get_count();

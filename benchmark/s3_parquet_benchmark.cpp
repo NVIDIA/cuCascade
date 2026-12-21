@@ -373,7 +373,8 @@ int main(int argc, char** argv)
     std::vector<std::unique_ptr<cudf::io::datasource>> v;
     v.reserve(keys.size());
     for (auto const& key : keys) {
-      v.push_back(cucascade::io::open_datasource(io_ctx, "s3://" + bucket + "/" + key));
+      v.push_back(std::make_unique<cucascade::io::cudf_datasource>(
+        cucascade::io::open_datasource(io_ctx, "s3://" + bucket + "/" + key)));
     }
     return v;
   };
