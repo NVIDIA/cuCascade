@@ -200,6 +200,8 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     cudf/test_release_table_stream.cpp
     cudf/test_row_range_copy_kernels.cu
     cudf/test_row_range_fit.cpp
+    cudf/row_range_test_utils.cpp
+    cudf/test_row_range_readers.cpp
     cudf/test_row_range_reader_gpu.cpp
     cudf/test_row_range_reader_host.cpp
     cudf/test_row_range_reader_disk.cpp
