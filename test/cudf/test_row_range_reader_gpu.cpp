@@ -75,6 +75,34 @@ TEST_CASE("read_rows_gpu reads a sliced source table", "[row_range_reader_gpu]")
   }
 }
 
+TEST_CASE("read_rows_gpu combines STRING parent and offsets child slices", "[row_range_reader_gpu]")
+{
+  host_column str;
+  str.type         = cudf::type_id::STRING;
+  str.wide_offsets = GENERATE(false, true);
+  str.offsets      = {0, 1, 3, 6};
+  str.data         = {'a', 'b', 'c', 'd', 'e', 'f'};
+  CAPTURE(str.wide_offsets);
+
+  // Skip eight empty strings via the offsets child and one more via the parent.
+  // Eight keeps even an erroneous byte displacement aligned for either offset width.
+  auto padded = str;
+  padded.offsets.insert(padded.offsets.begin(), 9, 0);
+  std::shared_ptr<cudf::table> owner = make_table({padded}, 12);
+  const auto col                     = owner->view().column(0);
+  const auto child                   = cudf::slice(col.child(0), {8, 13}, shared_stream()).front();
+  REQUIRE(child.offset() == 8);
+  const cudf::column_view view{col.type(), 3, col.head(), nullptr, 0, 1, {child}};
+  test_source src{
+    3,
+    {str},
+    std::make_unique<gpu_table_representation>(
+      cudf::table_view{{view}}, owner, owner->alloc_size(), gpu_space(), shared_stream())};
+  const auto slots  = make_slots(src, {0}, 0, 2);
+  const auto result = read_rows(src, {0}, slots, 0, 2);
+  check_read(src, {0}, slots, result, 0, 2);
+}
+
 TEST_CASE("read_rows_gpu refuses LIST columns before writing", "[row_range_reader_gpu]")
 {
   std::vector<std::unique_ptr<cudf::column>> cols;

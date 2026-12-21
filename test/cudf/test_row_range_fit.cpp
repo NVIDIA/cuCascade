@@ -39,9 +39,9 @@ using cucascade::detail::validate_request;
 
 namespace {
 
-// fit_rows and validate_request never dereference a slot pointer; they only test it for nullptr.
-int dummy_storage   = 0;
-void* const present = &dummy_storage;
+// Validation checks alignment up to INT64 offsets. Neither helper dereferences these slots.
+alignas(8) std::byte dummy_storage[8]{};
+void* const present = dummy_storage;
 
 constexpr std::int32_t int32_id  = static_cast<std::int32_t>(cudf::type_id::INT32);
 constexpr std::int32_t int64_id  = static_cast<std::int32_t>(cudf::type_id::INT64);
@@ -541,6 +541,22 @@ TEST_CASE("validate_request", "[row_range_fit]")
   SECTION("STRING without an offsets slot")
   {
     dst[1].offsets = {};
+    CHECK_THROWS_AS(validate_request(request, dst, types, 100), std::invalid_argument);
+  }
+  SECTION("null masks require four-byte alignment")
+  {
+    dst[0].null_mask = {dummy_storage + 2, 4};
+    CHECK_THROWS_AS(validate_request(request, dst, types, 100), std::invalid_argument);
+    dst[0].null_mask.data = dummy_storage + 4;
+    CHECK_NOTHROW(validate_request(request, dst, types, 100));
+  }
+  SECTION("STRING offsets require alignment to their destination width")
+  {
+    dst[1].offsets.data = dummy_storage + 2;
+    CHECK_THROWS_AS(validate_request(request, dst, types, 100), std::invalid_argument);
+    dst[1].offsets.data = dummy_storage + 4;
+    CHECK_NOTHROW(validate_request(request, dst, types, 100));
+    dst[1].offset_width = 8;
     CHECK_THROWS_AS(validate_request(request, dst, types, 100), std::invalid_argument);
   }
   SECTION("STRING with a bad offset_width")

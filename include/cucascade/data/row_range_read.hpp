@@ -144,12 +144,13 @@ struct column_destination {
   /// memory::column_metadata::type_id. Must equal the source column's type id, else the reader
   /// throws std::invalid_argument (rule 5).
   int32_t type_id{0};
-  /// Fixed-width values, or STRING chars.
+  /// Fixed-width values, or STRING chars. A null STRING chars pointer requires zero capacity.
   device_buffer_slot data;
-  /// Validity bitmask of 32-bit words. Absent means the source range must be all-valid; a source
-  /// with null_count > 0 then makes the reader throw row_range_unsupported_error (rule 4).
+  /// Validity bitmask of 32-bit words, aligned to 4 bytes. If absent, a source with
+  /// null_count > 0 makes the reader throw row_range_unsupported_error (rule 4).
   device_buffer_slot null_mask;
-  /// STRING offsets; absent for fixed-width columns. `k + 1` rebased offsets are written (rule 3).
+  /// STRING offsets, aligned to `offset_width` bytes. The reader writes `k + 1` rebased offsets
+  /// (rule 3). Absent for fixed-width columns.
   device_buffer_slot offsets;
   /// Width in bytes of one destination offset: 4 (INT32) or 8 (INT64). The reader converts when
   /// the source offsets have a different width. With 4, a read whose rebased offsets would pass

@@ -226,6 +226,14 @@ void check_requests(Tier tier)
     slots[0].dst.type_id = static_cast<std::int32_t>(cudf::type_id::INT64);
     REQUIRE_THROWS_AS(read_rows(src, columns, slots, 0, 10), std::invalid_argument);
   }
+  SECTION("a missing STRING chars buffer with positive capacity is rejected before any write")
+  {
+    slots[1].dst.data.data = nullptr;
+    REQUIRE(slots[1].dst.data.capacity_bytes > 0);
+    REQUIRE_THROWS_AS(read_rows(src, columns, slots, 0, 10), std::invalid_argument);
+    check_slot(src.columns[col_int32], slots[0], 0, 0);
+    check_slot(src.columns[col_string], slots[1], 0, 0);
+  }
 }
 
 void check_empty_types(Tier tier)

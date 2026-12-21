@@ -95,9 +95,10 @@ string_offsets locate_string_offsets(const cudf::column_view& col, std::size_t r
   const cudf::strings_column_view strings{col};
   const auto offsets = strings.offsets();
   result.width       = static_cast<std::uint8_t>(cudf::size_of(offsets.type()));
-  // data<>() applies the child's own offset; the parent's offset() is in rows of the parent.
-  result.device =
-    offsets.data<std::uint8_t>() + static_cast<std::size_t>(col.offset()) * result.width;
+  // Both slice offsets count elements. Convert their sum to bytes only once.
+  const auto first =
+    static_cast<std::size_t>(offsets.offset()) + static_cast<std::size_t>(col.offset());
+  result.device = offsets.head<std::uint8_t>() + first * result.width;
   return result;
 }
 

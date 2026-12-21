@@ -188,13 +188,25 @@ void validate_request(const row_range_request& request,
                                   std::to_string(dst[i].type_id) + " != source type id " +
                                   std::to_string(source_type_ids[i]));
     }
+    if (dst[i].null_mask.data != nullptr &&
+        reinterpret_cast<std::uintptr_t>(dst[i].null_mask.data) % alignof(std::uint32_t) != 0) {
+      throw std::invalid_argument(column + ": destination null mask must be 4-byte aligned");
+    }
     if (type == cudf::type_id::STRING) {
+      if (dst[i].data.data == nullptr && dst[i].data.capacity_bytes != 0) {
+        throw std::invalid_argument(column +
+                                    ": STRING destination has capacity but no chars buffer");
+      }
       if (dst[i].offsets.data == nullptr) {
         throw std::invalid_argument(column + ": STRING destination has no offsets slot");
       }
       if (dst[i].offset_width != 4 && dst[i].offset_width != 8) {
         throw std::invalid_argument(column + ": STRING destination offset_width " +
                                     std::to_string(dst[i].offset_width) + " is not 4 or 8");
+      }
+      if (reinterpret_cast<std::uintptr_t>(dst[i].offsets.data) % dst[i].offset_width != 0) {
+        throw std::invalid_argument(column + ": STRING destination offsets must be aligned to " +
+                                    std::to_string(dst[i].offset_width) + " bytes");
       }
     } else if (dst[i].data.data == nullptr && request.max_rows > 0) {
       throw std::invalid_argument(column + ": fixed-width destination has no data slot");
