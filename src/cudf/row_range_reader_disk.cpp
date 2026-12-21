@@ -87,6 +87,7 @@ struct host_offsets {
   std::vector<std::byte> bytes;  ///< The offsets read so far, `width` bytes each
   std::uint8_t width{4};         ///< 4 (INT32) or 8 (INT64)
   std::size_t file_offset{0};    ///< File offset of the offset of row_begin
+  std::size_t chars_size{0};     ///< Recorded chars buffer size, or zero if absent
   /// False for a column without an offsets child. Such a column holds no chars (all its rows are
   /// null), so every source offset is 0 and nothing is read from the file.
   bool in_file{false};
@@ -122,6 +123,11 @@ struct host_offsets {
       const auto current = at(i);
       if (current < previous) { fail_layout(column, "STRING offsets are not ascending"); }
       previous = current;
+    }
+    // The last offset bounds every nonempty span in the probe. Check it before fitting so a
+    // corrupt row cannot look like a request to retry with a larger destination.
+    if (previous > at(0) && static_cast<std::size_t>(previous) > chars_size) {
+      fail_layout(column, "STRING chars buffer is shorter than the requested rows");
     }
   }
 };
@@ -397,6 +403,7 @@ row_range_result read_rows_disk(const idata_representation& source,
         fail_layout(i, "STRING offsets buffer is shorter than the requested rows");
       }
       host.file_offset = child.data_offset + first;
+      host.chars_size  = meta.has_data ? meta.data_size : 0;
       fit[i].offset_at = [&host, row_begin = request.row_begin](std::size_t row) {
         return host.at(row - row_begin);
       };
@@ -430,9 +437,6 @@ row_range_result read_rows_disk(const idata_representation& source,
         const std::int64_t begin = offsets[i].at(0);
         const std::int64_t end   = offsets[i].at(k);
         chars                    = static_cast<std::size_t>(end - begin);
-        if (chars > 0 && (!meta.has_data || static_cast<std::size_t>(end) > meta.data_size)) {
-          fail_layout(i, "STRING chars buffer is shorter than the requested rows");
-        }
       }
       check_offsets_fit(dst[i], chars, i);
       result.data_bytes_written[i] = chars;

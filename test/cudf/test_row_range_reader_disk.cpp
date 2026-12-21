@@ -1616,6 +1616,42 @@ TEST_CASE("disk row-range reader refuses decreasing interior STRING offsets befo
   }
 }
 
+TEST_CASE("disk row-range reader distinguishes a short STRING source from a full destination",
+          "[row_range_reader_disk]")
+{
+  const bool wide_source = GENERATE(false, true);
+  CAPTURE(wide_source);
+  host_column str;
+  str.type         = cudf::type_id::STRING;
+  str.wide_offsets = wide_source;
+  str.offsets      = {0, 65};
+  str.data.resize(65, 'x');
+  const auto src     = make_source_from({str}, 1);
+  const auto backend = make_recording_backend();
+  std::vector<slot> slots;
+  slots.push_back(make_slot(str, {.data_bytes = 64, .offsets_bytes = 2 * sizeof(std::int32_t)}));
+
+  // A valid 65-byte row can be retried with a larger destination.
+  const auto result = read_rows(src, {0}, slots, 0, 1, backend);
+  check_read(src, {0}, slots, result, 0, 0);
+
+  // The same offsets cannot describe a row in a missing or one-byte chars buffer.
+  const bool missing = GENERATE(false, true);
+  CAPTURE(missing);
+  const auto changed = with_changed_layout(src, [&](auto& layout) {
+    if (missing) {
+      layout.at(0).has_data = false;
+    } else {
+      layout.at(0).data_size = 1;
+    }
+  });
+  REQUIRE_THROWS_WITH(read_rows(changed, {0}, slots, 0, 1, backend),
+                      Catch::Matchers::ContainsSubstring("STRING chars buffer is shorter"));
+  shared_stream().sync();
+  REQUIRE(backend->device_requests() == 0);
+  check_slot(str, slots.front(), 0, 0, 0, 0);
+}
+
 TEST_CASE("disk row-range reader reads only the STRING offsets it needs", "[row_range_reader_disk]")
 {
   constexpr std::size_t num_rows         = 20000;
