@@ -76,16 +76,43 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   static constexpr std::size_t no_reservation_uuid = 0;
 
   struct chunked_reserved_area : public reserved_arena {
+    friend class fixed_size_host_memory_resource;
+
+   private:
+    /// Passkey restricting unarmed @c chunked_reserved_area construction to
+    /// @c fixed_size_host_memory_resource.
+    struct unarmed_tag {
+      explicit unarmed_tag() = default;
+    };
+
+   public:
     explicit chunked_reserved_area(fixed_size_host_memory_resource& mr,
                                    std::size_t bytes,
-                                   std::unique_ptr<event_notifier> notify_on_exit)
+                                   std::unique_ptr<event_notifier> notify_on_exit) noexcept
       : reserved_arena(static_cast<int64_t>(bytes), std::move(notify_on_exit)),
         _mr(&mr),
         _uuid(create_uid())
     {
     }
 
-    ~chunked_reserved_area() noexcept { _mr->release_reservation(this); }
+    /**
+     * @brief Constructs an unarmed @c chunked_reserved_area with a unique identifier, zero size,
+     * and no owning resource.
+     *
+     * Allows @c fixed_size_host_memory_resource::reserve() and
+     * @c fixed_size_host_memory_resource::reserve_upto() to allocate the arena and register its
+     * identifier in @c _active_reservations before charging accounting counters. Destroying an
+     * unarmed arena does not call @c fixed_size_host_memory_resource::release_reservation().
+     */
+    explicit chunked_reserved_area(unarmed_tag) noexcept
+      : reserved_arena(0, nullptr), _mr(nullptr), _uuid(create_uid())
+    {
+    }
+
+    ~chunked_reserved_area() noexcept
+    {
+      if (_mr != nullptr) { _mr->release_reservation(this); }
+    }
 
     std::size_t uuid() const noexcept { return _uuid; }
 
@@ -97,7 +124,30 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
     void shrink_to_fit() final { _mr->shrink_reservation_to_fit(*this); }
 
    private:
-    static std::size_t create_uid()
+    /**
+     * @brief Binds an unarmed @c chunked_reserved_area to @p mr after registration and
+     * reservation accounting have been committed.
+     *
+     * Sets the reported reservation size to @p bytes, transfers @p notify_on_exit to the base
+     * @c reserved_arena, and records @p mr so destruction calls
+     * @c fixed_size_host_memory_resource::release_reservation().
+     *
+     * @param mr The @c fixed_size_host_memory_resource that admitted and registered the
+     *        reservation.
+     * @param bytes The number of reserved bytes committed in @p mr.
+     * @param notify_on_exit The @c event_notifier to post when this @c chunked_reserved_area is
+     *        destroyed, or null.
+     */
+    void arm(fixed_size_host_memory_resource& mr,
+             std::size_t bytes,
+             std::unique_ptr<event_notifier> notify_on_exit) noexcept
+    {
+      set_size(static_cast<int64_t>(bytes));
+      set_notifier(std::move(notify_on_exit));
+      _mr = &mr;
+    }
+
+    static std::size_t create_uid() noexcept
     {
       static std::atomic<std::size_t> uid_counter{0};
       return uid_counter.fetch_add(1) + 1;
@@ -449,12 +499,6 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   /// Add one upstream allocation of @c _block_size * @c _pool_size bytes to the free list.
   /// The room for it was made by reserve_for_pools().
   void add_pool(void* large_allocation) noexcept;
-
-  /**
-   * @brief registers reservation with the memory resource
-   * @param res reserved bytes that is registered with the memory resource
-   */
-  void register_reservation(chunked_reserved_area* res);
 
   /**
    * @brief release reservation and returns the unused bytes to back to the memory resource

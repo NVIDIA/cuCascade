@@ -251,22 +251,38 @@ std::unique_ptr<reserved_arena> fixed_size_host_memory_resource::reserve(
       "cuCascade::memory::fixed_size_host_memory_resource: reservation size " +
       std::to_string(bytes) + " exceeds memory limit " + std::to_string(_memory_limit));
   }
-  if (do_reserve(bytes, _memory_limit)) {
-    auto host_slot = std::make_unique<chunked_reserved_area>(*this, bytes, std::move(on_release));
-    this->register_reservation(host_slot.get());
-    return host_slot;
+  auto const current = _allocated_bytes.load();
+  if (_memory_limit < current || (_memory_limit - current) < bytes) { return nullptr; }
+
+  // Allocate and register before charging so std::bad_alloc leaves accounting untouched and
+  // ~chunked_reserved_area() never runs release_reservation() for an unregistered arena.
+  auto host_slot = std::make_unique<chunked_reserved_area>(chunked_reserved_area::unarmed_tag{});
+  {
+    std::scoped_lock lock(_mutex);
+    auto const result = _active_reservations.try_emplace(host_slot->uuid(), host_slot.get());
+    assert(result.second && "insertion failed");
+    if (!do_reserve(bytes, _memory_limit)) {
+      _active_reservations.erase(result.first);
+      return nullptr;
+    }
+    host_slot->arm(*this, bytes, std::move(on_release));
   }
-  return nullptr;
+  return host_slot;
 }
 
 std::unique_ptr<reserved_arena> fixed_size_host_memory_resource::reserve_upto(
   std::size_t bytes, std::unique_ptr<event_notifier> on_release)
 {
-  bytes               = rmm::align_up(bytes, _block_size);
-  auto reserved_bytes = do_reserve_upto(bytes, _memory_limit);
-  auto host_slot =
-    std::make_unique<chunked_reserved_area>(*this, reserved_bytes, std::move(on_release));
-  this->register_reservation(host_slot.get());
+  bytes          = rmm::align_up(bytes, _block_size);
+  auto host_slot = std::make_unique<chunked_reserved_area>(chunked_reserved_area::unarmed_tag{});
+  {
+    std::scoped_lock lock(_mutex);
+    [[maybe_unused]] auto const result =
+      _active_reservations.try_emplace(host_slot->uuid(), host_slot.get());
+    assert(result.second && "insertion failed");
+    auto const reserved_bytes = do_reserve_upto(bytes, _memory_limit);
+    host_slot->arm(*this, reserved_bytes, std::move(on_release));
+  }
   return host_slot;
 }
 
@@ -418,13 +434,6 @@ void fixed_size_host_memory_resource::add_pool(void* large_allocation) noexcept
     void* block = static_cast<char*>(large_allocation) + (i * _block_size);
     _free_blocks.push_back(block);
   }
-}
-
-void fixed_size_host_memory_resource::register_reservation(chunked_reserved_area* res)
-{
-  std::lock_guard lock(_mutex);
-  [[maybe_unused]] auto r = _active_reservations.try_emplace(res->uuid(), res);
-  assert(r.second && "insertion failed");
 }
 
 void fixed_size_host_memory_resource::release_reservation(chunked_reserved_area* arena)

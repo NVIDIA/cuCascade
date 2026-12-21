@@ -499,19 +499,25 @@ void impl_type::restore_reservation(::cuda::stream_ref stream,
 std::unique_ptr<reserved_arena> impl_type::reserve(std::size_t bytes,
                                                    std::unique_ptr<event_notifier> release_notifer)
 {
-  if (do_reserve(bytes, _memory_limit)) {
-    _number_of_allocations.fetch_add(1);
-    return std::make_unique<device_reserved_arena>(*this, bytes, std::move(release_notifer));
-  }
-  return nullptr;
+  auto const current = _total_allocated_bytes.load();
+  if (_memory_limit < current || (_memory_limit - current) < bytes) { return nullptr; }
+
+  // Allocate before charging so std::bad_alloc leaves all accounting counters untouched.
+  auto arena = std::make_unique<device_reserved_arena>(device_reserved_arena::unarmed_tag{});
+  if (!do_reserve(bytes, _memory_limit)) { return nullptr; }
+  arena->arm(*this, bytes, std::move(release_notifer));
+  _number_of_allocations.fetch_add(1);
+  return arena;
 }
 
 std::unique_ptr<reserved_arena> impl_type::reserve_upto(
   std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
 {
-  auto reserved_size = do_reserve_upto(bytes, _memory_limit);
+  auto arena = std::make_unique<device_reserved_arena>(device_reserved_arena::unarmed_tag{});
+  auto const reserved_size = do_reserve_upto(bytes, _memory_limit);
+  arena->arm(*this, reserved_size, std::move(release_notifer));
   _number_of_allocations.fetch_add(1);
-  return std::make_unique<device_reserved_arena>(*this, reserved_size, std::move(release_notifer));
+  return arena;
 }
 
 bool impl_type::grow_reservation_by(device_reserved_arena& arena, std::size_t bytes)
