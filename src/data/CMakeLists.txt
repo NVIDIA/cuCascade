@@ -19,4 +19,5 @@ target_sources(
   cucascade_objects
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/disk_data_representation.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/data_batch.cpp
-          ${CMAKE_CURRENT_SOURCE_DIR}/representation_converter.cpp)
+          ${CMAKE_CURRENT_SOURCE_DIR}/representation_converter.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/row_range_read.cpp)
