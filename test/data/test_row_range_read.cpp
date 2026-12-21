@@ -513,7 +513,9 @@ TEST_CASE("read_rows_into records the reader event of a GPU read that throws", "
   void* device_buffer{};
   REQUIRE(cudaMalloc(&device_buffer, buffer_bytes) == cudaSuccess);
   cucascade::cuda::cuda_event copies_done;
-  // Declared after the stream: its destructor releases the gate and drains the stream.
+  auto batch =
+    data_batch::make(1, std::make_unique<fake_row_range_representation>(memory::Tier::GPU));
+  // On an early exit the gate must drain the stream before the batch waits for its reader event.
   cucascade::test::stream_gate gate{raw_stream};
 
   row_range_reader_registry registry;
@@ -532,8 +534,6 @@ TEST_CASE("read_rows_into records the reader event of a GPU read that throws", "
       throw std::out_of_range("fake reader failure after enqueueing work");
     });
 
-  auto batch =
-    data_batch::make(1, std::make_unique<fake_row_range_representation>(memory::Tier::GPU));
   std::vector<std::size_t> columns{0};
   std::vector<column_destination> dst(1);
 
@@ -555,6 +555,7 @@ TEST_CASE("read_rows_into records the reader event of a GPU read that throws", "
   REQUIRE_FALSE(batch->try_to_mutable().has_value());
 
   gate.release();
+  REQUIRE_FALSE(gate.timed_out());
   {
     // to_mutable() waits for the reader event, so the enqueued work has run when it returns.
     auto write_lock = batch->to_mutable();
@@ -626,6 +627,7 @@ TEST_CASE("read_rows_into records the reader event of a HOST read", "[row_range_
   REQUIRE_FALSE(batch->try_to_mutable().has_value());
 
   gate.release();
+  REQUIRE_FALSE(gate.timed_out());
   {
     // to_mutable() waits for the reader event, so the enqueued work has run when it returns.
     auto write_lock = batch->to_mutable();
@@ -699,6 +701,7 @@ TEST_CASE("read_rows_into records no reader event for a read that did not reach 
   REQUIRE(batch->try_to_mutable().has_value());
 
   gate.release();
+  REQUIRE_FALSE(gate.timed_out());
   REQUIRE(cudaStreamSynchronize(raw_stream) == cudaSuccess);
 }
 
