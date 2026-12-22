@@ -18,7 +18,7 @@
 #include "driver_stream.hpp"
 
 #include <cucascade/error.hpp>
-#include <cucascade/memory/detail/pinned_host_pool_memory_resource_impl.hpp>
+#include <cucascade/memory/detail/private_stream.hpp>
 
 #include <rmm/error.hpp>
 
@@ -40,6 +40,15 @@ namespace detail {
 
 namespace {
 
+/**
+ * @brief Looks up a CUDA 12.0+ driver entry point by symbol name via the CUDA runtime.
+ *
+ * @tparam Function Function-pointer type matching the requested CUDA driver symbol.
+ * @param component Component prefix used in diagnostic messages on lookup failure.
+ * @param name Null-terminated CUDA driver symbol name (for example, @c "cuCtxPushCurrent").
+ * @return Resolved driver entry point cast to @p Function.
+ * @throw cucascade::cuda_error if the entry-point query fails or the symbol is unavailable.
+ */
 template <typename Function>
 [[nodiscard]] Function driver_function(std::string_view component, char const* name)
 {
@@ -59,11 +68,20 @@ template <typename Function>
 
 std::atomic<driver_api const*> api_for_testing{nullptr};
 
-/// @c pinned_host_pool_memory_resource::private_stream and
-/// @c pinned_host_slab_resource::private_stream initialize the real table during construction, so
-/// `noexcept` deleters and @c context_scope never trigger first-time lookup unless a test
-/// substituted its own table.
-[[nodiscard]] driver_api const& driver(std::string_view component = "pinned_host_pool")
+/**
+ * @brief Returns the active CUDA driver entry-point table (test substitute if installed, otherwise
+ * the lazily initialized real table).
+ *
+ * @c detail::private_stream (constructed by @c pinned_host_pool_memory_resource and @c
+ * pinned_host_slab_resource) initializes the real table during construction, so @c noexcept
+ * deleters and @c context_scope never trigger first-time lookup unless a test substituted its own
+ * table.
+ *
+ * @param component Component prefix used in diagnostic messages if first-time lookup fails.
+ * @return Active @c driver_api table.
+ * @throw cucascade::cuda_error if first-time driver entry-point lookup fails.
+ */
+[[nodiscard]] driver_api const& driver(std::string_view component = "driver_stream")
 {
   if (auto const* substitute = api_for_testing.load(std::memory_order_acquire);
       substitute != nullptr) {
@@ -72,17 +90,36 @@ std::atomic<driver_api const*> api_for_testing{nullptr};
   return loaded_driver_api(component);
 }
 
+/**
+ * @brief Pair of CUDA driver error name and description strings populated by @c
+ * lookup_error_strings.
+ */
 struct driver_error_strings {
-  char const* name{};
-  char const* description{};
+  char const* name{};  ///< Symbolic CUDA driver error name (e.g., @c "CUDA_ERROR_INVALID_VALUE")
+  char const* description{};  ///< Human-readable CUDA driver error description
 };
 
+/**
+ * @brief Resolves the symbolic name and description for a CUDA driver @p status.
+ *
+ * @param status CUDA driver status code to look up.
+ * @param[out] out Output struct populated with error name and description on success.
+ * @return @c true if both @c cuGetErrorName and @c cuGetErrorString succeeded.
+ */
 [[nodiscard]] bool lookup_error_strings(CUresult status, driver_error_strings& out) noexcept
 {
   return driver().get_error_name(status, &out.name) == CUDA_SUCCESS &&
          driver().get_error_string(status, &out.description) == CUDA_SUCCESS;
 }
 
+/**
+ * @brief Retains one reference to the primary CUDA context of @p device.
+ *
+ * @param device Visible CUDA device id.
+ * @param component Component prefix used in diagnostic messages if lookup or retention fails.
+ * @return RAII @c primary_context_handle owning the retained primary context.
+ * @throw cucascade::cuda_error if device lookup or primary-context retention fails.
+ */
 [[nodiscard]] primary_context_handle retain_primary_context(int device, std::string_view component)
 {
   auto const& api = driver(component);
@@ -99,6 +136,16 @@ struct driver_error_strings {
   return primary_context_handle{context, primary_context_deleter{handle}};
 }
 
+/**
+ * @brief Creates one non-blocking CUDA stream inside @p context without altering the calling
+ * thread's active context.
+ *
+ * @param context Retained primary CUDA context in which to create the stream.
+ * @param device CUDA device id associated with @p context (for diagnostic messages).
+ * @param component Component prefix used in diagnostic messages on failure.
+ * @return RAII @c stream_handle owning the created non-blocking stream.
+ * @throw cucascade::cuda_error if context switching, stream creation, or context restoration fails.
+ */
 [[nodiscard]] stream_handle make_private_stream(CUcontext context,
                                                 int device,
                                                 std::string_view component)
@@ -177,10 +224,14 @@ void throw_cuda_error(std::string_view component, CUresult status, std::string_v
 
 void throw_allocation_failure(std::string_view component,
                               cudaError_t status,
-                              std::string_view context)
+                              std::string_view allocation_kind,
+                              std::size_t bytes)
 {
   (void)cudaGetLastError();
-  auto const message = failure_message(component, context, describe(status));
+  auto const message =
+    failure_message(component,
+                    std::string{allocation_kind} + " of " + std::to_string(bytes) + " bytes",
+                    describe(status));
   if (status == cudaErrorMemoryAllocation) { throw rmm::out_of_memory{message}; }
   throw rmm::bad_alloc{message};
 }

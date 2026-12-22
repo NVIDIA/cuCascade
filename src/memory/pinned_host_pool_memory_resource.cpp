@@ -397,8 +397,7 @@ void* pinned_host_pool_memory_resource_impl::allocate_reserved(::cuda::stream_re
   if (auto const status = cudaMallocFromPoolAsync(&ptr, bytes, _pool.get(), stream.get());
       status != cudaSuccess) {
     release_bytes(bytes);
-    throw_allocation_failure(
-      pool_component, status, "allocation of " + std::to_string(bytes) + " bytes");
+    throw_allocation_failure(pool_component, status, "allocation", bytes);
   }
   assert(reinterpret_cast<std::uintptr_t>(ptr) % pinned_host_pool_memory_resource::pool_alignment ==
          0);
@@ -443,8 +442,7 @@ void* pinned_host_pool_memory_resource_impl::allocate_sync(std::size_t bytes, st
   if (auto const status = cudaStreamSynchronize(_private_stream.get()); status != cudaSuccess) {
     // Best-effort rollback: release the counter only if the free is enqueued and completes.
     if (free_on_private_stream(ptr, bytes) != cudaSuccess) { (void)cudaGetLastError(); }
-    throw_allocation_failure(
-      pool_component, status, "allocation of " + std::to_string(bytes) + " bytes");
+    throw_allocation_failure(pool_component, status, "allocation", bytes);
   }
   if (auto const status = scope.restore(); status != CUDA_SUCCESS) {
     // Re-enter the private stream's context for best-effort rollback so a runtime free cannot

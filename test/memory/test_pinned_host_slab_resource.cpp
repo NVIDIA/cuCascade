@@ -25,9 +25,11 @@
 #include "test_gpu_kernels.cuh"
 #include "utils/allocation_counter.hpp"
 #include "utils/child_test_runner.hpp"
+#include "utils/detached_task.hpp"
 #include "utils/hardware_requirements.hpp"
 
 #include <cucascade/error.hpp>
+#include <cucascade/memory/detail/private_stream.hpp>
 #include <cucascade/memory/pinned_host_pool_memory_resource.hpp>
 #include <cucascade/utils/cleanup_utils.hpp>
 
@@ -39,12 +41,14 @@
 #include <cudaTypedefs.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -57,7 +61,7 @@
 #include <utility>
 #include <vector>
 
-#if !defined(CUCASCADE_MIN_LOG_LEVEL) || CUCASCADE_MIN_LOG_LEVEL <= 1
+#if !defined(CUCASCADE_MIN_LOG_LEVEL) || CUCASCADE_MIN_LOG_LEVEL <= 4
 #include "log/log_test_utils.hpp"
 
 #include <cucascade/log/logging.hpp>
@@ -80,19 +84,26 @@ struct wait_timeout_error : std::runtime_error {
 };
 
 template <typename Predicate>
-void wait_until(Predicate&& done, char const* what, int yielding_polls = 64)
+[[nodiscard]] bool wait_until_noexcept(Predicate&& done, int yielding_polls = 64) noexcept
 {
   auto const deadline = std::chrono::steady_clock::now() + wait_timeout;
   for (int poll = 0; !done();) {
-    if (std::chrono::steady_clock::now() > deadline) {
-      throw wait_timeout_error{std::string{what} + " timed out"};
-    }
+    if (std::chrono::steady_clock::now() > deadline) { return false; }
     if (poll < yielding_polls) {
       ++poll;
       std::this_thread::yield();
     } else {
       std::this_thread::sleep_for(std::chrono::microseconds{50});
     }
+  }
+  return true;
+}
+
+template <typename Predicate>
+void wait_until(Predicate&& done, char const* what, int yielding_polls = 64)
+{
+  if (!wait_until_noexcept(std::forward<Predicate>(done), yielding_polls)) {
+    throw wait_timeout_error{std::string{what} + " timed out"};
   }
 }
 
@@ -746,14 +757,39 @@ TEST_CASE(
   "Slab handle copies compare equal and unused teardown leaves contextless threads untouched",
   "[pinned_host_slab]")
 {
+  static_assert(std::is_nothrow_copy_constructible_v<pinned_host_slab_resource>);
+  static_assert(std::is_nothrow_copy_assignable_v<pinned_host_slab_resource>);
+  static_assert(std::is_nothrow_move_constructible_v<pinned_host_slab_resource>);
+  static_assert(std::is_nothrow_move_assignable_v<pinned_host_slab_resource>);
+
   pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
 
   pinned_host_slab_resource slab_a{pool, 4096, {.blocks_per_chunk = 8}};
-  pinned_host_slab_resource const slab_a_copy = slab_a;
+  pinned_host_slab_resource slab_a_copy = slab_a;
   pinned_host_slab_resource const slab_b{pool, 8192, {.blocks_per_chunk = 8}};
 
   CHECK(slab_a == slab_a_copy);
   CHECK(slab_a != slab_b);
+
+  // Move-constructing transfers identity cleanly; moved-from handles can be destroyed or
+  // reassigned without issue.
+  pinned_host_slab_resource moved_from_a = std::move(slab_a);
+  CHECK(moved_from_a == slab_a_copy);
+  CHECK(moved_from_a != slab_b);
+  {
+    pinned_host_slab_resource transient_copy = slab_a_copy;
+    pinned_host_slab_resource sink_move      = std::move(transient_copy);
+    CHECK(sink_move == moved_from_a);
+  }  // `transient_copy` is destroyed in its moved-from state here.
+
+  slab_a = slab_b;
+  CHECK(slab_a == slab_b);
+  CHECK(slab_a != moved_from_a);
+  slab_a_copy = std::move(moved_from_a);
+  CHECK(slab_a_copy != slab_b);
+  auto reassigned_alloc = slab_a.allocate_blocks(8192);
+  CHECK(reassigned_alloc.size() == 1);
+  CHECK(reassigned_alloc.block_size() == 8192);
 
   std::exception_ptr failure;
   bool context_remained_null = false;
@@ -781,6 +817,9 @@ TEST_CASE("block_handle and allocation RAII lifecycle, spans, moves, and pool li
           "[pinned_host_slab]")
 {
   static_assert(std::is_trivially_copyable_v<pinned_host_slab_resource::block_handle>);
+  static_assert(std::is_nothrow_default_constructible_v<pinned_host_slab_resource::allocation>);
+  static_assert(std::is_nothrow_move_constructible_v<pinned_host_slab_resource::allocation>);
+  static_assert(std::is_nothrow_move_assignable_v<pinned_host_slab_resource::allocation>);
 
   pinned_host_slab_resource::block_handle const default_handle{};
   CHECK(default_handle.data() == nullptr);
@@ -1790,3 +1829,483 @@ TEST_CASE("Concurrent multi-threaded slab allocation, return_blocks, and counter
   CHECK(slab.total_blocks() > 0);
   CHECK(slab.peak_allocated_blocks() >= 1);
 }
+
+TEST_CASE(
+  "Concurrent return_blocks and waiting allocators proceed while chunk growth runs unlocked",
+  "[pinned_host_slab]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_SLAB_UNLOCKED_GROWTH_CHILD")) { return; }
+
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+  pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4, .block_alignment = 4096}};
+
+  // Fill chunk 0 completely and detach its 4 handles so the next allocation must grow chunk 1.
+  auto seed    = slab.allocate_blocks(4 * 4096);
+  auto handles = seed.release_blocks();
+  REQUIRE(handles.size() == 4);
+  REQUIRE(slab.total_blocks() == 4);
+  REQUIRE(slab.free_blocks() == 0);
+  std::array<bool, 4> handle_returned{false, false, false, false};
+  auto const return_remaining_handles = cucascade::utils::on_scope_exit([&]() noexcept {
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+      if (!handle_returned[i]) { slab.return_blocks(std::span{&handles[i], 1}); }
+    }
+  });
+
+  static std::atomic<bool> pause_armed{false};
+  static std::atomic<bool> grower_paused{false};
+  static std::atomic<bool> release_grower{false};
+  static std::atomic<bool> hook_timed_out{false};
+  static std::atomic<int> growth_pushes{0};
+  static PFN_cuCtxPushCurrent_v4000 real_push = nullptr;
+  static PFN_cuCtxPopCurrent_v4000 real_pop   = nullptr;
+  pause_armed.store(true, std::memory_order_relaxed);
+  grower_paused.store(false, std::memory_order_relaxed);
+  release_grower.store(false, std::memory_order_relaxed);
+  hook_timed_out.store(false, std::memory_order_relaxed);
+  growth_pushes.store(0, std::memory_order_relaxed);
+
+  auto table                 = driver_fault_tracker::make_counting_table();
+  real_push                  = table.push_current_context;
+  real_pop                   = table.pop_current_context;
+  table.push_current_context = [](CUcontext ctx) noexcept -> CUresult {
+    auto const st = real_push(ctx);
+    if (st == CUDA_SUCCESS && pause_armed.exchange(false, std::memory_order_acq_rel)) {
+      growth_pushes.fetch_add(1, std::memory_order_acq_rel);
+      grower_paused.store(true, std::memory_order_release);
+      if (!wait_until_noexcept(
+            []() noexcept { return release_grower.load(std::memory_order_acquire); })) {
+        hook_timed_out.store(true, std::memory_order_release);
+        CUcontext popped{};
+        (void)real_pop(&popped);
+        return CUDA_ERROR_OPERATING_SYSTEM;
+      }
+    } else if (st == CUDA_SUCCESS) {
+      growth_pushes.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return st;
+  };
+
+  scoped_driver_api const driver_guard{table};
+  std::future<pinned_host_slab_resource::allocation> grower;
+  std::future<void> returner;
+  std::future<pinned_host_slab_resource::allocation> small_waiter;
+  auto const unblock_all = cucascade::utils::on_scope_exit([&]() noexcept {
+    pause_armed.store(false, std::memory_order_release);
+    release_grower.store(true, std::memory_order_release);
+    if (grower.valid()) { (void)cucascade::test::becomes_ready(grower); }
+    if (returner.valid()) { (void)cucascade::test::becomes_ready(returner); }
+    if (small_waiter.valid()) { (void)cucascade::test::becomes_ready(small_waiter); }
+  });
+
+  grower =
+    cucascade::test::run_detached([slab]() mutable { return slab.allocate_blocks(4 * 4096); });
+
+  wait_until([&] { return grower_paused.load(std::memory_order_acquire); },
+             "waiting for grower to enter chunk growth");
+
+  // 1. While `grower` is paused inside chunk growth, `return_blocks` and counter getters must
+  //    complete without waiting for chunk growth to finish.
+  auto const returned_h0 = handles[0];
+  handle_returned[0]     = true;
+  returner               = cucascade::test::run_detached([slab, returned_h0]() mutable {
+    (void)slab.free_blocks();
+    (void)slab.total_blocks();
+    (void)slab.allocated_blocks();
+    (void)slab.peak_allocated_blocks();
+    slab.return_blocks(std::span{&returned_h0, 1});
+  });
+
+  bool const returner_ready = cucascade::test::becomes_ready(returner);
+  if (!returner_ready) {
+    release_grower.store(true, std::memory_order_release);
+    (void)cucascade::test::becomes_ready(grower);
+    FAIL("return_blocks / counter getters blocked behind in-flight chunk growth");
+  }
+  returner.get();
+
+  // Re-consume that returned block while `grower` is still paused so chunk 0 is full again.
+  auto reclaimed_one = slab.allocate_blocks(4096);
+  CHECK(reclaimed_one.size() == 1);
+  CHECK(slab.free_blocks() == 0);
+  CHECK(growth_pushes.load(std::memory_order_acquire) == 1);
+
+  // 2. A second thread requesting 1 block while chunk 0 is full and `grower` owns single-flight
+  //    growth stays blocked rather than launching a second chunk growth, and wakes as soon as
+  //    another block is returned — still before `grower` finishes.
+  small_waiter =
+    cucascade::test::run_detached([slab]() mutable { return slab.allocate_blocks(4096); });
+
+  CHECK(cucascade::test::stays_blocked(small_waiter));
+  CHECK(growth_pushes.load(std::memory_order_acquire) == 1);
+
+  handle_returned[1] = true;
+  slab.return_blocks(std::span{&handles[1], 1});
+  REQUIRE(cucascade::test::becomes_ready(small_waiter));
+  CHECK_FALSE(release_grower.load(std::memory_order_acquire));
+  CHECK(growth_pushes.load(std::memory_order_acquire) == 1);
+  auto waiter_alloc = small_waiter.get();
+  CHECK(waiter_alloc.size() == 1);
+
+  // Now release `grower` and verify both allocations and all remaining returns settle cleanly.
+  release_grower.store(true, std::memory_order_release);
+  REQUIRE(cucascade::test::becomes_ready(grower));
+  auto grown_alloc = grower.get();
+  CHECK_FALSE(hook_timed_out.load(std::memory_order_acquire));
+  CHECK(grown_alloc.size() == 4);
+  CHECK(slab.total_blocks() == 8);
+
+  reclaimed_one      = {};
+  waiter_alloc       = {};
+  grown_alloc        = {};
+  handle_returned[2] = true;
+  handle_returned[3] = true;
+  slab.return_blocks(std::span{handles.data() + 2, 2});
+  CHECK(slab.allocated_blocks() == 0);
+  CHECK(slab.free_blocks() == 8);
+}
+
+TEST_CASE(
+  "Unlocked mid-call multi-chunk OOM does not inflate peak_allocated_blocks via concurrent "
+  "allocation",
+  "[pinned_host_slab]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_SLAB_UNLOCKED_OOM_PEAK_CHILD")) {
+    return;
+  }
+
+  // Tight pool allows 1 chunk (20224 raw bytes) while passing pre-lock check for up to 9 blocks
+  // (36864 / 4096 = 9), so chunk 1 growth fails with rmm::out_of_memory.
+  constexpr std::size_t tight_pool_cap = 36864;
+  pinned_host_pool_memory_resource pool{test_numa_node, tight_pool_cap};
+  pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 4, .block_alignment = 4096}};
+
+  // Seed chunk 0 with 1 allocated block and 3 free blocks (completed peak == 1).
+  auto held_one    = slab.allocate_blocks(4096);
+  auto held_handle = held_one.release_blocks();
+  REQUIRE(held_handle.size() == 1);
+  REQUIRE(slab.total_blocks() == 4);
+  REQUIRE(slab.free_blocks() == 3);
+  REQUIRE(slab.allocated_blocks() == 1);
+  REQUIRE(slab.peak_allocated_blocks() == 1);
+  bool held_returned              = false;
+  auto const return_held_on_error = cucascade::utils::on_scope_exit([&]() noexcept {
+    if (!held_returned) { slab.return_blocks(held_handle); }
+  });
+
+  static std::atomic<bool> pause_chunk1{false};
+  static std::atomic<bool> paused_in_chunk1{false};
+  static std::atomic<bool> resume_chunk1{false};
+  static std::atomic<bool> hook_timed_out{false};
+  static PFN_cuCtxPushCurrent_v4000 real_push = nullptr;
+  static PFN_cuCtxPopCurrent_v4000 real_pop   = nullptr;
+  pause_chunk1.store(true, std::memory_order_relaxed);
+  paused_in_chunk1.store(false, std::memory_order_relaxed);
+  resume_chunk1.store(false, std::memory_order_relaxed);
+  hook_timed_out.store(false, std::memory_order_relaxed);
+
+  auto table                 = driver_fault_tracker::make_counting_table();
+  real_push                  = table.push_current_context;
+  real_pop                   = table.pop_current_context;
+  table.push_current_context = [](CUcontext ctx) noexcept -> CUresult {
+    auto const st = real_push(ctx);
+    if (st == CUDA_SUCCESS && pause_chunk1.exchange(false, std::memory_order_acq_rel)) {
+      paused_in_chunk1.store(true, std::memory_order_release);
+      if (!wait_until_noexcept(
+            []() noexcept { return resume_chunk1.load(std::memory_order_acquire); })) {
+        hook_timed_out.store(true, std::memory_order_release);
+        CUcontext popped{};
+        (void)real_pop(&popped);
+        return CUDA_ERROR_OPERATING_SYSTEM;
+      }
+    }
+    return st;
+  };
+
+  std::atomic<bool> doomed_saw_oom{false};
+  std::exception_ptr unexpected_error;
+  scoped_driver_api const driver_guard{table};
+  // Declared before `unblock` so stack unwinding on an exception releases the latch before
+  // `doomed_grower`'s destructor joins, and joins before `driver_guard` tears down `table`.
+  std::jthread doomed_grower;
+  auto const unblock = cucascade::utils::on_scope_exit([&]() noexcept {
+    pause_chunk1.store(false, std::memory_order_release);
+    resume_chunk1.store(true, std::memory_order_release);
+  });
+
+  // Request 7 blocks: pops the 3 free blocks from chunk 0, then unlocks _mutex to grow chunk 1.
+  doomed_grower = std::jthread{[&] {
+    try {
+      (void)slab.allocate_blocks(7 * 4096);
+    } catch (rmm::out_of_memory const&) {
+      doomed_saw_oom.store(true, std::memory_order_release);
+    } catch (...) {
+      unexpected_error = std::current_exception();
+    }
+  }};
+
+  wait_until([&] { return paused_in_chunk1.load(std::memory_order_acquire); },
+             "waiting for doomed_grower to enter chunk 1 growth");
+
+  // Return `held_handle` (1 block) and complete a 1-block allocation while `doomed_grower` holds 3
+  // tentative uncompleted blocks. Completed simultaneous ownership never exceeds 1 block!
+  held_returned = true;
+  slab.return_blocks(held_handle);
+  {
+    auto concurrent_one = slab.allocate_blocks(4096);
+    REQUIRE(concurrent_one.size() == 1);
+  }
+
+  resume_chunk1.store(true, std::memory_order_release);
+  doomed_grower.join();
+  if (unexpected_error) { std::rethrow_exception(unexpected_error); }
+
+  CHECK_FALSE(hook_timed_out.load(std::memory_order_acquire));
+  CHECK(doomed_saw_oom.load(std::memory_order_acquire));
+  CHECK(slab.total_blocks() == 4);
+  CHECK(slab.free_blocks() == 4);
+  CHECK(slab.allocated_blocks() == 0);
+  CHECK(slab.peak_allocated_blocks() == 1);
+}
+
+#ifdef NDEBUG
+TEST_CASE(
+  "Release return_blocks rejects invalid and duplicate handles without allocating and logs "
+  "outside _mutex",
+  "[pinned_host_slab]")
+{
+  if (run_in_child_without_gpu_pool("CUCASCADE_PINNED_HOST_SLAB_RELEASE_RETURN_GUARD_CHILD")) {
+    return;
+  }
+
+  pinned_host_pool_memory_resource pool{test_numa_node, pool_limit};
+  pinned_host_slab_resource slab{pool, 4096, {.blocks_per_chunk = 8, .block_alignment = 4096}};
+
+#if !defined(CUCASCADE_MIN_LOG_LEVEL) || CUCASCADE_MIN_LOG_LEVEL <= 4
+  auto error_records = std::make_shared<std::atomic<std::size_t>>(0);
+  auto sink = cucascade::log::make_sink([slab, error_records](cucascade::log::record const& rec) {
+    // Re-entering slab getters inside write() verifies logging occurs after releasing _mutex.
+    (void)slab.total_blocks();
+    (void)slab.allocated_blocks();
+    if (rec.lvl == cucascade::log::level::error &&
+        rec.message.find("pinned_host_slab") != std::string::npos) {
+      error_records->fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  cucascade::test::scoped_sink const installed{sink, cucascade::log::level::error};
+#endif
+
+  // 1. Double return into a non-full chunk (2 blocks out; block 0 returned twice while block 1
+  //    stays live) must reject the duplicate without aliasing future allocations or dropping
+  //    block 1's later return.
+  auto two         = slab.allocate_blocks(2 * 4096);
+  auto two_handles = two.release_blocks();
+  REQUIRE(two_handles.size() == 2);
+  slab.return_blocks(std::span{&two_handles[0], 1});
+  REQUIRE(slab.allocated_blocks() == 1);
+  REQUIRE(slab.free_blocks() == 7);
+
+  slab.return_blocks(std::span{&two_handles[0], 1});  // duplicate return into non-full chunk
+  REQUIRE(slab.allocated_blocks() == 1);
+  REQUIRE(slab.free_blocks() == 7);
+
+  {
+    auto rest = slab.allocate_blocks(7 * 4096);
+    REQUIRE(rest.size() == 7);
+    std::set<std::byte*> distinct_ptrs{two_handles[1].data()};
+    for (auto const& h : rest.blocks()) {
+      distinct_ptrs.insert(h.data());
+    }
+    CHECK(distinct_ptrs.size() == 8);
+  }
+  slab.return_blocks(std::span{&two_handles[1], 1});
+  REQUIRE(slab.allocated_blocks() == 0);
+  REQUIRE(slab.free_blocks() == 8);
+
+  // 1b. Stale handle returned AFTER the block has been returned and reallocated to a new owner
+  //     (which the LIFO free list favors) must be rejected without releasing the live owner's
+  //     block, allocating on the heap, or allowing aliasing with subsequent allocations.
+  {
+    auto first        = slab.allocate_blocks(4096);
+    auto first_handle = first.release_blocks();
+    REQUIRE(first_handle.size() == 1);
+    auto const stale_handle = first_handle[0];
+    slab.return_blocks(first_handle);
+    REQUIRE(slab.allocated_blocks() == 0);
+
+    auto live_owner = slab.allocate_blocks(4096);
+    REQUIRE(live_owner.size() == 1);
+    REQUIRE(live_owner.blocks()[0].data() == stale_handle.data());
+    std::memset(live_owner[0].data(), 0x5A, live_owner.block_size());
+
+    std::size_t stale_allocs = 0;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(1);
+      slab.return_blocks(std::span{&stale_handle, 1});
+      stale_allocs = counter.count();
+    }
+    CHECK(stale_allocs == 0);
+    CHECK(slab.allocated_blocks() == 1);
+    CHECK(slab.free_blocks() == 7);
+
+    // Every remaining free block must be distinct from the live owner's block.
+    auto others = slab.allocate_blocks(7 * 4096);
+    REQUIRE(others.size() == 7);
+    std::set<std::byte*> distinct_ptrs{live_owner.blocks()[0].data()};
+    for (auto const& h : others.blocks()) {
+      distinct_ptrs.insert(h.data());
+      std::memset(h.data(), 0xA5, slab.block_size());
+    }
+    CHECK(distinct_ptrs.size() == 8);
+    CHECK(live_owner[0][0] == std::byte{0x5A});
+    CHECK(live_owner[0][4095] == std::byte{0x5A});
+  }
+  REQUIRE(slab.allocated_blocks() == 0);
+  REQUIRE(slab.free_blocks() == 8);
+
+  // 1c. Duplicate copy of the same live handle within a single return_blocks span accepts the
+  //     first copy and rejects the second without allocating.
+  {
+    auto single = slab.allocate_blocks(4096);
+    auto h      = single.release_blocks();
+    REQUIRE(h.size() == 1);
+    std::array<pinned_host_slab_resource::block_handle, 2> const dup_pair{h[0], h[0]};
+    std::size_t dup_pair_allocs = 0;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(1);
+      slab.return_blocks(dup_pair);
+      dup_pair_allocs = counter.count();
+    }
+    CHECK(dup_pair_allocs == 0);
+    CHECK(slab.allocated_blocks() == 0);
+    CHECK(slab.free_blocks() == 8);
+  }
+
+  // 2. Double return into an already-full chunk, default-constructed null handle, and foreign
+  //    handles (both same-slot foreign pointer and out-of-range slot index) are rejected with
+  //    zero heap allocations even while emitting error diagnostics.
+  pinned_host_slab_resource foreign_slab{
+    pool, 4096, {.blocks_per_chunk = 2, .block_alignment = 4096}};
+  auto foreign_alloc   = foreign_slab.allocate_blocks(4 * 4096);  // slots 0 and 1
+  auto foreign_handles = foreign_alloc.release_blocks();
+  REQUIRE(foreign_handles.size() == 4);
+
+  pinned_host_slab_resource::block_handle const null_handle{};
+  std::size_t diagnostic_allocs = 0;
+  {
+    cucascade::test::scoped_allocation_counter counter;
+    counter.fail_from(1);
+    slab.return_blocks(std::span{&two_handles[0], 1});      // duplicate into full chunk
+    slab.return_blocks(std::span{&null_handle, 1});         // null handle
+    slab.return_blocks(std::span{&foreign_handles[0], 1});  // slot 0, foreign pointer
+    slab.return_blocks(std::span{&foreign_handles[3], 1});  // slot 1 >= slab chunk count (1)
+    diagnostic_allocs = counter.count();
+  }
+  CHECK(diagnostic_allocs == 0);
+  CHECK(slab.allocated_blocks() == 0);
+  CHECK(slab.free_blocks() == 8);
+  CHECK(slab.total_blocks() == 8);
+
+  foreign_slab.return_blocks(foreign_handles);
+  CHECK(foreign_slab.allocated_blocks() == 0);
+  CHECK(foreign_slab.free_blocks() == 4);
+
+  // 2b. Stale handle from a destroyed slab passed to a new slab on the same backing pool that
+  //     reuses the exact same chunk address (and initial block generation) must still be rejected
+  //     by slab identity without releasing the new slab's live block or allocating on the heap.
+  {
+    pinned_host_pool_memory_resource reuse_pool{test_numa_node, pool_limit};
+    pinned_host_slab_resource::block_handle stale_from_destroyed{};
+    {
+      pinned_host_slab_resource slab_a{
+        reuse_pool, 4096, {.blocks_per_chunk = 8, .block_alignment = 4096}};
+      auto alloc_a   = slab_a.allocate_blocks(4096);
+      auto handles_a = alloc_a.release_blocks();
+      REQUIRE(handles_a.size() == 1);
+      stale_from_destroyed = handles_a[0];
+      slab_a.return_blocks(handles_a);
+    }
+    // Wait for slab_a's async chunk deallocation to drain so reuse_pool can hand the same address
+    // back to slab_b.
+    wait_until([&] { return reuse_pool.used_bytes() == 0; },
+               "waiting for destroyed slab chunk free to drain");
+
+    pinned_host_slab_resource slab_b{
+      reuse_pool, 4096, {.blocks_per_chunk = 8, .block_alignment = 4096}};
+    auto live_b = slab_b.allocate_blocks(4096);
+    REQUIRE(live_b.size() == 1);
+    REQUIRE(live_b.blocks()[0].data() == stale_from_destroyed.data());
+    std::memset(live_b[0].data(), 0x3C, live_b.block_size());
+
+    std::size_t cross_slab_allocs = 0;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(1);
+      slab_b.return_blocks(std::span{&stale_from_destroyed, 1});
+      cross_slab_allocs = counter.count();
+    }
+    CHECK(cross_slab_allocs == 0);
+    CHECK(slab_b.allocated_blocks() == 1);
+    CHECK(slab_b.free_blocks() == 7);
+
+    // Every remaining free block in slab_b must be distinct from live_b (no aliasing).
+    auto rest_b = slab_b.allocate_blocks(7 * 4096);
+    REQUIRE(rest_b.size() == 7);
+    std::set<std::byte*> distinct_b{live_b.blocks()[0].data()};
+    for (auto const& h : rest_b.blocks()) {
+      distinct_b.insert(h.data());
+      std::memset(h.data(), 0xC3, slab_b.block_size());
+    }
+    CHECK(distinct_b.size() == 8);
+    CHECK(live_b[0][0] == std::byte{0x3C});
+    CHECK(live_b[0][4095] == std::byte{0x3C});
+  }
+
+  // 3. Large chunk (`blocks_per_chunk > 128`) also rejects duplicate and stale handles at block
+  //    indices >= 128 in O(1) with zero heap allocations.
+  pinned_host_slab_resource wide_slab{
+    pool, 4096, {.blocks_per_chunk = 130, .block_alignment = 4096}};
+  auto wide_alloc   = wide_slab.allocate_blocks(130 * 4096);
+  auto wide_handles = wide_alloc.release_blocks();
+  REQUIRE(wide_handles.size() == 130);
+
+  wide_slab.return_blocks(std::span{&wide_handles[129], 1});
+  REQUIRE(wide_slab.allocated_blocks() == 129);
+  std::size_t wide_diagnostic_allocs = 0;
+  {
+    cucascade::test::scoped_allocation_counter counter;
+    counter.fail_from(1);
+    wide_slab.return_blocks(std::span{&wide_handles[129], 1});  // duplicate at index 129
+    wide_diagnostic_allocs = counter.count();
+  }
+  CHECK(wide_diagnostic_allocs == 0);
+  CHECK(wide_slab.allocated_blocks() == 129);
+  CHECK(wide_slab.free_blocks() == 1);
+
+  {
+    auto one_back = wide_slab.allocate_blocks(4096);
+    REQUIRE(one_back.size() == 1);
+    CHECK(one_back.blocks()[0].data() == wide_handles[129].data());
+    // Stale copy of wide_handles[129] after reallocation must also be rejected.
+    std::size_t wide_stale_allocs = 0;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(1);
+      wide_slab.return_blocks(std::span{&wide_handles[129], 1});
+      wide_stale_allocs = counter.count();
+    }
+    CHECK(wide_stale_allocs == 0);
+    CHECK(wide_slab.allocated_blocks() == 130);
+    CHECK(wide_slab.free_blocks() == 0);
+  }
+  wide_slab.return_blocks(std::span{wide_handles.data(), 129});
+  CHECK(wide_slab.allocated_blocks() == 0);
+  CHECK(wide_slab.free_blocks() == 130);
+
+#if !defined(CUCASCADE_MIN_LOG_LEVEL) || CUCASCADE_MIN_LOG_LEVEL <= 4
+  CHECK(error_records->load(std::memory_order_relaxed) == 10);
+#endif
+}
+#endif

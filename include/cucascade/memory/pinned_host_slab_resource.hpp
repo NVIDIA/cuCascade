@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -74,7 +75,12 @@ struct pinned_host_slab_options {
  * Chunk growth and slab teardown execute on a private non-blocking stream bound to the retained
  * primary context of the lowest device id in @c
  * pinned_host_pool_memory_resource::accessing_devices(), restoring the calling thread's prior CUDA
- * context and current device (including having no active context). Each live chunk reserves
+ * context and current device (including having no active context). Chunk growth runs single-flight
+ * on that private stream while releasing the slab mutex across the backing pool allocation and
+ * stream synchronization, so concurrent @c return_blocks calls, @c allocation destruction, and
+ * block-count queries never stall behind OS page pinning; pre-growing the backing pool via @c
+ * pinned_host_pool_options::initial_pool_bytes additionally avoids first-touch OS page-fault
+ * latency on the growing thread itself. Each live chunk reserves
  *   @c chunk_bytes() + @c block_alignment - @c pinned_host_pool_memory_resource::pool_alignment
  * bytes from the backing pool so the chunk base can be aligned to @c block_alignment; sizing a pool
  * for @c K live chunks requires
@@ -99,12 +105,14 @@ class pinned_host_slab_resource {
    * pinned_host_slab_resource.
    *
    * Default construction yields a null handle (@c data() == @c nullptr) suitable for empty
-   * fixed-sizslots; non-null handles can only be minted by @c pinned_host_slab_resource.
+   * fixed-size slots; non-null handles can only be minted by @c pinned_host_slab_resource.
    * Passing
    *  - a default-constructed handle,
-   *  - a handle belonging to another slab, or
-   *  - a handle whose block has already been returned to @c return_blocks
-   * is undefined behavior.
+   *  - a handle belonging to another @c pinned_host_slab_resource, or
+   *  - a stale handle whose block has already been returned (even if that block was subsequently
+   *    reallocated to a new owner)
+   * violates @c return_blocks preconditions (asserted in debug builds; ignored and logged as an
+   * error in release builds without corrupting the slab or affecting any live owner).
    */
   class block_handle {
    public:
@@ -116,7 +124,7 @@ class pinned_host_slab_resource {
     /**
      * @brief Returns the aligned start address of the block, or @c nullptr if null.
      *
-     * @return Pointer to @c block_size() pinned bytes, or @c nullptr.
+     * @return Aligned start address covering @c block_size() pinned bytes, or @c nullptr if null.
      */
     [[nodiscard]] constexpr std::byte* data() const noexcept { return _data; }
 
@@ -124,10 +132,18 @@ class pinned_host_slab_resource {
     friend class pinned_host_slab_resource;
     friend class impl;
 
-    constexpr block_handle(std::byte* data, std::size_t slot) noexcept : _data{data}, _slot{slot} {}
+    constexpr block_handle(std::byte* data,
+                           std::uint64_t slab_id,
+                           std::size_t slot,
+                           std::uint64_t generation) noexcept
+      : _data{data}, _slab_id{slab_id}, _slot{slot}, _generation{generation}
+    {
+    }
 
     std::byte* _data{nullptr};
+    std::uint64_t _slab_id{0};
     std::size_t _slot{0};
+    std::uint64_t _generation{0};
   };
 
   //===--------------------------------------------------------------------------------------===//
@@ -168,7 +184,7 @@ class pinned_host_slab_resource {
      * no-op.
      *
      * @param other Source allocation to move from.
-     * @return Reference to @c *this.
+     * @return @c *this.
      */
     allocation& operator=(allocation&& other) noexcept;
 
@@ -207,25 +223,26 @@ class pinned_host_slab_resource {
     /**
      * @brief Returns a read-only view of the owned @c block_handle tokens.
      *
-     * @return Contiguous span of @c size() handles.
+     * @return Contiguous view of @c size() handles.
      */
     [[nodiscard]] std::span<block_handle const> blocks() const noexcept { return _blocks; }
 
     /**
-     * @brief Returns the writable byte span for block @p index without bounds checking in release
+     * @brief Returns the writable byte view for block @p index without bounds checking in release
      * builds.
      *
-     * @param index Block index in `[0, size())`; checked with @c assert in debug builds.
-     * @return Span of @c block_size() bytes starting at @c blocks()[index].data().
+     * @param index Zero-based block index in @c [0, size()); checked with @c assert in debug
+     * builds.
+     * @return Writable byte view of @c block_size() bytes starting at @c blocks()[index].data().
      */
     [[nodiscard]] std::span<std::byte> operator[](std::size_t index) const noexcept;
 
     /**
-     * @brief Returns the writable byte span for block @p index with bounds checking.
+     * @brief Returns the writable byte view for block @p index with bounds checking.
      *
-     * @param index Block index in `[0, size())`.
-     * @return Span of @c block_size() bytes starting at @c blocks()[index].data().
-     * @throws std::out_of_range if @p index >= @c size().
+     * @param index Zero-based block index in @c [0, size()).
+     * @return Writable byte view of @c block_size() bytes starting at @c blocks()[index].data().
+     * @throw std::out_of_range if @p index >= @c size().
      */
     [[nodiscard]] std::span<std::byte> at(std::size_t index) const;
 
@@ -235,7 +252,7 @@ class pinned_host_slab_resource {
      *
      * Leaves this @c allocation empty while retaining its slab reference and @c block_size().
      *
-     * @return Vector of detached block handles.
+     * @return Detached @c block_handle tokens previously owned by this @c allocation.
      */
     [[nodiscard]] std::vector<block_handle> release_blocks() noexcept;
 
@@ -258,15 +275,15 @@ class pinned_host_slab_resource {
    * of the lowest device id in @c pool.accessing_devices() and creates the slab's private
    * non-blocking stream without altering the calling thread's current device or context.
    *
-   * @param pool Backing pinned host pool from which chunks are allocated.
+   * @param pool Backing @c pinned_host_pool_memory_resource from which chunks are allocated.
    * @param block_size Fixed byte size of every block; must be a positive multiple of @p
    * options.block_alignment.
    * @param options Chunk block count and block alignment settings.
-   * @throws cucascade::logic_error if @p options.block_alignment is not a power of two >= @c
+   * @throw cucascade::logic_error if @p options.block_alignment is not a power of two >= @c
    * pinned_host_pool_memory_resource::pool_alignment, @p block_size is 0 or not a multiple of @p
    * options.block_alignment, or @p options.blocks_per_chunk is 0 or overflows @c std::size_t when
    * multiplied by @p block_size.
-   * @throws cucascade::cuda_error if driver entry-point lookup, primary-context retention, context
+   * @throw cucascade::cuda_error if driver entry-point lookup, primary-context retention, context
    * switching, or private-stream creation fails.
    */
   explicit pinned_host_slab_resource(pinned_host_pool_memory_resource pool,
@@ -275,22 +292,23 @@ class pinned_host_slab_resource {
 
   /**
    * @brief Allocates @c ceil(total_bytes / block_size()) blocks, growing chunks from the backing
-   * pool as needed.
+   * @c pinned_host_pool_memory_resource as needed.
    *
    * Draws free blocks from the lowest-indexed non-full chunk first so higher-indexed chunks drain
-   * toward idle. @c allocate_blocks(0) returns an empty @c allocation retaining this slab without
-   * locking, allocating on the heap, or touching CUDA. If chunk growth fails partway through a
-   * multi-chunk request, blocks already popped during the call are returned to the slab before
-   * propagating the exception; chunks committed earlier in the same call remain free in the slab
-   * while @c allocated_blocks() and @c peak_allocated_blocks() stay unchanged.
+   * toward idle. Calling @c allocate_blocks(0) returns an empty @c allocation retaining this slab
+   * without locking, allocating on the heap, or touching CUDA. If chunk growth fails partway
+   * through a multi-chunk request, blocks already popped during the call are returned to the slab
+   * before propagating the exception; chunks committed earlier in the same call remain free in the
+   * slab while @c allocated_blocks() and @c peak_allocated_blocks() stay unchanged.
    *
    * @param total_bytes Minimum usable byte capacity required across the returned blocks.
    * @return RAII @c allocation owning the allocated blocks.
-   * @throws rmm::out_of_memory if the rounded block byte count exceeds @c pool.max_pool_bytes(), or
-   * the backing pool or host pinned memory is exhausted during chunk growth.
-   * @throws rmm::bad_alloc if another CUDA runtime or driver error (including switching to or
+   * @throw rmm::out_of_memory if the rounded block byte count exceeds @c pool.max_pool_bytes(), or
+   * the backing @c pinned_host_pool_memory_resource or host pinned memory is exhausted during chunk
+   * growth.
+   * @throw rmm::bad_alloc if another CUDA runtime or driver error (including switching to or
    * restoring from the private stream's context) occurs during chunk growth.
-   * @throws std::bad_alloc if host bookkeeping or handle-vector reservation runs out of heap
+   * @throw std::bad_alloc if host bookkeeping or handle-vector reservation runs out of heap
    * memory.
    */
   [[nodiscard]] allocation allocate_blocks(std::size_t total_bytes);
@@ -302,8 +320,12 @@ class pinned_host_slab_resource {
    * An empty span is a lock-free no-op. Handles may be returned in any order and in arbitrary
    * groupings across allocations and chunks. Each detached block must be returned once: because @c
    * block_handle is trivially copyable, returning any copy invalidates all copies of that handle
-   * for further use, and returning a block more than once is undefined behavior (not diagnosed in
-   * any build).
+   * for further use, even if the underlying block is later reallocated to a new owner. Passing a
+   * default-constructed handle, a handle from another @c pinned_host_slab_resource, or a stale /
+   * already-returned handle triggers @c assert in debug builds; in release builds the invalid
+   * handle is skipped in O(1) time without slab heap allocation and reported at @c
+   * log::level::error from a fixed stack buffer after releasing the slab lock (any allocation or
+   * exception inside the installed @c log::sink is confined to that sink).
    *
    * @param blocks Span of handles previously detached from this slab via @c
    * allocation::release_blocks.
@@ -341,17 +363,25 @@ class pinned_host_slab_resource {
   [[nodiscard]] std::size_t total_blocks() const noexcept;
 
   /**
-   * @brief Returns the number of blocks currently held by callers.
+   * @brief Returns the number of blocks currently checked out from live chunks (@c total_blocks()
+   * - @c free_blocks()).
    *
-   * @return Live allocated block count.
+   * Includes blocks owned by callers as well as blocks tentatively reserved by an in-flight
+   * multi-chunk @c allocate_blocks call while growing additional chunks, so a concurrent reader may
+   * momentarily observe a value higher than @c peak_allocated_blocks().
+   *
+   * @return Checked-out block count across live chunks.
    */
   [[nodiscard]] std::size_t allocated_blocks() const noexcept;
 
   /**
-   * @brief Returns the high-water mark of @c allocated_blocks() across all completed @c
+   * @brief Returns the high-water mark of caller-held blocks across all completed @c
    * allocate_blocks calls.
    *
-   * @return Peak simultaneously allocated block count.
+   * Tentative blocks reserved by an @c allocate_blocks call that is still in flight (or rolls back
+   * on failure) do not update this peak.
+   *
+   * @return Peak simultaneously caller-held block count across completed allocations.
    */
   [[nodiscard]] std::size_t peak_allocated_blocks() const noexcept;
 

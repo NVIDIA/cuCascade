@@ -2340,6 +2340,33 @@ TEST_CASE("Steady-state calls, noexcept frees, and destruction do not heap-alloc
   void* const warm = pool->allocate_sync(mib);
   pool->deallocate_sync(warm, mib);
 
+  // If a CUDA allocation fails and formatting the diagnostic string throws `std::bad_alloc`,
+  // the sticky CUDA error must already have been cleared and the byte reservation released.
+  {
+    test_stream bad_stream;
+    REQUIRE(cudaStreamBeginCapture(bad_stream.get(), cudaStreamCaptureModeRelaxed) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(bad_stream.get()) == cudaErrorStreamCaptureUnsupported);
+    (void)cudaGetLastError();
+
+    bool caught_bad_alloc = false;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(1);
+      try {
+        (void)pool->allocate(bad_stream.ref(), mib, pool_alignment);
+      } catch (std::bad_alloc const&) {
+        caught_bad_alloc = true;
+      }
+    }
+    CHECK(caught_bad_alloc);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    CHECK(pool->allocated_bytes() == 0);
+
+    cudaGraph_t abandoned{};
+    (void)cudaStreamEndCapture(bad_stream.get(), &abandoned);
+    (void)cudaGetLastError();
+  }
+
   std::size_t steady_state_allocations{};
   {
     cucascade::test::scoped_allocation_counter counter;
