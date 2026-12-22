@@ -101,126 +101,132 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
 endif()
 
 if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
-  # IO test executable - links the cudf-free cucascade-io datasource layer.
-  add_executable(
-    cucascade_io_tests
-    exec/test_thread_util.cpp
-    io/test_datasource_registry.cpp
-    io/test_dispatch_failure_hook.cpp
-    io/test_io_utils.cpp
-    io/test_object_identity.cpp
-    io/test_semi_future_callback.cpp
-    io/test_null_stream_ptds.cpp
-    io/test_templated_ioctx.cpp
-    io/test_thread_pool_construction.cpp
-    io/test_tiered_queue.cpp
-    io/test_uri_parser.cpp
-    io/cache/test_buffer_pool.cpp
-    io/cache/test_chunk_state.cpp
-    io/cache/test_metadata_store.cpp
-    io/cache/test_stage_machines.cpp
-    io/rest/test_object_store_lister.cpp
-    io/rest/test_rest_cache_identity.cpp
-    io/rest/test_rest_footer_resolve.cpp
-    io/rest/test_rest_https.cpp
-    io/rest/test_rest_pool_parity.cpp
-    io/rest/test_rest_pool_plan.cpp
-    io/rest/test_rest_read_robustness.cpp
-    io/rest/test_rest_validation_tag.cpp
-    io/rest/test_rest_delete.cpp
-    io/rest/test_rest_write.cpp
-    io/rest/test_shared_byte_span.cpp
-    io/rest/test_staging_arena.cpp
-    io/rest/s3/test_loopback_s3_server.cpp
-    io/rest/s3/test_multipart.cpp
-    io/rest/s3/test_sigv4.cpp
-    io/rest/s3/test_sigv4_authorizer.cpp
-    io/rest/s3/test_sigv4_write.cpp
-    io/rest/s3/test_static_credentials.cpp
-    io/rest/s3/test_upload_state.cpp
-    io/rest/net/test_net_dns.cpp
-    io/rest/net/test_net_transport.cpp
-    io/uring/test_uring_readv.cpp
-    io/uring/test_uring_write.cpp
-    # Utils
-    # Replaces the global operator new for the whole test binary
-    utils/allocation_counter.cpp
-    # Main test runner
-    unittest.cpp)
+  # These two binaries test the legacy I/O and the modules it shares with the
+  # drivers together, so they exist only with it.
+  if(CUCASCADE_BUILD_LEGACY_IO)
+    # IO test executable - links the cudf-free cucascade-io datasource layer.
+    add_executable(
+      cucascade_io_tests
+      exec/test_thread_util.cpp
+      io/test_datasource_registry.cpp
+      io/test_dispatch_failure_hook.cpp
+      io/test_io_utils.cpp
+      io/test_object_identity.cpp
+      io/test_semi_future_callback.cpp
+      io/test_null_stream_ptds.cpp
+      io/test_templated_ioctx.cpp
+      io/test_thread_pool_construction.cpp
+      io/test_tiered_queue.cpp
+      io/test_uri_parser.cpp
+      io/cache/test_buffer_pool.cpp
+      io/cache/test_fs_cache_front_end.cpp
+      io/cache/test_chunk_state.cpp
+      io/cache/test_metadata_store.cpp
+      io/cache/test_stage_machines.cpp
+      io/rest/test_object_store_lister.cpp
+      io/rest/test_rest_cache_identity.cpp
+      io/rest/test_rest_footer_resolve.cpp
+      io/rest/test_rest_https.cpp
+      io/rest/test_rest_pool_parity.cpp
+      io/rest/test_rest_pool_plan.cpp
+      io/rest/test_rest_read_robustness.cpp
+      io/rest/test_rest_validation_tag.cpp
+      io/rest/test_rest_delete.cpp
+      io/rest/test_rest_write.cpp
+      io/rest/test_shared_byte_span.cpp
+      io/rest/test_staging_arena.cpp
+      io/rest/s3/test_loopback_s3_server.cpp
+      io/rest/s3/test_multipart.cpp
+      io/rest/s3/test_sigv4.cpp
+      io/rest/s3/test_sigv4_authorizer.cpp
+      io/rest/s3/test_sigv4_write.cpp
+      io/rest/s3/test_static_credentials.cpp
+      io/rest/s3/test_upload_state.cpp
+      io/rest/net/test_net_dns.cpp
+      io/rest/net/test_net_transport.cpp
+      io/uring/test_uring_readv.cpp
+      io/uring/test_uring_write.cpp
+      # Utils
+      # Replaces the global operator new for the whole test binary
+      utils/allocation_counter.cpp
+      # Main test runner
+      unittest.cpp)
 
-  target_sources(
-    cucascade_io_tests
-    PRIVATE io/rest/test_rest_reactor.cpp io/rest/test_rest_ioctx_contracts.cpp
-            io/test_io_request.cpp)
-  # A PTDS-built caller must still get legacy null-stream I/O ordering.
-  set_source_files_properties(
-    io/test_null_stream_ptds.cpp PROPERTIES COMPILE_DEFINITIONS
-                                            CUDA_API_PER_THREAD_DEFAULT_STREAM)
-  # Tests of the io_uring REST transport modules.
-  include(${CMAKE_CURRENT_SOURCE_DIR}/io/tls/tests.cmake)
-  include(${CMAKE_CURRENT_SOURCE_DIR}/io/rest/http/tests.cmake)
-  # Tests of src-private helpers (io/detail/..., the transport modules) include
-  # them from src/.
-  target_include_directories(cucascade_io_tests
-                             PRIVATE ${PROJECT_SOURCE_DIR}/src)
-
-  # The cuFile backend exists only when cufile.h was found
-  # (CUCASCADE_HAS_CUFILE); see src/io/CMakeLists.txt.  It does not depend on
-  # cudf.
-  if(CUCASCADE_CUFILE_INCLUDE_DIR)
     target_sources(
-      cucascade_io_tests PRIVATE io/cufile/test_cufile_api_optional.cpp
-                                 io/cufile/test_cufile_ioctx.cpp)
+      cucascade_io_tests
+      PRIVATE io/rest/test_rest_reactor.cpp
+              io/rest/test_rest_ioctx_contracts.cpp io/test_io_request.cpp)
+    # A PTDS-built caller must still get legacy null-stream I/O ordering.
+    set_source_files_properties(
+      io/test_null_stream_ptds.cpp
+      PROPERTIES COMPILE_DEFINITIONS CUDA_API_PER_THREAD_DEFAULT_STREAM)
+    # Tests of the io_uring REST transport modules.
+    include(${CMAKE_CURRENT_SOURCE_DIR}/io/tls/tests.cmake)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/io/rest/http/tests.cmake)
+    # Tests of src-private helpers (io/detail/..., the transport modules)
+    # include them from src/.
+    target_include_directories(cucascade_io_tests
+                               PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+    # The cuFile backend exists only when cufile.h was found
+    # (CUCASCADE_HAS_CUFILE); see src/io/CMakeLists.txt.  It does not depend on
+    # cudf.
+    if(CUCASCADE_CUFILE_INCLUDE_DIR)
+      target_sources(
+        cucascade_io_tests PRIVATE io/cufile/test_cufile_api_optional.cpp
+                                   io/cufile/test_cufile_ioctx.cpp)
+    endif()
+
+    set_target_properties(cucascade_io_tests
+                          PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+
+    target_include_directories(
+      cucascade_io_tests
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/utils
+              ${Catch2_SOURCE_DIR}/single_include)
+
+    target_link_libraries(
+      cucascade_io_tests PRIVATE cucascade_io Catch2::Catch2
+                                 CUDA::cudart_static)
+
+    add_test(NAME cucascade_io_tests COMMAND cucascade_io_tests)
+
+    # Host-only tests of the I/O execution contract (io_execution.hpp).  They
+    # make no CUDA call and need no GPU, so the binary has its own main instead
+    # of unittest.cpp, which initializes CUDA and RMM; CTest runs it with every
+    # GPU hidden to keep it that way.  The contract headers are header-only and
+    # downstream users build them with -Werror, so this target does too.
+    add_executable(
+      cucascade_io_exec_tests
+      io/execution/test_arena_slots.cpp
+      io/execution/test_cuda_copy_engine.cpp
+      io/execution/test_execution_ledger.cpp
+      io/execution/test_fake_backend.cpp
+      io/execution/test_host_block_pool.cpp
+      io/execution/test_lane_exec_context.cpp
+      io/execution/test_managed_ioctx.cpp
+      io/execution/test_managed_reader.cpp
+      io/execution/test_range_planner.cpp
+      io/execution/test_read_handle.cpp
+      io/execution/test_read_route.cpp
+      io/execution/test_rest_rx_context.cpp
+      io/execution/test_rest_tx_context.cpp
+      io/execution/test_uring_exec_context.cpp
+      # Replaces the global operator new for the whole test binary
+      utils/allocation_counter.cpp)
+    target_compile_options(cucascade_io_exec_tests
+                           PRIVATE ${CUCASCADE_CXX_WARNING_FLAGS})
+    target_include_directories(
+      cucascade_io_exec_tests
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/utils
+              ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(cucascade_io_exec_tests
+                          PRIVATE cucascade_io Catch2::Catch2WithMain)
+    add_test(NAME cucascade_io_exec_tests COMMAND cucascade_io_exec_tests)
+    set_tests_properties(
+      cucascade_io_exec_tests PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES="
+                                         TIMEOUT 600)
   endif()
-
-  set_target_properties(cucascade_io_tests PROPERTIES CUDA_STANDARD 20
-                                                      CUDA_STANDARD_REQUIRED ON)
-
-  target_include_directories(
-    cucascade_io_tests
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/utils
-            ${Catch2_SOURCE_DIR}/single_include)
-
-  target_link_libraries(cucascade_io_tests PRIVATE cucascade_io Catch2::Catch2
-                                                   CUDA::cudart_static)
-
-  add_test(NAME cucascade_io_tests COMMAND cucascade_io_tests)
-
-  # Host-only tests of the I/O execution contract (io_execution.hpp).  They make
-  # no CUDA call and need no GPU, so the binary has its own main instead of
-  # unittest.cpp, which initializes CUDA and RMM; CTest runs it with every GPU
-  # hidden to keep it that way.  The contract headers are header-only and
-  # downstream users build them with -Werror, so this target does too.
-  add_executable(
-    cucascade_io_exec_tests
-    io/execution/test_arena_slots.cpp
-    io/execution/test_cuda_copy_engine.cpp
-    io/execution/test_execution_ledger.cpp
-    io/execution/test_fake_backend.cpp
-    io/execution/test_host_block_pool.cpp
-    io/execution/test_lane_exec_context.cpp
-    io/execution/test_managed_ioctx.cpp
-    io/execution/test_managed_reader.cpp
-    io/execution/test_range_planner.cpp
-    io/execution/test_read_handle.cpp
-    io/execution/test_read_route.cpp
-    io/execution/test_rest_rx_context.cpp
-    io/execution/test_rest_tx_context.cpp
-    io/execution/test_uring_exec_context.cpp
-    # Replaces the global operator new for the whole test binary
-    utils/allocation_counter.cpp)
-  target_compile_options(cucascade_io_exec_tests
-                         PRIVATE ${CUCASCADE_CXX_WARNING_FLAGS})
-  target_include_directories(
-    cucascade_io_exec_tests
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/utils
-            ${PROJECT_SOURCE_DIR}/src)
-  target_link_libraries(cucascade_io_exec_tests PRIVATE cucascade_io
-                                                        Catch2::Catch2WithMain)
-  add_test(NAME cucascade_io_exec_tests COMMAND cucascade_io_exec_tests)
-  set_tests_properties(
-    cucascade_io_exec_tests PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES="
-                                       TIMEOUT 600)
 
   # Tests of the I/O drivers (include/cucascade/io/driver).  The io_uring ones
   # need no GPU; those of the device planner and of the cuFile drivers skip
@@ -228,12 +234,18 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
   add_executable(
     cucascade_io_driver_tests
     io/driver/test_io_uring_device_planner.cpp
-    io/driver/test_io_uring_driver.cpp io/driver/test_rest_device_planner.cpp
-    io/driver/test_rest_driver.cpp)
+    io/driver/test_io_uring_driver.cpp
+    io/driver/test_rest_device_planner.cpp
+    io/driver/test_rest_driver.cpp
+    io/file/test_io_context_cache.cpp
+    io/file/test_io_executor.cpp
+    io/file/test_io_executor_s3.cpp
+    io/file/test_staging.cpp)
   if(CUCASCADE_CUFILE_INCLUDE_DIR)
     target_sources(
-      cucascade_io_driver_tests PRIVATE io/driver/test_cufile_device_planner.cpp
-                                        io/driver/test_cufile_driver.cpp)
+      cucascade_io_driver_tests
+      PRIVATE io/driver/test_cufile_device_planner.cpp
+              io/driver/test_cufile_driver.cpp io/file/test_io_executor_gds.cpp)
   endif()
   target_compile_options(cucascade_io_driver_tests
                          PRIVATE ${CUCASCADE_CXX_WARNING_FLAGS})
@@ -257,6 +269,8 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
     data/test_bandwidth_profiler.cpp
     data/test_data_batch.cpp
     data/test_data_representation.cpp
+    data/test_disk_executor_converters.cpp
+    data/test_remote_executor_converters.cpp
     data/test_disk_host_converters.cpp
     data/test_disk_io_context.cpp
     data/test_disk_randomized.cpp

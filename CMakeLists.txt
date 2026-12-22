@@ -41,6 +41,11 @@ option(
   ON)
 
 option(
+  CUCASCADE_BUILD_LEGACY_IO
+  "Build the legacy I/O of cucascade-io (io contexts, reactors, datasource, leased execution) beside the drivers and the io_executor"
+  ON)
+
+option(
   CUCASCADE_BUILD_S3_BENCHMARK
   "Build the S3 parquet benchmark (requires aws-sdk-cpp; NOT a cuCascade dependency)"
   OFF)
@@ -144,6 +149,17 @@ if(CUCASCADE_BUILD_CUDF
   message(
     FATAL_ERROR
       "CUCASCADE_BUILD_CUDF=ON requires CUCASCADE_BUILD_IO=ON: the DISK-tier converters in cucascade-cudf perform their I/O through cucascade-io. Enable CUCASCADE_BUILD_IO or disable CUCASCADE_BUILD_CUDF."
+  )
+endif()
+
+# The cudf layer still reaches the legacy I/O: the default DISK and REMOTE io
+# contexts and the cudf datasource bridge.
+if(CUCASCADE_BUILD_CUDF
+   AND NOT CUCASCADE_TOPOLOGY_ONLY
+   AND NOT CUCASCADE_BUILD_LEGACY_IO)
+  message(
+    FATAL_ERROR
+      "CUCASCADE_BUILD_LEGACY_IO=OFF requires CUCASCADE_BUILD_CUDF=OFF: cucascade-cudf still uses the legacy io contexts."
   )
 endif()
 
@@ -304,6 +320,13 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
         INTERFACE $<BUILD_INTERFACE:${_cucascade_absl_target}>)
       target_compile_definitions(cucascade_io_thirdparty
                                  INTERFACE CUCASCADE_USE_ABSEIL_INVOCABLE)
+    endif()
+
+    # Gates the legacy members of classes the drivers share with it (fs_cache).
+    # On the INTERFACE target so that installed consumers see the same classes.
+    if(CUCASCADE_BUILD_LEGACY_IO)
+      target_compile_definitions(cucascade_io_thirdparty
+                                 INTERFACE CUCASCADE_HAS_LEGACY_IO)
     endif()
 
     # Gates the cufile backend in io_config and the datasource registry. Carried
@@ -739,7 +762,32 @@ endif()
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-# Install headers
+# Install headers Without the legacy I/O, the headers of the classes it
+# implements are not installed: nothing defines them.
+set(CUCASCADE_LEGACY_IO_HEADER_EXCLUDES)
+if(NOT CUCASCADE_BUILD_LEGACY_IO)
+  foreach(
+    _legacy_header
+    cucascade/io/io_context.hpp
+    cucascade/io/templated_ioctx.hpp
+    cucascade/io/datasource.hpp
+    cucascade/io/datasource_factory.hpp
+    cucascade/io/io_execution.hpp
+    cucascade/io/rest/rest_ioctx.hpp
+    cucascade/io/rest/rest_reactor.hpp
+    cucascade/io/uring/uring_ioctx.hpp
+    cucascade/io/uring/uring_reactor.hpp
+    cucascade/io/uring/exec_context.hpp
+    cucascade/io/cufile/cufile_ioctx.hpp
+    cucascade/io/cufile/cufile_reactor.hpp
+    cucascade/io/s3rdma
+    cucascade/io/execution/managed_ioctx.hpp
+    cucascade/io/execution/lane_context.hpp)
+    list(APPEND CUCASCADE_LEGACY_IO_HEADER_EXCLUDES PATTERN "${_legacy_header}"
+         EXCLUDE)
+  endforeach()
+endif()
+
 if(CUCASCADE_TOPOLOGY_ONLY)
   # topology_discovery.hpp includes net_topology.hpp (NIC discovery) and
   # gds_topology.hpp (GPUDirect Storage setup), both built into this library, so
@@ -771,7 +819,7 @@ else()
     FILES_MATCHING
     PATTERN "*.hpp"
     PATTERN "*.h"
-    PATTERN "cucascade/cudf" EXCLUDE)
+    PATTERN "cucascade/cudf" EXCLUDE ${CUCASCADE_LEGACY_IO_HEADER_EXCLUDES})
 endif()
 
 # Collect targets to install

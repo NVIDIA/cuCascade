@@ -16,6 +16,20 @@ Keep cudf types and headers out of core and io. The disk tier stores an opaque `
 that the cudf converters translate. DISK spaces read and write their files through an `io::ioctx`
 (`make_disk_io_context`), so a cudf build requires `CUCASCADE_BUILD_IO`.
 
+`cucascade_io` holds two I/O generations. New work goes to the drivers
+(`include/cucascade/io/driver`, `src/io/driver`: one worker thread each, `enqueue` returns a
+future) and the `io_executor` over them (`include/cucascade/io/file`, `src/io/file`: a ticket buys
+one `io_context` per task), which a DISK or REMOTE space uses once it was given one with
+`memory_space::set_io_executor`. The legacy generation (`ioctx`, the reactors, `io::datasource`,
+`include/cucascade/io/execution`) is built only with `CUCASCADE_BUILD_LEGACY_IO` (default `ON`,
+defines `CUCASCADE_HAS_LEGACY_IO`); new code must not depend on it. The transport, TLS, S3 and
+cuFile-API modules and `fs_cache` are shared by both, and `fs_cache`'s reads through an `ioctx`
+are legacy. `cucascade_cudf` still needs the legacy generation, so `OFF` requires
+`CUCASCADE_BUILD_CUDF=OFF`: check it with
+`pixi run bash -c "cmake --preset release -B build/nolegacy -DCUCASCADE_BUILD_LEGACY_IO=OFF
+-DCUCASCADE_BUILD_CUDF=OFF && cmake --build build/nolegacy"` and
+`./build/nolegacy/test/cucascade_io_driver_tests` when touching shared io code.
+
 ## Commands
 
 Tooling and environments come from pixi (`pixi.toml`); lint tool versions are pinned in
@@ -66,7 +80,9 @@ Tooling and environments come from pixi (`pixi.toml`); lint tool versions are pi
   library: `topology_discovery.cpp` and `src/log` build into `cucascade_topology_discovery` (so
   every library links the logger), `src/exec` into `cucascade_io`.
 - Tests go in the binary whose dependencies they need, regardless of directory:
-  `cucascade_tests` (core), `cucascade_io_tests`, `cucascade_cudf_tests` (anything using cudf),
+  `cucascade_tests` (core), `cucascade_io_tests` and `cucascade_io_exec_tests` (legacy I/O and
+  the modules it shares; built only with `CUCASCADE_BUILD_LEGACY_IO`), `cucascade_io_driver_tests`
+  (drivers, planners, `io_executor`), `cucascade_cudf_tests` (anything using cudf),
   `cucascade_topology_discovery_tests`. Tests needing an optional layer go in the matching
   `if(CUCASCADE_BUILD_CUDF)` / `if(CUCASCADE_BUILD_IO)` block.
 - Topology discovery must load without `libcuda`: reach the driver only through the lazy `dlopen`
