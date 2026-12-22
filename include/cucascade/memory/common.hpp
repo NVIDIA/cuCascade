@@ -127,11 +127,10 @@ class memory_space_id {
 };
 
 using DeviceMemoryResourceFactoryFn =
-  std::function<::cuda::mr::any_resource<::cuda::mr::device_accessible>(int device_id,
-                                                                        std::size_t capacity)>;
+  std::function<::cuda::mr::any_device_resource(int device_id, std::size_t capacity)>;
 
-::cuda::mr::any_resource<::cuda::mr::device_accessible> make_default_gpu_memory_resource(
-  int device_id, std::size_t capacity);
+::cuda::mr::any_device_resource make_default_gpu_memory_resource(int device_id,
+                                                                 std::size_t capacity);
 
 /**
  * @brief Grants one device persistent read/write access to allocations from one CUDA memory pool

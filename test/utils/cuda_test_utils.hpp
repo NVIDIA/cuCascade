@@ -31,9 +31,8 @@
 
 namespace cucascade::test {
 
-/// Parks a stream in a host callback until released, so work queued behind it
-/// (a read's H2D copy, a kernel) cannot run until then. The destructor releases
-/// the gate and drains the stream so no callback outlives the gate.
+/// Parks a stream in a host callback until released or the callback times out.
+/// The destructor releases the gate and drains the stream so no callback outlives it.
 class stream_gate {
  public:
   explicit stream_gate(cudaStream_t stream) : _stream(stream) {}
@@ -56,7 +55,13 @@ class stream_gate {
                 std::unique_lock lock{gate._mutex};
                 gate._entered = true;
                 gate._cv.notify_all();
-                gate._cv.wait(lock, [&] { return gate._released; });
+                // The test thread may itself be waiting for this stream to synchronize.
+                constexpr auto timeout = std::chrono::seconds{30};
+                if (!gate._cv.wait_for(lock, timeout, [&] { return gate._released; })) {
+                  gate._timed_out = true;
+                  gate._released  = true;
+                  gate._cv.notify_all();
+                }
               },
               this) == cudaSuccess);
   }
@@ -88,13 +93,47 @@ class stream_gate {
     _cv.notify_all();
   }
 
+  /// Check after release() on the test thread, where Catch2 assertions are safe.
+  [[nodiscard]] bool timed_out()
+  {
+    std::scoped_lock lock{_mutex};
+    return _timed_out;
+  }
+
  private:
   cudaStream_t _stream;
   std::mutex _mutex;
   std::condition_variable _cv;
   bool _entered{false};
   bool _released{false};
+  bool _timed_out{false};
   std::jthread _timer;
+};
+
+/// Captures what is enqueued on a stream into a CUDA graph instead of running it, for as long
+/// as the object lives. The destructor ends the capture and discards the graph.
+class stream_capture {
+ public:
+  explicit stream_capture(cudaStream_t stream) : _stream(stream)
+  {
+    // Relaxed mode: the capture does not make CUDA refuse this thread's other calls.
+    REQUIRE(cudaStreamBeginCapture(_stream, cudaStreamCaptureModeRelaxed) == cudaSuccess);
+  }
+  ~stream_capture()
+  {
+    cudaGraph_t graph{nullptr};
+    (void)cudaStreamEndCapture(_stream, &graph);
+    if (graph != nullptr) { (void)cudaGraphDestroy(graph); }
+    // Ending a capture that CUDA invalidated fails. That failure is ignored here, so it must not
+    // stay behind as the thread's last CUDA error for a later check to find.
+    (void)cudaGetLastError();
+  }
+
+  stream_capture(stream_capture const&)            = delete;
+  stream_capture& operator=(stream_capture const&) = delete;
+
+ private:
+  cudaStream_t _stream;
 };
 
 }  // namespace cucascade::test

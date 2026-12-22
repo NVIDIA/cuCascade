@@ -104,8 +104,7 @@ auto& async_gpu_space()
     config.device_id       = 0;
     config.memory_capacity = 1024ull * 1024 * 1024;
     config.mr_factory_fn   = [pool](int, std::size_t) {
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-        rmm::mr::cuda_async_view_memory_resource{pool}};
+      return ::cuda::mr::any_device_resource{rmm::mr::cuda_async_view_memory_resource{pool}};
     };
     return std::make_shared<memory::memory_space>(config);
   }();
@@ -465,7 +464,7 @@ class failing_allocation_scope {
 
  private:
   int _allocations{0};
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> _previous;
+  ::cuda::mr::any_device_resource _previous;
 };
 
 /// Pinned so the D2H readback enqueues asynchronously instead of staging synchronously.

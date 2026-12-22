@@ -23,7 +23,8 @@
 
 #include <rmm/aligned.hpp>
 #include <rmm/error.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <atomic>
@@ -44,7 +45,7 @@ namespace memory {
 #pragma GCC diagnostic ignored "-Wnull-dereference"
 fixed_size_host_memory_resource::fixed_size_host_memory_resource(
   int device_id,
-  rmm::device_async_resource_ref upstream_mr,
+  ::cuda::mr::device_resource_ref upstream_mr,
   std::size_t memory_limit,
   std::size_t memory_capacity,
   std::size_t block_size,
@@ -110,7 +111,7 @@ std::size_t fixed_size_host_memory_resource::get_total_blocks() const noexcept
   return _allocated_blocks.size() * _pool_size;
 }
 
-rmm::device_async_resource_ref fixed_size_host_memory_resource::get_upstream_resource() noexcept
+::cuda::mr::device_resource_ref fixed_size_host_memory_resource::get_upstream_resource() noexcept
 {
   return _upstream_mr;
 }
