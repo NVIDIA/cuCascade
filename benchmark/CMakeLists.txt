@@ -197,6 +197,41 @@ if(CUCASCADE_BUILD_IO)
   target_link_libraries(cucascade_tpch_s3_scan_benchmark
                         PRIVATE cucascade_cudf cucascade_io CUDA::cudart_static)
 
+  # TPC-H scans from S3 through the io_executor, as Sirius's driver path runs
+  # them: per-GPU task threads with driver sets of their own, the pinned cache
+  # and its read-ahead. Shares tpch_s3_common.hpp with the scan.
+  add_executable(cucascade_tpch_io_benchmark
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tpch_io_benchmark.cpp)
+
+  target_include_directories(cucascade_tpch_io_benchmark
+                             PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+  target_compile_options(
+    cucascade_tpch_io_benchmark
+    PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:${CUCASCADE_CXX_WARNING_FLAGS};-Wno-null-dereference>
+      ${CUCASCADE_CUDA_WARNING_FLAGS})
+
+  target_link_libraries(cucascade_tpch_io_benchmark
+                        PRIVATE cucascade_cudf cucascade_io CUDA::cudart_static)
+
+  # The same TPC-H scans through one REST driver alone (host reads, device reads
+  # through a device planner and its staging arena, or those decoded).
+  add_executable(cucascade_tpch_single_io_benchmark
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tpch_single_io_benchmark.cpp)
+
+  target_include_directories(cucascade_tpch_single_io_benchmark
+                             PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+  target_compile_options(
+    cucascade_tpch_single_io_benchmark
+    PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:${CUCASCADE_CXX_WARNING_FLAGS};-Wno-null-dereference>
+      ${CUCASCADE_CUDA_WARNING_FLAGS})
+
+  target_link_libraries(cucascade_tpch_single_io_benchmark
+                        PRIVATE cucascade_cudf cucascade_io CUDA::cudart_static)
+
   # Spills of GPU tables to S3: fills the GPUs with decoded TPC-H tables,
   # converts them to host tables and writes them with the REST writers. Shares
   # tpch_s3_common.hpp with the scan.
