@@ -135,10 +135,10 @@ int run(int argc, char** argv)
   auto const expected = drivers * slots * o.h2d_chunk;
   auto const t_setup  = clock_type::now();
   build_runtime(rt, o, expected);
-  std::cout << rt.planners.size() << " drivers x " << o.connections << " connections, "
-            << rt.workers.size() << " task threads; staging up to " << format_bytes(expected)
-            << " (" << slots << " slots x " << format_bytes(o.h2d_chunk) << " per driver); setup "
-            << seconds_between(t_setup, clock_type::now()) << " s\n";
+  std::cout << (rt.executor ? drivers : rt.planners.size()) << " drivers x " << o.connections
+            << " connections, " << rt.workers.size() << " task threads; staging up to "
+            << format_bytes(expected) << " (" << slots << " slots x " << format_bytes(o.h2d_chunk)
+            << " per driver); setup " << seconds_between(t_setup, clock_type::now()) << " s\n";
   if (o.dns_spread_ms > 0) {
     auto const& any = profile->tables.begin()->second.front();
     std::vector<cucascade::exec::semi_future<drv::rest_object>> heads;
@@ -186,6 +186,7 @@ int run(int argc, char** argv)
 
   rt.workers.clear();
   rt.planners.clear();  // drivers first: their staging goes back to the host space
+  rt.executor.reset();
   return errors == 0 ? 0 : 2;
 }
 

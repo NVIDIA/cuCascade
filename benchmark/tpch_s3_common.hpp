@@ -31,6 +31,8 @@
 #include <cucascade/io/driver/rest_driver.hpp>
 #include <cucascade/io/driver/segment.hpp>
 #include <cucascade/io/driver/thread_options.hpp>
+#include <cucascade/io/file/io_executor.hpp>
+#include <cucascade/io/object_identity.hpp>
 #include <cucascade/io/rest/config.hpp>
 #include <cucascade/io/rest/s3/list_parser.hpp>
 #include <cucascade/io/rest/s3/sigv4.hpp>
@@ -97,12 +99,13 @@
 
 namespace tpch_s3 {
 
-namespace drv  = cucascade::io::driver;
-namespace rest = cucascade::io::rest;
-namespace s3   = cucascade::io::rest::s3;
-namespace cmem = cucascade::memory;
-namespace pq   = cudf::io::parquet;
-namespace hs   = cudf::io::parquet::experimental;
+namespace drv   = cucascade::io::driver;
+namespace cfile = cucascade::io::file;
+namespace rest  = cucascade::io::rest;
+namespace s3    = cucascade::io::rest::s3;
+namespace cmem  = cucascade::memory;
+namespace pq    = cudf::io::parquet;
+namespace hs    = cudf::io::parquet::experimental;
 
 using clock_type   = std::chrono::steady_clock;
 using planner_type = drv::rest_device_planner<drv::rest_reader>;
@@ -506,6 +509,14 @@ constexpr char const* usage_text =
                              its GETs are in (the device buffer is still allocated, nothing lands
                              in it).  host: the drivers alone, into a host buffer of each thread
                              (no planner, no staging) (default decode)
+  --io planner|executor      planner: the task threads call the device planners themselves.
+                             executor: every task takes a ticket and an io_context from an
+                             io_executor, which makes a driver set per reader on its first
+                             task (add --warmup 1) with h2d_chunk and its own staging
+                             defaults.  Modes decode and io; no driver statistics (default
+                             planner)
+  --ticket_staging BYTES     executor: the staging the ticket of a task reserves (default 0:
+                             the executor's policy)
   --iterations N             measured runs of each query (default 1)
   --warmup N                 unmeasured runs of each query first (default 0)
   --thread_cpus nonirq|all|LIST   CPUs of the task threads (default nonirq: not the NIC IRQ CPUs
@@ -589,6 +600,8 @@ struct options {
   std::size_t host_capacity{256 * GiB};
   std::size_t batch_size{2 * GiB};
   std::string mode{"decode"};
+  std::string io{"planner"};
+  std::size_t ticket_staging{0};
   int iterations{1};
   int warmup{0};
   std::string thread_cpus{"nonirq"};
@@ -709,6 +722,8 @@ void apply_log_level(std::string const& name)
   integer("n_gpu", o.n_gpu);
   count("n_threads", o.n_threads);
   count("readers_per_gpu", o.readers_per_gpu);
+  text("io", o.io);
+  bytes("ticket_staging", o.ticket_staging);
   count("connection_per_driver", o.connections);
   count("connections_per_driver", o.connections);
   bytes("min_io", o.min_io);
@@ -785,6 +800,13 @@ void apply_log_level(std::string const& name)
   o.staging_soft  = std::clamp(o.staging_soft, o.staging_floor, o.h2d_chunk);
   if (o.mode != "decode" && o.mode != "io" && o.mode != "io_host" && o.mode != "host") {
     throw std::invalid_argument("--mode decode|io|io_host|host");
+  }
+  if (o.io != "planner" && o.io != "executor") {
+    throw std::invalid_argument("--io planner|executor");
+  }
+  if (o.io == "executor" && (o.mode == "io_host" || o.mode == "host" || o.driver_cpus == "core")) {
+    throw std::invalid_argument(
+      "--io executor: not with --mode io_host|host or --driver_cpus core");
   }
   if (o.n_gpu < 1 || o.n_threads == 0) { throw std::invalid_argument("--n_gpu, --n_threads >= 1"); }
   return o;
@@ -1712,7 +1734,9 @@ struct worker_slot {
   std::size_t gpu{0};
   std::size_t index{0};  ///< among the GPU's threads
   std::vector<int> cpus;
-  planner_type* planner{nullptr};
+  planner_type* planner{nullptr};         ///< --io planner
+  cfile::io_executor* executor{nullptr};  ///< --io executor
+  int set{0};                             ///< the thread's driver set of the executor's
   std::unique_ptr<rmm::cuda_stream> stream;
   cmem::memory_space* space{nullptr};
   std::unique_ptr<std::byte[]> host;  ///< --mode host: where the thread's tasks are read to
@@ -1725,6 +1749,7 @@ struct runtime {
   cmem::fixed_size_host_memory_resource* host{nullptr};
   std::atomic<std::uint64_t> pressure{0};
   std::vector<std::unique_ptr<planner_type>> planners;
+  std::unique_ptr<cfile::io_executor> executor;  ///< --io executor: in place of `planners`
   std::vector<worker_slot> workers;
   std::shared_ptr<rest::request_authorizer> authorizer;
   s3_location where;
@@ -1779,6 +1804,32 @@ void build_runtime(runtime& rt, options const& o, std::size_t expected_staging)
   auto const config        = rest_config_of(o);
   auto const nonirq        = rt.cpus.nonirq;
   std::size_t driver_index = 0;
+  if (o.io == "executor") {
+    // One node for the staging of every GPU, as the planners share one resource.
+    cfile::io_executor_options eo;
+    eo.nodes = {{0, rt.host, std::min(expected_staging, o.host_capacity)}};
+    for (int g = 0; g < o.n_gpu; ++g) {
+      eo.gpus.push_back({g, 0});
+    }
+    eo.object_chunk_bytes        = o.h2d_chunk;
+    eo.object_staging_slots      = o.staging_slots;
+    eo.object_staging_keep_bytes = o.staging_soft;
+    eo.object_store.authorizer   = rt.authorizer;
+    eo.object_store.config       = config;
+    if (o.driver_cpus != "none") {
+      eo.object_store.thread.cpus = cpu_set_of(o.driver_cpus, rt.cpus);
+    }
+    if (o.iowq_cpus != "inherit") {
+      eo.object_store.thread.iowq_cpus = cpu_set_of(o.iowq_cpus, rt.cpus);
+    }
+    rt.executor = std::make_unique<cfile::io_executor>(std::move(eo));
+    if (o.ticket_staging != 0) {
+      rt.executor->staging().set_policy(cfile::store_kind::s3,
+                                        [bytes = o.ticket_staging](cfile::staging_request const&) {
+                                          return cfile::staging_size{bytes};
+                                        });
+    }
+  }
   for (int g = 0; g < o.n_gpu; ++g) {
     auto* space = rt.memory->get_memory_space(cmem::Tier::GPU, g);
     if (space == nullptr) { throw std::runtime_error("no GPU space " + std::to_string(g)); }
@@ -1789,7 +1840,7 @@ void build_runtime(runtime& rt, options const& o, std::size_t expected_staging)
                                          space_resource{space->get_default_allocator()}});
 
     auto const first = rt.planners.size();
-    for (std::size_t r = 0; r < o.readers_per_gpu; ++r, ++driver_index) {
+    for (std::size_t r = 0; rt.executor == nullptr && r < o.readers_per_gpu; ++r, ++driver_index) {
       drv::rest_options ro;
       ro.authorizer  = rt.authorizer;
       ro.config      = config;
@@ -1816,11 +1867,13 @@ void build_runtime(runtime& rt, options const& o, std::size_t expected_staging)
     auto const thread_set = cpu_set_of(o.thread_cpus, rt.cpus);
     for (std::size_t t = 0; t < o.n_threads; ++t) {
       worker_slot w;
-      w.device  = g;
-      w.gpu     = static_cast<std::size_t>(g);
-      w.index   = t;
-      w.space   = space;
-      w.planner = rt.planners[first + t % o.readers_per_gpu].get();
+      w.device   = g;
+      w.gpu      = static_cast<std::size_t>(g);
+      w.index    = t;
+      w.space    = space;
+      w.executor = rt.executor.get();
+      w.set      = static_cast<int>(t % o.readers_per_gpu);
+      if (rt.executor == nullptr) { w.planner = rt.planners[first + t % o.readers_per_gpu].get(); }
       if (o.thread_pin == "core" && !thread_set.empty()) {
         auto const k = static_cast<std::size_t>(g) * o.n_threads + t;
         w.cpus       = {thread_set[k % thread_set.size()]};
@@ -1964,13 +2017,41 @@ void run_task(worker_slot& w,
     }
   }
 
+  // What the scan knows of its files before it reads them.
+  std::vector<cfile::file_identity> identities;
+  if (w.executor != nullptr) {
+    for (auto const& s : t.slices) {
+      auto const& object = s.file->object;
+      cfile::file_identity known{"s3://" + object.bucket + "/" + object.key, {}};
+      known.id.size = object.size;
+      if (drv::strong_etag(object.etag)) {
+        known.id.kind    = cucascade::io::identity_kind::object_tag;
+        known.id.version = object.etag;
+      }
+      identities.push_back(std::move(known));
+    }
+  }
+
   auto const t0 = clock_type::now();
   rec.start     = seconds_between(origin, t0);
+  // Through the executor: the task's ticket, its context, and its files by their identities.
+  std::unique_ptr<cfile::io_context> context;
+  if (w.executor != nullptr) {
+    context = w.executor->acquire_io_context(
+      w.executor->acquire_ticket(cfile::io_capabilities::DEVICE,
+                                 cfile::io_intent::IN,
+                                 cfile::io_priority::TASK,
+                                 total,
+                                 t.ranges.size(),
+                                 cfile::placement{.gpu = w.device, .kind = cfile::store_kind::s3}));
+  }
   std::vector<cucascade::exec::semi_future<std::size_t>> reads;
   reads.reserve(t.slices.size());
   for (std::size_t s = 0; s < t.slices.size(); ++s) {
     reads.push_back(
-      w.planner->device_readv_async(t.slices[s].file->object, segments[s], stream.value()));
+      context
+        ? context->device_readv_async(context->open(identities[s]), segments[s], stream.value())
+        : w.planner->device_readv_async(t.slices[s].file->object, segments[s], stream.value()));
   }
   std::exception_ptr failed;
   for (auto& f : reads) {
@@ -1980,6 +2061,7 @@ void run_task(worker_slot& w,
       if (!failed) { failed = std::current_exception(); }
     }
   }
+  context.reset();  // the copies are queued: the ticket's staging is another task's
   auto const t1 = clock_type::now();
   if (failed) { std::rethrow_exception(failed); }
 
@@ -2113,6 +2195,9 @@ struct run_result {
     threads.emplace_back([&, slot = &w] {
       pin_current_thread(slot->cpus);
       std::ignore = cudaSetDevice(slot->device);
+      if (slot->executor != nullptr) {
+        cfile::io_executor::register_thread(slot->device, slot->set);
+      }
       for (;;) {
         auto const i = next.fetch_add(1);
         if (i >= plan.tasks.size()) { return; }
@@ -2301,6 +2386,8 @@ void write_json(options const& o,
     .field("n_gpu", o.n_gpu)
     .field("n_threads", o.n_threads)
     .field("readers_per_gpu", o.readers_per_gpu)
+    .field("io", o.io)
+    .field("ticket_staging", o.ticket_staging)
     .field("connections", o.connections)
     .field("min_io", o.min_io)
     .field("max_io", o.max_io)
