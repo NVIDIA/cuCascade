@@ -435,6 +435,24 @@ TEST_CASE("data_batch last known sizes of a GPU table, and a null GPU table is r
     REQUIRE(batch->get_last_known_size_in_bytes() == 0);
     REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == 0);
   }
+
+  SECTION("a representation whose table was released is refused, and the batch keeps its data")
+  {
+    auto make_released = [&] {
+      auto released = make_gpu(100);
+      REQUIRE(released->release_table(stream) != nullptr);
+      return released;
+    };
+    REQUIRE_THROWS_AS(data_batch::make(1, make_released()), cucascade::logic_error);
+
+    auto batch      = data_batch::make(1, make_gpu(100));
+    auto const size = batch->get_last_known_size_in_bytes();
+    auto rw         = batch->to_mutable();
+    REQUIRE_THROWS_AS(rw.set_data(make_released()), cucascade::logic_error);
+    REQUIRE(rw.get_data()->cast<gpu_table_representation>().get_table_view().num_rows() == 100);
+    REQUIRE(batch->get_last_known_size_in_bytes() == size);
+    REQUIRE(batch->get_last_known_uncompressed_size_in_bytes() == size);
+  }
 }
 
 // =============================================================================

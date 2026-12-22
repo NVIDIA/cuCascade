@@ -173,6 +173,7 @@ class gpu_table_representation : public idata_representation {
    * @brief Get the size of the data representation in bytes
    *
    * @return std::size_t The number of bytes used to store this representation
+   * @throws cucascade::logic_error if release_table() has taken the table
    */
   std::size_t get_size_in_bytes() const override;
 
@@ -235,11 +236,12 @@ class gpu_table_representation : public idata_representation {
    * including work enqueued before this call, because releasing the view destroys its owner and
    * possibly the viewed memory with it.
    *
-   * @note Afterwards the representation holds no table. get_table_view(), get_size_in_bytes(),
-   * get_uncompressed_data_size_in_bytes(), and clone() must not be called, and neither may the
-   * built-in converters, because they would dereference the missing table. A second release_table()
-   * returns nullptr without checking @p stream or waiting for the writer, and destroying the
-   * representation remains valid.
+   * @note Afterwards the representation holds no table. get_table_view() and clone() must not be
+   * called, and neither may the built-in converters, because they would dereference the missing
+   * table. get_size_in_bytes() and get_uncompressed_data_size_in_bytes() throw
+   * cucascade::logic_error, so a data_batch refuses to take the representation. A second
+   * release_table() returns nullptr without checking @p stream or waiting for the writer, and
+   * destroying the representation remains valid.
    *
    * @pre Apart from the writer, no stream other than @p stream may have in-flight work touching the
    * table's device memory, because this method orders nothing else before that memory is bound to

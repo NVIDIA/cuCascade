@@ -172,7 +172,9 @@ gpu_table_representation::~gpu_table_representation()
 std::size_t gpu_table_representation::get_size_in_bytes() const
 {
   if (std::holds_alternative<std::unique_ptr<cudf::table>>(_table)) {
-    return std::get<std::unique_ptr<cudf::table>>(_table)->alloc_size();
+    auto const& table = std::get<std::unique_ptr<cudf::table>>(_table);
+    if (!table) { CUCASCADE_FAIL("gpu_table_representation: the table was released"); }
+    return table->alloc_size();
   } else if (std::holds_alternative<owning_table_view>(_table)) {
     return std::get<owning_table_view>(_table).alloc_size;
   }
