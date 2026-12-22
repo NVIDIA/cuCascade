@@ -24,6 +24,7 @@
 #include <cucascade/io/driver/thread_options.hpp>
 
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <span>
 #include <thread>
@@ -50,6 +51,8 @@ struct io_uring_request {
   int fd{-1};
   /// The caller's, and alive until the future is ready.
   std::span<segment> segments;
+  /// Held until the request has nothing left on the ring: what keeps @c fd open, say.
+  std::shared_ptr<void const> keep{};
 };
 
 struct io_uring_options {

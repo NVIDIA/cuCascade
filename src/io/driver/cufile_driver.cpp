@@ -29,6 +29,7 @@
 #include <exception>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <stdexcept>
@@ -86,6 +87,29 @@ cudaError_t stream_status(cudaStream_t stream) noexcept
   }
   std::ignore = cudaGetLastError();
   return cudaErrorNotReady;
+}
+
+/// The two streams of a lane, registered with cuFile.
+struct lane_streams {
+  cudaStream_t aligned{nullptr};
+  cudaStream_t loose{nullptr};
+  bool promised{false};
+  bool fixed{false};
+};
+
+/// The lane streams of drivers that are gone, by GPU, for the drivers to come.  They are never
+/// deregistered: libcufile 1.17 in compatibility mode gives a deregistered stream's transfer
+/// count to the stream it registers next, whose first transfer into a registered buffer then
+/// moves nothing while its result says every byte was moved.
+struct idle_lanes {
+  std::mutex lock;
+  std::vector<std::pair<int, lane_streams>> streams;
+};
+
+[[nodiscard]] idle_lanes& spare_lanes() noexcept
+{
+  static idle_lanes spare;
+  return spare;
 }
 
 }  // namespace
@@ -202,6 +226,7 @@ void cufile_driver::worker_loop()
     cudaStream_t busy{nullptr};     ///< the one the transfer is on
     bool promised{false};           ///< cuFile registered `aligned` as such
     bool fixed{false};              ///< cuFile registered `loose`
+    bool handed{false};             ///< its streams go to the next driver (see idle_lanes)
     operation* owner{nullptr};
     std::size_t index{0};
     std::size_t moved{0};
@@ -221,7 +246,26 @@ void cufile_driver::worker_loop()
     incoming.resize(_lanes);
     std::iota(free.begin(), free.end(), 0U);
     status = cudaSetDevice(_device);
+    // Only streams libcufile itself registered are handed on: a table a test put in its place
+    // gets streams of the driver's own.
+    auto const kept = api == cufile::cufile_api::loaded();
     for (auto& at : lanes) {
+      at.handed = kept;
+      if (kept) {
+        auto& spare = spare_lanes();
+        std::lock_guard const guard{spare.lock};
+        auto const found =
+          std::ranges::find(spare.streams, _device, &std::pair<int, lane_streams>::first);
+        if (found != spare.streams.end()) {
+          at.aligned  = found->second.aligned;
+          at.loose    = found->second.loose;
+          at.promised = found->second.promised;
+          at.fixed    = found->second.fixed;
+          *found      = spare.streams.back();
+          spare.streams.pop_back();
+          continue;
+        }
+      }
       for (auto* const stream : {&at.loose, &at.aligned}) {
         if (status == cudaSuccess) {
           status = cudaStreamCreateWithFlags(stream, cudaStreamNonBlocking);
@@ -236,6 +280,16 @@ void cufile_driver::worker_loop()
   }
   auto const close = [&]() noexcept {
     for (auto const& at : lanes) {
+      if (at.handed && at.aligned != nullptr && at.loose != nullptr) {
+        try {
+          auto& spare = spare_lanes();
+          std::lock_guard const guard{spare.lock};
+          spare.streams.emplace_back(_device,
+                                     lane_streams{at.aligned, at.loose, at.promised, at.fixed});
+          continue;
+        } catch (...) {  // no memory to keep them: cuFile lets go of them after all
+        }
+      }
       if (at.promised) { std::ignore = api->stream_deregister(at.aligned); }
       if (at.fixed) { std::ignore = api->stream_deregister(at.loose); }
       if (at.aligned != nullptr) { std::ignore = cudaStreamDestroy(at.aligned); }

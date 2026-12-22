@@ -562,3 +562,59 @@ TEST_CASE("an idle device planner gives back the staging a large read grew it by
   CHECK(read.holds(file_size));
   CHECK(eventually([&] { return staging.used() <= 4; }));
 }
+
+TEST_CASE("the device planner copies bytes that are in host memory already, beside its reads",
+          "[io][driver][planner]")
+{
+  REQUIRE_GPU();
+  constexpr std::size_t file_size = 1U << 20;
+  constexpr std::size_t held      = 600000;  // of the file, in host memory
+  scratch_file file(file_size, O_RDONLY | O_DIRECT);
+  staging_blocks staging(8);
+  planner reads(staging.mr, staging_of(2, 2));
+  auto const floor = staging.used();
+
+  staging_blocks cache(16);
+  auto const memory = cache.mr.allocate_multiple_blocks(held, nullptr);
+  auto const blocks = memory->get_blocks();
+  for (std::size_t i = 0; i < held; ++i) {
+    blocks[i / block][i % block] = static_cast<std::byte>(file_byte(i));
+  }
+
+  // More copies than one chunk of the planner carries, a few bytes each, and none of them
+  // through the staging.
+  device_ranges cached({{100, 5000}, {70000, 300000}, {599000, 1000}});
+  std::vector<host_copy> copies;
+  for (auto const& seg : cached.segments) {
+    for (std::size_t at = 0; at < seg.size;) {
+      auto const offset = seg.offset + at;
+      auto const size   = std::min({std::size_t{1000}, seg.size - at, block - offset % block});
+      copies.push_back(
+        {blocks[offset / block] + offset % block, static_cast<std::byte*>(seg.buffer) + at, size});
+      at += size;
+    }
+  }
+  copies.push_back({nullptr, nullptr, 0});  // an empty one is skipped
+  REQUIRE(copies.size() > 300);
+  device_ranges missed({{700000, 100000}});
+
+  auto keep = std::make_shared<int>(0);
+  std::weak_ptr<int> const kept{keep};
+  auto copied = reads.device_copyv_async(copies, cached.memory.stream, std::move(keep));
+  auto read   = reads.device_readv_async(file.fd, missed.segments, missed.memory.stream);
+  CHECK(std::move(copied).get(patience) == device_ranges::total(cached.ranges));
+  CHECK(std::move(read).get(patience) == 100000);
+  CHECK(cached.holds(file_size));
+  CHECK(missed.holds(file_size));
+  // What kept the host memory goes once the copies have run.
+  CHECK(eventually([&] { return kept.expired(); }));
+  CHECK(eventually([&] { return staging.used() <= std::max<std::size_t>(floor, 4); }));
+
+  // Nothing to copy is no request; a copy that names no memory is refused, and the planner
+  // goes on.
+  CHECK(reads.device_copyv_async({}, cached.memory.stream).get(patience) == 0);
+  std::array<host_copy, 1> const nowhere{host_copy{blocks[0], nullptr, 10}};
+  CHECK_THROWS_AS(reads.device_copyv_async(nowhere, cached.memory.stream), std::invalid_argument);
+  CHECK(reads.device_copyv_async(std::span{copies}.first(3), cached.memory.stream).get(patience) ==
+        3000);
+}

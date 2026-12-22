@@ -183,6 +183,8 @@ enum class verb : std::uint8_t {
 
 }  // namespace
 
+bool strong_etag(std::string_view etag) noexcept { return strong(etag); }
+
 /// One enqueue(), stat(), tail(), list(), remove() or warm().
 struct rest_driver::operation {
   enum class kind : std::uint8_t { read, write, stat, tail, list, remove, warm };
@@ -209,6 +211,8 @@ struct rest_driver::operation {
   rest_object named;                   ///< the object asked about (list: the query is its key)
   rest_object* written{nullptr};       ///< write: the caller's, told of the object written
   std::span<segment> segments;         ///< read, write
+  rest_write_source* source{nullptr};  ///< write: where its bytes come from, when not `segments`
+  std::shared_ptr<void const> keep;    ///< read: the caller's, until the operation is deleted
   operation* next{nullptr};            ///< the one queued behind this one for connections
   operation* newer{nullptr};           ///< its neighbours among the worker's operations
   operation* older{nullptr};
@@ -483,6 +487,10 @@ struct rest_driver::worker {
         auto const part =
           s3::choose_part_size(cfg.write_split_bytes, op.bytes, cfg.write_split_bytes);
         if (op.bytes <= part) {
+          if (op.source != nullptr && op.bytes != 0) {
+            queue(op);  // one PUT, once its source has the bytes
+            return;
+          }
           auto& c = make(op, verb::put);
           c.size  = op.bytes;
           gather(op, c.size, c.memory);
@@ -545,9 +553,7 @@ struct rest_driver::worker {
         c     = ready;
         ready = c->next;
         if (ready == nullptr) { ready_tail = nullptr; }
-      } else if (bulk != nullptr) {
-        c = &cut(*bulk);
-      } else {
+      } else if (c = next(); c == nullptr) {
         return;
       }
       start(*c, slot_for(c->fresh));
@@ -848,6 +854,41 @@ struct rest_driver::worker {
     return c;
   }
 
+  /// The next GET or part of the oldest operation that has one to start; null when there is
+  /// none, or when those that wait all wait for their source.
+  [[nodiscard]] call* next()
+  {
+    for (auto* op = bulk; op != nullptr;) {
+      if (op->source == nullptr) { return &cut(*op); }
+      auto* const behind = op->next;
+      auto const size    = op->parts == 0 ? op->bytes : std::min(op->part_bytes, op->left);
+      bool there         = false;
+      fed.clear();
+      try {
+        there = op->source->take(op->started + 1, op->bytes - op->left, size, fed);
+      } catch (...) {
+        fail(*op, std::current_exception());
+        advance(*op, verb::part);  // over, unless calls of it are on their way out
+        if (ready != nullptr) {    // the abort of its upload: nothing else brings a pass for it
+          auto* const c = std::exchange(ready, ready->next);
+          if (ready == nullptr) { ready_tail = nullptr; }
+          return c;
+        }
+      }
+      if (there) {
+        auto& c = make(*op, op->parts == 0 ? verb::put : verb::part);
+        c.part  = ++op->started;
+        c.size  = size;
+        c.memory.swap(fed);
+        op->left -= size;
+        if (op->left == 0) { unlink(*op); }
+        return &c;
+      }
+      op = behind;
+    }
+    return nullptr;
+  }
+
   /// The answer to the call on @p slot, or the reason there is none.
   void finish(std::uint32_t slot, net::exchange_result& r)
   {
@@ -896,6 +937,7 @@ struct rest_driver::worker {
             ctr.put_ns += took;
           }
         }
+        if (c.what == verb::part && op.source != nullptr) { op.source->landed(c.part); }
         settle(c, nullptr);
         return;
       case verdict::waiting: return;
@@ -1318,6 +1360,7 @@ struct rest_driver::worker {
   call* ready{nullptr};                           ///< those that wait for a connection, in order,
   call* ready_tail{nullptr};                      ///< and the last of them
   std::vector<call*> retries;                     ///< those that wait for their time: a heap
+  std::vector<iovec> fed;                         ///< what a source gave for a part, on its way
   operation* live{nullptr};                       ///< every operation the worker has, newest first
   operation* bulk{nullptr};                       ///< operations with GETs or parts not started,
   operation* bulk_tail{nullptr};                  ///< oldest first, and the newest
@@ -1434,6 +1477,7 @@ exec::semi_future<std::span<segment>> rest_reader::enqueue(rest_read_request req
   auto [op, result] = operation::make<std::span<segment>>(operation::kind::read);
   op->object        = request.object;
   op->segments      = request.segments;
+  op->keep          = std::move(request.keep);
   post(std::move(op));
   return std::move(result);
 }
@@ -1480,6 +1524,11 @@ exec::semi_future<std::span<segment>> rest_writer::enqueue(rest_write_request re
 {
   if (request.object == nullptr) { throw std::invalid_argument("rest_writer: no object"); }
   auto [op, result] = operation::make<std::span<segment>>(operation::kind::write);
+  if (request.source != nullptr && !request.segments.empty()) {
+    throw std::invalid_argument("rest_writer: segments and a source");
+  }
+  op->source = request.source;
+  op->bytes  = request.source != nullptr ? request.bytes : 0;
   for (auto const& s : request.segments) {
     if (s.offset != op->bytes) {
       throw std::invalid_argument("rest_writer: the segments are not the object's bytes in order");

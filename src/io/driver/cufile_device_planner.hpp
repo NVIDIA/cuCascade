@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -230,14 +231,17 @@ class cufile_device_planner : private detail::device_planner<cufile_device_plann
    * @p segments is the caller's, and alive until the future is ready; the destinations, until
    * the copies have run.
    *
+   * @param keep Held until the request is over, its copies too: what keeps @p file registered.
    * @throws cucascade::cuda_error when @p stream cannot be marked, std::invalid_argument when a
    *         segment with bytes to read names no memory, std::bad_alloc
    */
-  [[nodiscard]] exec::semi_future<std::size_t> device_readv_async(cufile_file file,
-                                                                  std::span<segment const> segments,
-                                                                  cudaStream_t stream)
+  [[nodiscard]] exec::semi_future<std::size_t> device_readv_async(
+    cufile_file file,
+    std::span<segment const> segments,
+    cudaStream_t stream,
+    std::shared_ptr<void const> keep = {})
   {
-    return this->submit(file, file.size, segments, stream);
+    return this->submit(file, file.size, segments, stream, std::move(keep));
   }
 
  private:

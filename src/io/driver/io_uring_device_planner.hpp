@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -122,15 +123,42 @@ class io_uring_device_planner : private detail::device_planner<io_uring_device_p
    * @p fd may be open with O_DIRECT or without.  @p segments is the caller's, and alive until
    * the future is ready; the destinations, until the copies have run.
    *
+   * @param keep Held until the request is over, its copies too: what keeps @p fd open, say.
+   * @param budget The staging the request's chunks may hold at once (null: no bound); @p keep
+   *               keeps it alive.
    * @throws cucascade::cuda_error when @p stream cannot be marked, std::invalid_argument when a
    *         segment with bytes to read names no memory, std::bad_alloc
    */
-  [[nodiscard]] exec::semi_future<std::size_t> device_readv_async(int fd,
-                                                                  std::span<segment const> segments,
-                                                                  cudaStream_t stream)
+  [[nodiscard]] exec::semi_future<std::size_t> device_readv_async(
+    int fd,
+    std::span<segment const> segments,
+    cudaStream_t stream,
+    std::shared_ptr<void const> keep = {},
+    staging_budget* budget           = nullptr)
   {
-    return this->submit(fd, planning::no_limit, segments, stream);
+    return this->submit(fd, planning::no_limit, segments, stream, std::move(keep), budget);
   }
+
+  /**
+   * @brief Queue copies of bytes that are in pinned host memory already to the device memory
+   *        each names: no staging, no read.  Never blocks; any thread.
+   *
+   * They are queued on @p stream behind the work the caller has there, in the calls that
+   * carry the copies of the planner's reads.  The future is ready once the last of them is
+   * queued, with the bytes they move.  @p copies is the caller's, alive until then.
+   *
+   * @param keep Held until the copies have run: what keeps the host memory as it is.
+   * @throws cucascade::cuda_error when @p stream cannot be marked, std::invalid_argument for a
+   *         copy with bytes and no memory, std::bad_alloc
+   */
+  [[nodiscard]] exec::semi_future<std::size_t> device_copyv_async(
+    std::span<host_copy const> copies, cudaStream_t stream, std::shared_ptr<void const> keep = {})
+  {
+    return this->submit_copies(copies, stream, std::move(keep));
+  }
+
+  /// The reader, for reads into host memory.
+  [[nodiscard]] reader_t& reader() noexcept { return *_reader; }
 
  private:
   [[nodiscard]] static rest::detail::staging_arena_options sized(

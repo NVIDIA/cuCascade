@@ -72,10 +72,14 @@ int open_ring(io_uring& ring, unsigned depth) noexcept
 
 /// One enqueue().
 struct io_uring_driver::operation {
-  operation(int file, std::span<segment> list) : fd(file), segments(list) {}
+  operation(int file, std::span<segment> list, std::shared_ptr<void const> held)
+    : fd(file), segments(list), keep(std::move(held))
+  {
+  }
 
   int fd;
   std::span<segment> segments;
+  std::shared_ptr<void const> keep;
   exec::promise<std::span<segment>> done;
   operation* next{nullptr};  ///< the request queued behind this one
   std::size_t issued{0};     ///< segments put on the ring so far
@@ -113,7 +117,7 @@ bool io_uring_driver::poke() noexcept { return _queue.enqueue(reinterpret_cast<o
 
 exec::semi_future<std::span<segment>> io_uring_driver::enqueue(io_uring_request request)
 {
-  auto op     = std::make_unique<operation>(request.fd, request.segments);
+  auto op     = std::make_unique<operation>(request.fd, request.segments, std::move(request.keep));
   auto result = op->done.get_semi_future();
   if (!_queue.enqueue(op.get())) { throw std::bad_alloc(); }
   std::ignore = op.release();  // the worker's now

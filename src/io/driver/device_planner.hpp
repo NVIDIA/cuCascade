@@ -21,6 +21,7 @@
 #include <cucascade/error.hpp>
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/concurrent_queue.hpp>
+#include <cucascade/io/driver/planner_options.hpp>
 #include <cucascade/io/driver/segment.hpp>
 
 #include <rmm/cuda_device.hpp>
@@ -260,13 +261,18 @@ class device_planner {
    * @param limit No read reaches this offset of the file, and bytes from there on are not read.
    * @param stream The stream the copies are queued on, behind the work the caller has queued
    *               there (null: the default stream).
+   * @param keep Held until the request is over, its copies too: what keeps @p file open, say.
+   * @param budget The staging the request's chunks may hold at once, shared with the other
+   *               requests that name it (null: no bound).  @p keep keeps it alive.
    * @throws std::invalid_argument when a segment with bytes to read names no memory (the copies
    *         of several requests are queued in one call, which such a one would fail for all)
    */
   [[nodiscard]] exec::semi_future<std::size_t> submit(file_t file,
                                                       std::uint64_t limit,
                                                       std::span<segment const> segments,
-                                                      cudaStream_t stream)
+                                                      cudaStream_t stream,
+                                                      std::shared_ptr<void const> keep = {},
+                                                      staging_budget* budget           = nullptr)
   {
     std::size_t staging = 0;
     for (auto const& seg : segments) {
@@ -279,6 +285,8 @@ class device_planner {
     if (staging == 0) { return exec::make_semi_future(std::size_t{0}); }
     auto request = std::make_unique<job>(
       std::move(file), limit, segments, staging, stream != nullptr ? stream : _own);
+    request->keep   = std::move(keep);
+    request->budget = budget;
     // Bytes that follow each other in the file are one transfer only when they come one after
     // the other: a request whose segments are out of order (cuDF lists a row group's column
     // chunks in the order the columns were selected) is planned from a copy in file order.
@@ -288,6 +296,47 @@ class device_planner {
       std::stable_sort(request->sorted.begin(), request->sorted.end(), by_offset);
       request->segments = request->sorted;
     }
+    return post(std::move(request), stream);
+  }
+
+  /**
+   * @brief Queue copies of bytes that are in pinned host memory already (a cache's, say) to
+   *        the device memory each names.  Never blocks; any thread.
+   *
+   * No staging and no read: the copies are queued like those of a read whose bytes have
+   * arrived, behind the work the caller has on @p stream and in the same calls.  The future is
+   * ready once the last of them is queued, with the bytes they move.
+   *
+   * @param copies The caller's, alive until the future is ready.
+   * @param keep Held until the copies have run: what keeps the host memory as it is.
+   * @throws std::invalid_argument for a copy with bytes and no memory
+   */
+  [[nodiscard]] exec::semi_future<std::size_t> submit_copies(std::span<host_copy const> copies,
+                                                             cudaStream_t stream,
+                                                             std::shared_ptr<void const> keep = {})
+  {
+    std::size_t bytes = 0;
+    for (auto const& copy : copies) {
+      if (copy.size != 0 && (copy.from == nullptr || copy.to == nullptr)) {
+        throw std::invalid_argument("device planner: a copy without memory");
+      }
+      bytes += copy.size;
+    }
+    if (bytes == 0) { return exec::make_semi_future(std::size_t{0}); }
+    auto request = std::make_unique<job>(
+      file_t{}, 0, std::span<segment const>{}, 0, stream != nullptr ? stream : _own);
+    request->copies = copies;
+    request->keep   = std::move(keep);
+    return post(std::move(request), stream);
+  }
+
+ private:
+  struct job;
+
+  /// Hand @p request, made for the caller's @p stream, to the worker.
+  [[nodiscard]] exec::semi_future<std::size_t> post(std::unique_ptr<job> request,
+                                                    cudaStream_t stream)
+  {
     auto result = request->done.get_semi_future();
 
     // A copy queued behind unfinished work of its stream holds up the copies of other streams.
@@ -320,6 +369,7 @@ class device_planner {
     return result;
   }
 
+ protected:
   /// Wait until every request made is done, its copies too.  The worker needs no wake-up for
   /// it: it sleeps only while a read is in flight, and the end of that read wakes it.
   void finish() noexcept
@@ -387,17 +437,21 @@ class device_planner {
     std::span<segment const> segments;  ///< the caller's, or `sorted`: not read once told
     std::vector<segment> sorted;        ///< the caller's in file order, when they were not
     exec::promise<std::size_t> done;
-    job* next{nullptr};         ///< the request made after this one
-    cudaStream_t stream;        ///< where its copies are queued
-    cudaEvent_t gate{nullptr};  ///< where the caller's stream was, when it had work queued
-    std::size_t index{0};       ///< the first segment with bytes no chunk has yet,
-    std::size_t planned{0};     ///< and how many of its bytes some chunk has
-    std::size_t staging;        ///< staging bytes the rest needs
-    std::size_t inflight{0};    ///< chunks out,
-    std::size_t unqueued{0};    ///< and how many of them have no copy queued yet
-    std::size_t bytes{0};       ///< bytes of the copies queued so far
-    std::exception_ptr error;   ///< of the first read or copy that failed
-    bool told{false};           ///< the caller has its answer
+    job* next{nullptr};                 ///< the request made after this one
+    cudaStream_t stream;                ///< where its copies are queued
+    cudaEvent_t gate{nullptr};          ///< where the caller's stream was, when it had work queued
+    std::size_t index{0};               ///< the first segment with bytes no chunk has yet,
+    std::size_t planned{0};             ///< and how many of its bytes some chunk has
+    std::size_t staging;                ///< staging bytes the rest needs
+    std::size_t inflight{0};            ///< chunks out,
+    std::size_t unqueued{0};            ///< and how many of them have no copy queued yet
+    std::size_t bytes{0};               ///< bytes of the copies queued so far
+    std::span<host_copy const> copies;  ///< instead of segments: bytes in host memory already,
+    std::size_t copy_index{0};          ///< and the first of them no chunk has yet
+    std::exception_ptr error;           ///< of the first read or copy that failed
+    bool told{false};                   ///< the caller has its answer
+    std::shared_ptr<void const> keep;   ///< the caller's, until the request is deleted
+    staging_budget* budget{nullptr};    ///< what its chunks may hold at once, or null
   };
 
   /// `size` bytes for `dst`, found `offset` bytes into what host segment `host` read.
@@ -417,6 +471,7 @@ class device_planner {
     exec::semi_future<std::span<segment>> read;
     std::size_t runs{0};        ///< file ranges it reads that do not follow each other
     std::size_t bytes{0};       ///< what the read got of the bytes wanted: to copy
+    std::size_t held{0};        ///< staging bytes of its lease, counted in its request's budget
     chunk* batched{nullptr};    ///< the next chunk whose copies were queued with this one's
     std::size_t part_begin{0};  ///< its copies, among those of the chunks waiting to be queued
     std::size_t part_end{0};
@@ -488,10 +543,24 @@ class device_planner {
     }
 
     // Start chunks of the oldest request for the transfers the reader has room for, for as
-    // long as there is staging.
-    while (_pending != nullptr && free_slots != 0 && !_idle.empty()) {
+    // long as there is staging.  Copies of bytes in host memory need neither.
+    while (_pending != nullptr && !_idle.empty()) {
       auto* const request = _pending;
-      auto lease          = self().acquire(request->staging);
+      if (!request->copies.empty()) {
+        auto& c = *_idle.back();
+        _idle.pop_back();
+        attach(c, *request);
+        continue;
+      }
+      if (free_slots == 0) { break; }
+      auto want = request->staging;
+      if (auto const* const budget = request->budget; budget != nullptr) {
+        // A budget that is spent still lets one chunk of a block go at a time.
+        if (budget->held != 0 && budget->held >= budget->cap) { break; }
+        want = std::min(
+          want, std::max(budget->cap - std::min(budget->cap, budget->held), self().block_size()));
+      }
+      auto lease = self().acquire(want);
       if (!lease) { break; }  // none to be had: some comes back with a chunk
       auto& c = *_idle.back();
       _idle.pop_back();
@@ -499,6 +568,10 @@ class device_planner {
       // A lease is taken for what the request still needs; the chunk may hold less (as many
       // ranges as the reader had room for), and the rest of the lease serves the next chunk.
       self().trim(c.lease, used);
+      if (request->budget != nullptr) {
+        c.held = c.lease.blocks().size() * self().block_size();
+        request->budget->held += c.held;
+      }
       free_slots -= std::min(free_slots, transfers(c));
       if (request->index == request->segments.size()) { _pending = request->next; }
       try {
@@ -643,6 +716,38 @@ class device_planner {
       request.planned += take;
     }
     return used;
+  }
+
+  /// Give @p c the next copies of @p request, whose bytes are in host memory: as many as a
+  /// chunk has parts for.  They join the pass's batch like those of a chunk that was read.
+  void attach(chunk& c, job& request) noexcept
+  {
+    c.owner = &request;
+    c.host.clear();
+    c.parts.clear();
+    c.runs  = 0;
+    c.bytes = 0;
+    ++request.inflight;
+    ++request.unqueued;
+    while (request.copy_index < request.copies.size() && c.parts.size() < c.parts.capacity()) {
+      auto const& copy = request.copies[request.copy_index++];
+      if (copy.size == 0) { continue; }
+      c.host.push_back({0, copy.size, const_cast<std::byte*>(copy.from)});
+      c.parts.push_back({copy.to, c.host.size() - 1, 0, copy.size});
+      c.bytes += copy.size;
+    }
+    if (request.copy_index == request.copies.size()) { _pending = request.next; }
+    if (c.bytes == 0 || request.error != nullptr) {
+      drop(c);
+    } else if (!_copies) {
+      --request.unqueued;
+      request.bytes += c.bytes;
+      release(c);
+    } else if (passed(request)) {
+      batch(c);
+    } else {
+      _waiting.push_back(&c);
+    }
   }
 
   /// The read of @p c is over: its copies join the pass's batch, unless the caller's stream is
@@ -860,7 +965,10 @@ class device_planner {
       if (request.inflight != 0) { return; }
       request.done.set_exception(request.error);
     } else {
-      if (request.unqueued != 0 || request.index != request.segments.size()) { return; }
+      if (request.unqueued != 0 || request.index != request.segments.size() ||
+          request.copy_index != request.copies.size()) {
+        return;
+      }
       request.done.set_value(std::size_t{request.bytes});
     }
     request.told = true;
@@ -879,6 +987,7 @@ class device_planner {
   {
     auto* const request = c.owner;
     c.owner             = nullptr;
+    if (request->budget != nullptr) { request->budget->held -= std::exchange(c.held, 0); }
     c.lease.reset();
     _idle.push_back(&c);
     --request->inflight;

@@ -108,6 +108,39 @@ TEST_CASE("cufile_writer writes every segment from device memory", "[io][driver]
   CHECK(write.wrote(file.file.contents()));
 }
 
+TEST_CASE("a registered buffer takes a read from a cufile driver made after another is gone",
+          "[io][driver][cufile]")
+{
+  REQUIRE_CUFILE();
+  auto const* const api = cufile_api::get();
+  registered_file written(megabyte);
+  registered_file file(megabyte);
+  device_bytes memory(megabyte);
+  REQUIRE(api->buf_register(memory.data, megabyte, 0).err == CU_FILE_SUCCESS);
+  segment whole{0, megabyte, memory.data};
+  auto options = [&] {
+    cufile_options made;
+    made.lanes = 2;
+    made.registered_buffers.emplace_back(memory.data, megabyte);
+    return made;
+  };
+  // libcufile 1.17 moves nothing, and reports success, for the first transfer of a stream
+  // registered after another was deregistered: the lanes' streams outlive their driver.
+  for (int round = 0; round < 3; ++round) {
+    CAPTURE(round);
+    if (round == 1) {
+      cufile_writer writer{options()};
+      std::ignore = writer.enqueue({written.handle, memory.stream, {&whole, 1}}).get(patience);
+    }
+    REQUIRE(cudaMemset(memory.data, 0xEE, megabyte) == cudaSuccess);
+    cufile_reader reader{options()};
+    std::ignore    = reader.enqueue({file.handle, memory.stream, {&whole, 1}}).get(patience);
+    auto const got = memory.download();
+    CHECK(holds_file_bytes(got.data(), 0, megabyte));
+  }
+  REQUIRE(api->buf_deregister(memory.data).err == CU_FILE_SUCCESS);
+}
+
 TEST_CASE("cufile drivers run more segments than they have lanes", "[io][driver][cufile]")
 {
   REQUIRE_CUFILE();

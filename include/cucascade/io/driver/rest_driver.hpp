@@ -25,6 +25,8 @@
 #include <cucascade/io/rest/authorizer.hpp>
 #include <cucascade/io/rest/config.hpp>
 
+#include <sys/uio.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +36,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -83,6 +86,40 @@ struct rest_read_request {
   rest_object const* object{nullptr};
   /// The caller's, and alive until the future is ready.
   std::span<segment> segments;
+  /// Held until nothing of the request is in flight: what keeps @c object alive, say.
+  std::shared_ptr<void const> keep{};
+};
+
+/// Whether @p etag is a validator the store compares byte for byte, so that a read can be made
+/// conditional on it: quoted, and not a weak one.
+[[nodiscard]] bool strong_etag(std::string_view etag) noexcept;
+
+/**
+ * @brief Where the bytes of an object come from when they are not all in memory at once: the
+ *        writer asks for them a part at a time.  Called on the writer's worker only.
+ */
+class rest_write_source {
+ public:
+  /**
+   * @brief The memory of part @p part (from 1): bytes [@p offset, @p offset + @p size) of the
+   *        object, appended to @p memory in order.
+   *
+   * False when the bytes are not there yet: the writer asks again whenever its worker passes
+   * with a connection to spare (a reap hook that returns true, or a poke, gets a pass).  Memory
+   * given stays as it is until `landed(part)`, or until the write's future is ready.  The write
+   * fails with what this throws.
+   */
+  [[nodiscard]] virtual bool take(unsigned part,
+                                  std::uint64_t offset,
+                                  std::uint64_t size,
+                                  std::vector<iovec>& memory) = 0;
+
+  /// The store has part @p part of an upload in parts: its memory is the source's again.  An
+  /// object that went in one PUT has none: its future tells.
+  virtual void landed(unsigned part) noexcept = 0;
+
+ protected:
+  ~rest_write_source() = default;
 };
 
 /// The segments one object is made of.
@@ -95,6 +132,11 @@ struct rest_write_request {
   std::span<segment> segments;
   /// Fail with @c std::errc::file_exists when the key is taken, instead of replacing it.
   bool create_new{false};
+  /// When set, the object's bytes come from it, `bytes` of them, as the upload goes on, and
+  /// `segments` is empty: the future then yields no segments.  The caller's, and alive until
+  /// the future is ready.
+  rest_write_source* source{nullptr};
+  std::uint64_t bytes{0};
 };
 
 /// The end of an object, see @c rest_reader::tail.
@@ -263,7 +305,8 @@ class rest_writer final : public rest_driver {
    * good; a commit whose answer was lost and that cannot be told from another writer's fails
    * with "outcome unknown".
    *
-   * @throws std::invalid_argument when the segments are not the object's bytes in order
+   * @throws std::invalid_argument when the segments are not the object's bytes in order, or
+   *         come with a source
    */
   [[nodiscard]] exec::semi_future<std::span<segment>> enqueue(rest_write_request request);
 
