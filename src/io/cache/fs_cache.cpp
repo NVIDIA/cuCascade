@@ -115,6 +115,7 @@ struct cache_generation {
 namespace {
 using size_terminal = exec::invocable<void(exec::try_t<std::size_t>&&) &&>;
 
+#ifdef CUCASCADE_HAS_LEGACY_IO
 [[nodiscard]] bool resident_covers(cached_chunk const& chunk,
                                    chunk_fill const& required,
                                    std::size_t chunk_size) noexcept
@@ -134,6 +135,7 @@ using size_terminal = exec::invocable<void(exec::try_t<std::size_t>&&) &&>;
   }
   return true;
 }
+#endif  // CUCASCADE_HAS_LEGACY_IO
 
 /// What one @ref reclaim_chunk_buffers pass did: chunks whose buffers went back
 /// to the pool, and chunks that hold a buffer it could not take (pinned,
@@ -248,6 +250,7 @@ struct generation_deleter {
   }
 };
 
+#ifdef CUCASCADE_HAS_LEGACY_IO
 /// One chunk-sized piece of a device read: resident (no destination, no IO), a load into the
 /// claimed @c chunk, or a miss the reactor stages (no chunk).
 struct device_piece {
@@ -484,6 +487,7 @@ void build_device_slices(std::vector<device_piece>& pieces,
     }
   }
 }
+#endif  // CUCASCADE_HAS_LEGACY_IO
 }  // namespace
 
 struct fs_cache::cached_copy_retirement {
@@ -552,6 +556,47 @@ cache_handle::cache_handle(prefetch_request req,
 {
 }
 
+/// What a handle pinned and claimed through the front end without I/O.  Shared with the
+/// reads and copies that use it (cache_handle::pins), which only keep it alive: the handle's
+/// thread is the one that changes it.
+struct cache_handle::held {
+  /// Keeps the chunks alive, and the cache waiting at its end, while their memory is in use.
+  std::shared_ptr<cache_generation> generation;
+  exec::completion_controller::slot lifetime;
+  std::shared_ptr<producer_stage> producer;
+  /// One per chunk of the request: 0 neither, 1 pinned, 2 claimed.
+  std::vector<std::uint8_t> state;
+  std::vector<cached_chunk*> pinned;
+  std::vector<chunk_view> hits;  ///< sorted by offset
+  std::vector<cached_chunk*> claimed;
+  std::vector<chunk_view> fills;  ///< index-parallel with `claimed`
+  std::size_t unbacked{0};
+
+  held()                       = default;
+  held(held const&)            = delete;
+  held& operator=(held const&) = delete;
+
+  /// The claims go back unread: nothing was published.
+  void fail_claims() noexcept
+  {
+    if (claimed.empty()) { return; }
+    for (auto* chunk : claimed) {
+      std::ignore = chunk->state.mark_load_failed();
+    }
+    claimed.clear();
+    fills.clear();
+    if (producer) { std::ignore = producer->mark_load_failed(); }
+  }
+
+  ~held()
+  {
+    fail_claims();
+    for (auto* chunk : pinned) {
+      chunk->state.release_read();
+    }
+  }
+};
+
 cache_handle::~cache_handle()
 {
   if (_req.consumer) { _req.consumer->mark_disposed(); }
@@ -560,15 +605,33 @@ cache_handle::~cache_handle()
 cache_handle::cache_handle(cache_handle&& o) noexcept
   : _generation(std::move(o._generation)),
     _req(std::move(o._req)),
-    _demand_wait_ns(o._demand_wait_ns.exchange(0, std::memory_order_relaxed))
+    _demand_wait_ns(o._demand_wait_ns.exchange(0, std::memory_order_relaxed)),
+    _held(std::move(o._held))
 {
   o._req = {};
 }
+
+std::span<chunk_view const> cache_handle::hits() const noexcept
+{
+  return _held ? std::span<chunk_view const>{_held->hits} : std::span<chunk_view const>{};
+}
+
+std::span<chunk_view const> cache_handle::fills() const noexcept
+{
+  return _held ? std::span<chunk_view const>{_held->fills} : std::span<chunk_view const>{};
+}
+
+std::size_t cache_handle::unbacked_bytes() const noexcept { return _held ? _held->unbacked : 0; }
+
+std::shared_ptr<void const> cache_handle::pins() const noexcept { return _held; }
+
+void cache_handle::unpin() noexcept { _held.reset(); }
 
 cache_handle& cache_handle::operator=(cache_handle&& o) noexcept
 {
   if (this != &o) {
     if (_req.consumer) { _req.consumer->mark_disposed(); }
+    _held       = std::move(o._held);
     _req        = std::move(o._req);
     o._req      = {};
     _generation = std::move(o._generation);
@@ -721,7 +784,7 @@ fs_cache::fs_cache(cucascade::memory::memory_reservation_manager& reservation_ma
       reservation_manager, cfg.min_prefetching_budget_fraction, cfg.eviction_threshold_fraction)),
     _io_ctx(io_ctx),
     _topology_index(std::move(topology_index)),
-    _armed(_io_ctx->can_use_fs_cache()),
+    _armed(_io_ctx == nullptr || _io_ctx->can_use_fs_cache()),
     _retire_mtx(std::make_shared<std::shared_mutex>())
 {
   _chunk_size          = _pool->chunk_size();
@@ -835,11 +898,18 @@ fs_cache::~fs_cache()
 
 std::shared_ptr<cache_generation> fs_cache::get_or_create_generation(const io_object& obj)
 {
+  return get_or_create_generation(obj.identity_cache_key(), obj.object_path(), obj.size(), &obj);
+}
+
+std::shared_ptr<cache_generation> fs_cache::get_or_create_generation(std::string const& key,
+                                                                     std::string const& path,
+                                                                     std::size_t size,
+                                                                     const io_object* obj)
+{
   // Keyed by the object's identity, not its locator: separate opens of an
   // unchanged file (equal local stat identity) share one generation, so
   // adjacent splits share their boundary chunks, while a replaced file or a
   // new object version gets a new generation that retires the old one.
-  auto const key = obj.identity_cache_key();
   {
     std::shared_lock lk(_map_mtx);
     if (auto it = _file_cache.find(key); it != _file_cache.end()) { return it->second; }
@@ -852,7 +922,7 @@ std::shared_ptr<cache_generation> fs_cache::get_or_create_generation(const io_ob
     auto it = _file_cache.find(key);
     if (it != _file_cache.end()) { return it->second; }
 
-    auto& family = _generations_by_path[obj.object_path()];
+    auto& family = _generations_by_path[path];
     std::erase_if(family, [](auto const& weak) { return weak.expired(); });
     for (auto const& weak : family) {
       // An invalidated generation holds bytes from before a write: never reuse it.
@@ -862,17 +932,16 @@ std::shared_ptr<cache_generation> fs_cache::get_or_create_generation(const io_ob
       }
     }
 
-    created              = std::shared_ptr<cache_generation>(new cache_generation(),
+    created            = std::shared_ptr<cache_generation>(new cache_generation(),
                                                 generation_deleter{_pool, _retire_mtx});
-    created->file_size   = obj.size();
-    created->io_obj      = obj.shared_from_this();
+    created->file_size = size;
+    if (obj != nullptr) { created->io_obj = obj->shared_from_this(); }
     created->key         = key;
-    created->object_path = obj.object_path();
+    created->object_path = path;
     created->chunk_size  = _chunk_size;
     // One slot per chunk-aligned position in the file — the same capacity the
     // sorted chunk vector used to reserve, but indexable instead of searchable.
-    auto const n_slots =
-      obj.size() / _chunk_size + static_cast<size_t>(obj.size() % _chunk_size != 0);
+    auto const n_slots = size / _chunk_size + static_cast<size_t>(size % _chunk_size != 0);
     created->slots.assign(n_slots, nullptr);
     created->reclaim_claimed.reserve(n_slots);
     created->reclaim_batch.reserve(n_slots);
@@ -1026,9 +1095,50 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
 {
   if (!_armed) { return cache_handle(); }
 
-  auto generation = get_or_create_generation(obj);
-  auto& file      = *generation;
+  std::vector<range> asked;
+  asked.reserve(ranges.size());
+  for (const auto& r : ranges) {
+    if (r.offset() < 0 || r.size() <= 0) { continue; }
+    asked.push_back({static_cast<size_t>(r.offset()), static_cast<size_t>(r.size())});
+  }
+  return advise(get_or_create_generation(obj),
+                obj.shared_from_this(),
+                asked,
+                std::max<size_t>(1, _io_ctx->min_alignment_requirement()),
+                _io_ctx->merge_gap_size(),
+                gpu_id,
+                eviction_priority);
+}
 
+cache_handle fs_cache::fadvise(file::file_identity const& file,
+                               std::span<range const> ranges,
+                               int gpu,
+                               std::size_t alignment,
+                               std::size_t gap,
+                               std::uint8_t eviction_priority)
+{
+  if (!_armed) { return cache_handle(); }
+  return advise(
+    get_or_create_generation(
+      file.id.cache_key(file.uri), file.uri, static_cast<std::size_t>(file.id.size), nullptr),
+    nullptr,
+    ranges,
+    std::max<std::size_t>(1, alignment),
+    gap,
+    gpu >= 0 ? std::optional<int>{gpu} : std::nullopt,
+    eviction_priority);
+}
+
+cache_handle fs_cache::advise(std::shared_ptr<cache_generation> generation,
+                              std::shared_ptr<const io_object> obj,
+                              std::span<range const> ranges,
+                              std::size_t alignment,
+                              std::size_t gap,
+                              std::optional<int> gpu_id,
+                              std::uint8_t eviction_priority)
+{
+  auto& file               = *generation;
+  auto const size          = file.file_size;
   const size_t chunk_bytes = _chunk_size;
 
   // Normalise the request set to what the backend actually addresses BEFORE
@@ -1040,24 +1150,19 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
   // what stops a chunk being touched by several small ranges anchored to
   // opposite edges -- `merge` folds those to a whole-chunk fill, and the whole
   // chunk is then read to serve a few kilobytes.
-  auto const alignment = std::max<size_t>(1, _io_ctx->min_alignment_requirement());
-  auto const gap       = _io_ctx->merge_gap_size();
-
   std::vector<std::pair<size_t, size_t>> spans;  // [lo, hi), aligned and EOF-clamped
   spans.reserve(ranges.size());
   for (const auto& r : ranges) {
-    if (r.offset() < 0 || r.size() <= 0) { continue; }
-    auto const lo = static_cast<size_t>(r.offset());
-    if (lo >= obj.size()) { continue; }
+    auto const lo = r.offset;
+    if (r.size == 0 || lo >= size) { continue; }
 
-    auto const requested    = static_cast<size_t>(r.size());
-    auto const logical_size = std::min(requested, obj.size() - lo);
+    auto const logical_size = std::min(r.size, size - lo);
     auto const logical_hi   = lo + logical_size;
     auto const aligned_lo   = lo - (lo % alignment);
     auto aligned_hi         = logical_hi;
     if (auto const remainder = aligned_hi % alignment; remainder != 0) {
       auto const delta = alignment - remainder;
-      aligned_hi       = delta > obj.size() - aligned_hi ? obj.size() : aligned_hi + delta;
+      aligned_hi       = delta > size - aligned_hi ? size : aligned_hi + delta;
     }
     if (aligned_hi > aligned_lo) { spans.emplace_back(aligned_lo, aligned_hi); }
   }
@@ -1106,7 +1211,7 @@ cache_handle fs_cache::initiate_prefetching_request(const io_object& obj,
   }
 
   prefetch_request req;
-  req.obj        = obj.shared_from_this();
+  req.obj        = std::move(obj);
   req.producer   = std::make_shared<producer_stage>();
   req.consumer   = std::make_shared<consumer_stage>();
   req.failure    = std::make_shared<prefetch_failure_slot>();
@@ -1434,6 +1539,7 @@ std::vector<staged_extent> fs_cache::pin_resident(const io_object& obj,
   return out;
 }
 
+#ifdef CUCASCADE_HAS_LEGACY_IO
 exec::semi_future<std::size_t> fs_cache::host_read_async(const io_object& obj,
                                                          size_t offset,
                                                          size_t size,
@@ -1866,6 +1972,7 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   if (has_backend || has_cached) { return result_future; }
   return exec::make_semi_future<std::size_t>(logical_bytes);
 }
+#endif  // CUCASCADE_HAS_LEGACY_IO
 
 void fs_cache::poll_event_retirements() noexcept
 {
@@ -2197,6 +2304,105 @@ prepare_result fs_cache::prepare(cache_handle& handle, bool wait_for_eviction)
   return prepare_request(handle._req, wait_for_eviction);
 }
 
+std::size_t fs_cache::pin(cache_handle& handle)
+{
+  auto& req = handle._req;
+  if (!req || !req.chunks || !req.required_fills ||
+      req.required_fills->size() != req.chunks->size()) {
+    return 0;
+  }
+  auto const& chunks   = *req.chunks;
+  auto const& required = *req.required_fills;
+  auto const file_size = handle._generation->file_size;
+  // What a fill covers of the file: the last chunk ends with it.
+  auto const span_of = [&](chunk_fill fill, cached_chunk const& chunk) {
+    auto [lo, hi] = fill_span(fill, chunk.offset, _chunk_size);
+    return std::pair{lo, std::min(hi, file_size)};
+  };
+
+  if (!handle._held) {
+    auto held        = std::make_shared<cache_handle::held>();
+    held->generation = handle._generation;
+    held->producer   = req.producer;
+    held->state.assign(chunks.size(), 0);
+    held->pinned.reserve(chunks.size());
+    held->hits.reserve(chunks.size());
+    held->claimed.reserve(chunks.size());
+    held->fills.reserve(chunks.size());
+    held->lifetime = acquire_inflight_io();
+    handle._held   = std::move(held);
+  }
+  auto& held = *handle._held;
+  // A cache that is shutting down hands out no memory: everything is the caller's to read.
+  bool const open = static_cast<bool>(held.lifetime);
+
+  std::size_t missing = 0;
+  held.unbacked       = 0;
+  bool pinned_more    = false;
+  bool claimed_more   = false;
+  for (std::size_t i = 0; i < chunks.size(); ++i) {
+    auto* const chunk = chunks[i];
+    if (held.state[i] == 1) { continue; }
+    if (held.state[i] == 2) {
+      // Claimed by an earlier call and not inserted yet: still the caller's to read.
+      continue;
+    }
+    auto const [lo, hi] = span_of(required[i], *chunk);
+    if (lo >= hi) { continue; }
+    chunk_fill fill;
+    if (open && chunk->state.try_pin_covering(chunk->offset, _chunk_size, lo, hi)) {
+      held.state[i] = 1;
+      held.pinned.push_back(chunk);
+      held.hits.push_back({lo, hi - lo, chunk->data + (lo - chunk->offset)});
+      pinned_more = true;
+    } else if (open && chunk->state.take_loading(fill)) {
+      // The claim's own extent, which other requests may have widened: publishing says that
+      // all of it was read.
+      auto const [from, to] = span_of(fill, *chunk);
+      held.state[i]         = 2;
+      held.claimed.push_back(chunk);
+      held.fills.push_back({from, to - from, chunk->data + (from - chunk->offset)});
+      claimed_more = true;
+    } else {
+      held.unbacked += hi - lo;
+    }
+  }
+  if (pinned_more) { std::ranges::sort(held.hits, {}, &chunk_view::offset); }
+  if (claimed_more) { std::ignore = req.producer->mark_loading(); }
+  for (auto const& fill : held.fills) {
+    missing += fill.size;
+  }
+  return missing + held.unbacked;
+}
+
+void fs_cache::insert(cache_handle& handle, bool ok) noexcept
+{
+  if (!handle._held || handle._held->claimed.empty()) { return; }
+  auto& held = *handle._held;
+  if (!ok) {
+    for (std::size_t i = 0; i < held.state.size(); ++i) {
+      if (held.state[i] == 2) { held.state[i] = 0; }
+    }
+    held.fail_claims();
+    return;
+  }
+  for (std::size_t i = 0; i < held.claimed.size(); ++i) {
+    // A claim is this handle's alone, so the chunk is still loading.
+    if (held.claimed[i]->state.mark_cached_pinned()) {
+      held.pinned.push_back(held.claimed[i]);
+      held.hits.push_back(held.fills[i]);
+    }
+  }
+  for (auto& state : held.state) {
+    if (state == 2) { state = 1; }
+  }
+  held.claimed.clear();
+  held.fills.clear();
+  std::ranges::sort(held.hits, {}, &chunk_view::offset);
+  std::ignore = handle._req.producer->mark_ready();
+}
+
+#ifdef CUCASCADE_HAS_LEGACY_IO
 bool fs_cache::prefetch(cache_handle& handle,
                         exec::invocable<void(prefetch_result) noexcept> on_done)
 {
@@ -2310,6 +2516,7 @@ bool fs_cache::prefetch(cache_handle& handle,
   std::move(io_future).install_callback(std::move(terminal));
   return true;
 }
+#endif  // CUCASCADE_HAS_LEGACY_IO
 
 void fs_cache::evict_loop(const std::stop_token& st)
 {

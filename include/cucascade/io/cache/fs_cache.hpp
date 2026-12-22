@@ -28,6 +28,7 @@
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/concurrent_queue.hpp>
 #include <cucascade/io/execution/staged_result.hpp>
+#include <cucascade/io/file/hints.hpp>
 #include <cucascade/io/range.hpp>
 
 #include <algorithm>
@@ -230,6 +231,13 @@ using cache_request = std::variant<prefetch_request, eviction_request>;
 
 using request_queue_type = blocking_concurrent_queue<cache_request>;
 
+/// Bytes [`offset`, `offset + size`) of a file, in a chunk of the cache, at `data`.
+struct chunk_view {
+  std::size_t offset{0};
+  std::size_t size{0};
+  std::uint8_t* data{nullptr};
+};
+
 class cache_handle {
  public:
   cache_handle() noexcept = default;
@@ -289,14 +297,36 @@ class cache_handle {
 
   explicit operator bool() const noexcept;
 
+  // -- What fs_cache::pin and fs_cache::insert left with the handle.  One thread at a time.
+
+  /// The cached bytes the handle has pinned, by file offset: readable until @ref unpin, the
+  /// end of the handle, or the end of whoever holds @ref pins, whichever is last.
+  [[nodiscard]] std::span<chunk_view const> hits() const noexcept;
+  /// The bytes @c fs_cache::pin claimed for the caller to read, each into its `data`, all of
+  /// them or none: empty again after @c fs_cache::insert.
+  [[nodiscard]] std::span<chunk_view const> fills() const noexcept;
+  /// Bytes of the request that are neither pinned nor claimed: another reader is loading
+  /// them, or they have no chunk memory.  The caller reads them into memory of its own.
+  [[nodiscard]] std::size_t unbacked_bytes() const noexcept;
+  /// Keeps what the handle has pinned and claimed as it is for as long as it is held: for a
+  /// read that fills the claims, or a copy that reads the hits, and may outlast the handle.
+  /// Claims never published go back, unread, with its last holder.  Null before
+  /// @c fs_cache::pin.
+  [[nodiscard]] std::shared_ptr<void const> pins() const noexcept;
+  /// Let go of the pins and of claims not published; the request stays, and can be pinned
+  /// again.
+  void unpin() noexcept;
+
  private:
   friend class fs_cache;
+  struct held;
 
   cache_handle(prefetch_request req, std::shared_ptr<cache_generation> generation) noexcept;
 
   std::shared_ptr<cache_generation> _generation;
   prefetch_request _req;
   std::atomic<std::uint64_t> _demand_wait_ns{0};
+  std::shared_ptr<held> _held;  ///< the pins and claims of the front end without I/O
 };
 
 // ---------------------------------------------------------------------------
@@ -324,6 +354,8 @@ class fs_cache {
  public:
   using byte_range = cucascade::io::byte_range;
 
+  /// @param io_ctx The context whose reads the cache serves and fills, or null for a cache
+  ///               used only through the front end without I/O (@ref fadvise).
   fs_cache(cucascade::memory::memory_reservation_manager& reservation_manager,
            ioctx* io_ctx,
            const config& cfg,
@@ -341,6 +373,72 @@ class fs_cache {
   /// outside the cache.
   [[nodiscard]] std::size_t chunk_size() const noexcept { return _chunk_size; }
 
+  // -- The front end without I/O ----------------------------------------------
+  //
+  // For a caller that reads files itself (cucascade::io::file::io_context): the cache keeps
+  // the chunks, their memory and their eviction, and never touches a file.  A job goes
+  //
+  //   fadvise -> prepare -> pin -> [read handle.fills()] -> insert -> [use handle.hits()]
+  //
+  // and a job that finds everything cached stops after pin.  These calls and those of a
+  // datasource over the same file must not be mixed.
+
+  /**
+   * @brief Name the bytes a job will read of @p file, as the chunks that hold them.
+   *
+   * Nothing is allocated and nothing is pinned.  A file whose identity differs from the one
+   * the cache holds for its name retires what the cache holds.
+   *
+   * @param ranges Any order; clipped at the end of the file.
+   * @param gpu The GPU the bytes go to, for the NUMA node of the chunks; -1 for the caller's.
+   * @param alignment What the caller's reads are rounded to (4096 for O_DIRECT).
+   * @param gap Ranges this close are taken as one.
+   * @return An empty handle when the cache is not in use.
+   */
+  [[nodiscard]] cache_handle fadvise(file::file_identity const& file,
+                                     std::span<range const> ranges,
+                                     int gpu,
+                                     std::size_t alignment          = 1,
+                                     std::size_t gap                = 0,
+                                     std::uint8_t eviction_priority = 0);
+
+  /// Attach memory to the chunks of @p handle's request that have none, so that @ref pin can
+  /// claim them for the caller to fill; chunks without memory are read around.
+  ///
+  /// @p wait_for_eviction lets the call wait for the evictor to hand chunks back
+  /// rather than fail on a momentarily empty pool.  Callers that can afford to
+  /// stall -- the readahead, whose whole job is to be ahead -- should; callers
+  /// on a read path should not.
+  ///
+  /// @return why the request was or was not prepared. Allocation failure leaves
+  ///         the request queued and retryable; a nonblocking failure also
+  ///         requests asynchronous eviction. Falling behind abandons it.
+  prepare_result prepare(cache_handle& handle, bool wait_for_eviction);
+
+  /**
+   * @brief Pin the chunks of @p handle that hold their bytes, and claim those that have
+   *        memory and no bytes for the caller to fill.
+   *
+   * Afterwards @c handle.hits() are readable and @c handle.fills() are the caller's to read,
+   * exactly as given; a chunk another reader is filling is neither.  May be called again:
+   * it then looks only at chunks it has neither pinned nor claimed.
+   *
+   * @return Bytes of the request still to be read: the fills and the unbacked bytes.
+   */
+  [[nodiscard]] std::size_t pin(cache_handle& handle);
+
+  /**
+   * @brief The caller read every fill of @p handle (@p ok), or failed to.
+   *
+   * Read: the fills are published to every reader and join the handle's hits, pinned.
+   * Failed: nothing is published; the chunks keep their memory for a later reader.
+   * Any thread, and no cache needed: the reader's completion calls it where it runs.
+   */
+  static void insert(cache_handle& handle, bool ok) noexcept;
+
+  // The reads below are the legacy front end: they issue I/O through the ioctx the cache was
+  // made with.  With the drivers the cache does none (see fadvise, prepare, pin and insert).
+#ifdef CUCASCADE_HAS_LEGACY_IO
   // The priority selects the reactor queue for ranges the cache must fetch.
   // Demand reads default to high and prefetch uses low. Host reads also carry
   // a preferred NUMA node for dispatching each range.
@@ -417,6 +515,7 @@ class fs_cache {
   {
     return host_read_ranges_async(obj, slices, handle, io_req_hint{.priority = priority});
   }
+#endif
 
   /**
    * @brief Pin what the cache holds of @p ranges right now, extent by extent.
@@ -439,6 +538,7 @@ class fs_cache {
   [[nodiscard]] std::vector<staged_extent> pin_resident(const io_object& obj,
                                                         std::span<const range> ranges);
 
+#ifdef CUCASCADE_HAS_LEGACY_IO
   /// Issue prefetch IO for @p handle's request.  @p on_done fires exactly once
   /// with the outcome — inline when no IO is issued, otherwise from the IO
   /// completion. @c covered is the conservative, unpinned residency evidence
@@ -449,6 +549,7 @@ class fs_cache {
   /// nothing was claimable (every chunk already resident or loading for
   /// another reader).
   bool prefetch(cache_handle& handle, exec::invocable<void(prefetch_result) noexcept> on_done);
+#endif
 
   /// Test-only hook run inside @ref prefetch after the producer is published
   /// as loading and before any chunk is claimed, with no cache lock held.
@@ -678,24 +779,14 @@ class fs_cache {
                                                           std::optional<int> gpu_id      = {},
                                                           std::uint8_t eviction_priority = 0);
 
-  /// Attach staging buffers to @p handle's request, so a following @ref prefetch
-  /// has chunks it can claim: a chunk without a buffer cannot be taken for
-  /// loading, and a prefetch over one issues no IO and settles `ready` having
-  /// done nothing.
-  ///
-  /// @p wait_for_eviction lets the call wait for the evictor to hand chunks back
-  /// rather than fail on a momentarily empty pool.  Callers that can afford to
-  /// stall -- the readahead, whose whole job is to be ahead -- should; callers
-  /// on a read path should not.
-  ///
-  /// Private, and reached only through @c datasource (which the readahead
-  /// drives via @c scan_info::prepare_for_prefetching): preparing is part of the
-  /// fadvise-owned request lifecycle, not something an arbitrary caller starts.
-  ///
-  /// @return why the request was or was not prepared. Allocation failure leaves
-  ///         the request queued and retryable; a nonblocking failure also
-  ///         requests asynchronous eviction. Falling behind abandons it.
-  prepare_result prepare(cache_handle& handle, bool wait_for_eviction);
+  /// The request of @ref initiate_prefetching_request and @ref fadvise over @p generation.
+  [[nodiscard]] cache_handle advise(std::shared_ptr<cache_generation> generation,
+                                    std::shared_ptr<const io_object> obj,
+                                    std::span<range const> ranges,
+                                    std::size_t alignment,
+                                    std::size_t gap,
+                                    std::optional<int> gpu_id,
+                                    std::uint8_t eviction_priority);
 
   [[nodiscard]] prepare_result prepare_request(prefetch_request& req,
                                                bool wait_for_eviction = false);
@@ -768,6 +859,12 @@ class fs_cache {
   void reclaim_all_chunks() noexcept;
 
   std::shared_ptr<cache_generation> get_or_create_generation(const io_object& obj);
+  /// As above by what names the generation: its key, the path its versions share and its
+  /// size.  @p obj is null for a file of the front end without I/O.
+  std::shared_ptr<cache_generation> get_or_create_generation(std::string const& key,
+                                                             std::string const& path,
+                                                             std::size_t size,
+                                                             const io_object* obj);
 
   void reclaim_idle_chunks(cache_generation& generation) noexcept;
 

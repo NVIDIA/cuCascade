@@ -548,6 +548,24 @@ class chunk_state {
   /// this is the release half of the pair @ref acquire_read completes.
   [[nodiscard]] bool mark_cached() noexcept { return transition(loading, cached); }
 
+  /// loading → in_use with one pin: the loader publishes its fill and goes on reading it, with
+  /// no instant in between at which a reclaimer could take the chunk.  Pair it with
+  /// @ref release_read.
+  [[nodiscard]] bool mark_cached_pinned() noexcept
+  {
+    std::uint64_t cur = _w.load(std::memory_order_acquire);
+    for (;;) {
+      if ((cur & (STATE_MASK | PIN_MASK)) != static_cast<std::uint64_t>(loading)) { return false; }
+      std::uint64_t const next = (cur & ~(STATE_MASK | PIN_MASK)) |
+                                 static_cast<std::uint64_t>(in_use) |
+                                 (std::uint64_t{1} << PIN_SHIFT);
+      if (_w.compare_exchange_weak(
+            cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return true;
+      }
+    }
+  }
+
   /// loading → allocated (IO-failure revert).  The buffer stays attached so a
   /// later reader can retry the load without a fresh queue/allocate roundtrip.
   /// The recorded extent is left alone: `allocated` is not readable, and the
