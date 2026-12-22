@@ -744,8 +744,8 @@ tier allocator (GPU/HOST/DISK)              memory_space::make_reservation()
          | reservation released                       |
          | -> arena destructor                        |
          | -> notify_on_exit::~notify_on_exit()       |
-         | -> event_notifier::post()                  |
-         | -> notification_channel::notify()          |
+         | -> event_notifier::post_and_release()      |
+         | -> notification_channel::notify_and_release()
          |                                  --------> | every waiter wakes up
          |                                            | retries reservation request
 ```
@@ -755,10 +755,10 @@ of each candidate space; it returns `nullptr` when the strategy yields no candid
 candidate shuts down.
 
 Key types:
-- `notification_channel` -- shared channel with mutex/CV; `notify()` wakes every waiter, `shutdown()` stops the channel
+- `notification_channel` -- shared channel with mutex/CV; wakes every waiter on notification, idle transition, or `shutdown()`
 - `notification_channel::scoped_waiter` -- a blocking caller's handle: create it before checking for memory, then call `wait()` after each failed check
-- `event_notifier` -- lightweight handle whose `post()` calls `notify()` on the channel; it counts as an active notifier until destroyed
-- `notify_on_exit` -- RAII wrapper that calls the notifier's `post()` in its destructor
+- `event_notifier` -- move-only RAII registration keeping a channel non-`IDLE` while engaged; supports `post()`, coalesced `post_and_release()`, and no-post `reset()`
+- `notify_on_exit` -- non-copyable, non-movable RAII guard that calls `event_notifier::post_and_release()` in its destructor
 - `wait_status` -- `IDLE` (no outstanding reservation can notify), `NOTIFIED` (reservation freed), `SHUTDOWN` (system stopping)
 
 ---

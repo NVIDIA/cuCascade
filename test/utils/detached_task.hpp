@@ -18,8 +18,12 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <exception>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <type_traits>
@@ -79,5 +83,66 @@ template <typename T>
 {
   return future.wait_for(expect_blocked_timeout) == std::future_status::timeout;
 }
+
+/**
+ * @brief Bounded, cancellable start gate for coordinating detached test threads.
+ *
+ * Unlike @c std::latch or @c std::barrier, every wait is bounded by a timeout and @c cancel()
+ * unblocks waiting participants immediately so a thread-creation failure or test assertion during
+ * setup cannot strand already-launched workers.
+ */
+class bounded_start_gate {
+ public:
+  explicit bounded_start_gate(std::size_t expected) noexcept : _remaining(expected) {}
+
+  bounded_start_gate(bounded_start_gate const&)            = delete;
+  bounded_start_gate& operator=(bounded_start_gate const&) = delete;
+
+  /**
+   * @brief Arrives at the gate and waits up to @p timeout until all participants arrive or the
+   * gate is cancelled.
+   *
+   * @return @c true if all participants arrived; @c false if cancelled or timed out.
+   */
+  [[nodiscard]] bool arrive_and_wait(
+    std::chrono::milliseconds timeout = expect_ready_timeout) noexcept
+  {
+    std::unique_lock lock(_mutex);
+    if (_cancelled) { return false; }
+    if (_remaining > 0 && --_remaining == 0) {
+      _cv.notify_all();
+      return true;
+    }
+    _cv.wait_for(lock, timeout, [&] { return _remaining == 0 || _cancelled; });
+    return _remaining == 0;
+  }
+
+  /// @brief Cancels an unopened gate and wakes all waiting participants.
+  void cancel() noexcept
+  {
+    {
+      std::scoped_lock lock(_mutex);
+      if (_remaining == 0) { return; }
+      _cancelled = true;
+    }
+    _cv.notify_all();
+  }
+
+ private:
+  std::mutex _mutex;
+  std::condition_variable _cv;
+  std::size_t _remaining;
+  bool _cancelled{false};
+};
+
+/// @brief RAII guard that cancels a @c bounded_start_gate on scope exit if it has not opened.
+struct scoped_gate_cancel {
+  std::shared_ptr<bounded_start_gate> gate;
+
+  ~scoped_gate_cancel() noexcept
+  {
+    if (gate) { gate->cancel(); }
+  }
+};
 
 }  // namespace cucascade::test

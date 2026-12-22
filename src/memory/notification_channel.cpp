@@ -17,6 +17,8 @@
 
 #include <cucascade/memory/notification_channel.hpp>
 
+#include <cassert>
+
 namespace cucascade {
 namespace memory {
 
@@ -30,14 +32,44 @@ notification_channel::event_notifier::event_notifier(notification_channel& chann
   _channel->acquire_notifier();
 }
 
-notification_channel::event_notifier::~event_notifier() { _channel->release_notifier(); }
-
-void notification_channel::event_notifier::post() { _channel->notify(); }
-
-void notification_channel::acquire_notifier()
+notification_channel::event_notifier::event_notifier(event_notifier&& other) noexcept
+  : _channel(std::exchange(other._channel, nullptr))
 {
-  std::lock_guard lock(_mutex);
-  _n_active_notifiers++;
+}
+
+notification_channel::event_notifier& notification_channel::event_notifier::operator=(
+  event_notifier&& other) noexcept
+{
+  if (this == &other) { return *this; }
+  auto old = std::exchange(_channel, std::exchange(other._channel, nullptr));
+  if (old != nullptr) { old->release_notifier(); }
+  return *this;
+}
+
+notification_channel::event_notifier::~event_notifier() noexcept
+{
+  if (_channel != nullptr) { _channel->release_notifier(); }
+}
+
+void notification_channel::event_notifier::reset() noexcept
+{
+  if (auto ch = std::exchange(_channel, nullptr)) { ch->release_notifier(); }
+}
+
+void notification_channel::event_notifier::post() const noexcept
+{
+  if (_channel != nullptr) { _channel->notify(); }
+}
+
+void notification_channel::event_notifier::post_and_release() noexcept
+{
+  if (auto ch = std::exchange(_channel, nullptr)) { ch->notify_and_release(); }
+}
+
+void notification_channel::acquire_notifier() noexcept
+{
+  std::scoped_lock lock(_mutex);
+  ++_n_active_notifiers;
 }
 
 //===----------------------------------------------------------------------===//
@@ -47,7 +79,7 @@ void notification_channel::acquire_notifier()
 notification_channel::scoped_waiter::scoped_waiter(notification_channel& channel)
   : _channel(channel.shared_from_this())
 {
-  std::lock_guard lock(_channel->_mutex);
+  std::scoped_lock lock(_channel->_mutex);
   _seen_notifications = _channel->_n_notifications;
 }
 
@@ -77,25 +109,45 @@ std::unique_ptr<notification_channel::event_notifier> notification_channel::get_
   return std::make_unique<event_notifier>(*this);
 }
 
-void notification_channel::shutdown()
+void notification_channel::shutdown() noexcept
 {
-  std::lock_guard lock(_mutex);
-  _is_running = false;
+  bool was_running = false;
+  {
+    std::scoped_lock lock(_mutex);
+    was_running = std::exchange(_is_running, false);
+  }
+  if (was_running) { _cv.notify_all(); }
+}
+
+void notification_channel::notify() noexcept
+{
+  {
+    std::scoped_lock lock(_mutex);
+    ++_n_notifications;
+  }
   _cv.notify_all();
 }
 
-void notification_channel::notify()
+void notification_channel::notify_and_release() noexcept
 {
-  std::lock_guard lock(_mutex);
-  ++_n_notifications;
+  {
+    std::scoped_lock lock(_mutex);
+    assert(_n_active_notifiers > 0);
+    ++_n_notifications;
+    --_n_active_notifiers;
+  }
   _cv.notify_all();
 }
 
-void notification_channel::release_notifier()
+void notification_channel::release_notifier() noexcept
 {
-  std::lock_guard lock(_mutex);
-  _n_active_notifiers--;
-  if (_n_active_notifiers == 0) { _cv.notify_all(); }
+  bool became_idle = false;
+  {
+    std::scoped_lock lock(_mutex);
+    assert(_n_active_notifiers > 0);
+    became_idle = (--_n_active_notifiers == 0);
+  }
+  if (became_idle) { _cv.notify_all(); }
 }
 
 //===----------------------------------------------------------------------===//
@@ -114,10 +166,7 @@ void notify_on_exit::set_notifier(std::unique_ptr<event_notifier> notifier) noex
 
 notify_on_exit::~notify_on_exit() noexcept
 {
-  try {
-    if (_notifier) _notifier->post();
-  } catch (...) {
-  }
+  if (_notifier) { _notifier->post_and_release(); }
 }
 
 }  // namespace memory
