@@ -26,7 +26,8 @@
  * recovers a handle from supported upstream resources via cuda::mr::resource_cast, accepts an
  * explicit handle for resources that cannot expose one, and otherwise reports a null handle.
  *
- * They also cover how growing a reservation is charged to the adaptor's allocated bytes.
+ * They also cover how growing and shrinking a reservation are charged to the adaptor's allocated
+ * and reserved bytes.
  */
 
 #include "utils/allocation_counter.hpp"
@@ -533,6 +534,55 @@ TEST_CASE("Growing a device reservation partly over bytes allocated past it char
   mr->reset_stream_reservation(stream);
   CHECK(mr->get_total_allocated_bytes() == baseline);
   CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("Shrinking a device reservation releases the reclaimed bytes from the reserved total",
+          "[reservation_aware][gpu]")
+{
+  if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
+
+  auto memory = make_gpu_memory(64 * chunk);
+  auto* mr    = gpu_adaptor(*memory);
+  REQUIRE(mr != nullptr);
+  auto const baseline = mr->get_total_allocated_bytes();
+  auto const gpu      = specific_memory_space{Tier::GPU, 0};
+  // Another live reservation, which must stay counted throughout.
+  auto const other = memory->request_reservation(gpu, 3 * chunk);
+  auto const held  = 3 * chunk;
+
+  SECTION("an unused reservation")
+  {
+    auto res = memory->request_reservation(gpu, 2 * chunk);
+    REQUIRE(mr->get_total_reserved_bytes() == held + 2 * chunk);
+    res->shrink_to_fit();
+    CHECK(mr->get_total_reserved_bytes() == held);
+    CHECK(mr->get_total_allocated_bytes() == baseline + held);
+    res.reset();
+    CHECK(mr->get_total_reserved_bytes() == held);
+    CHECK(mr->get_total_allocated_bytes() == baseline + held);
+  }
+
+  SECTION("a reservation partly in use")
+  {
+    rmm::cuda_stream stream;
+    reserved_arena* arena = nullptr;
+    REQUIRE(mr->attach_reservation_to_tracker(stream,
+                                              memory->request_reservation(gpu, 4 * chunk),
+                                              std::make_unique<capture_arena_policy>(&arena)));
+    // Past the reservation once, so the policy captures the arena, then back inside it.
+    mr->deallocate(stream, mr->allocate(stream, 5 * chunk, 256), 5 * chunk, 256);
+    REQUIRE(arena != nullptr);
+    void* ptr = mr->allocate(stream, chunk, 256);
+
+    arena->shrink_to_fit();
+    CHECK(mr->get_total_reserved_bytes() == held + chunk);
+    CHECK(mr->get_total_allocated_bytes() == baseline + held + chunk);
+
+    mr->deallocate(stream, ptr, chunk, 256);
+    mr->reset_stream_reservation(stream);
+    CHECK(mr->get_total_reserved_bytes() == held);
+    CHECK(mr->get_total_allocated_bytes() == baseline + held);
+  }
 }
 
 TEST_CASE("A policy that grows a device reservation charges the triggering allocation once",
