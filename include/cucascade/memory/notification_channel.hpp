@@ -35,7 +35,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
    */
   struct event_notifier {
     /**
-     * @brief Constructs an @c event_notifier holding no Active Notifier registration
+     * @brief Constructs an @c event_notifier holding no Active Notifier registration.
      *
      * The resulting @c event_notifier is not associated with any @c notification_channel
      * (@c bool(*this) is @c false), and subsequent member calls on it are no-ops.
@@ -43,7 +43,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
     event_notifier() noexcept = default;
 
     /**
-     * @brief Registers an Active Notifier on @p channel
+     * @brief Registers an Active Notifier on @p channel.
      *
      * Retains shared ownership of @p channel and increments its Active Notifier count so
      * @c notification_channel::scoped_waiter::wait() will not return
@@ -60,7 +60,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
     event_notifier& operator=(event_notifier const&) = delete;
 
     /**
-     * @brief Transfers an Active Notifier registration from @p other
+     * @brief Transfers an Active Notifier registration from @p other.
      *
      * Moves ownership of the Active Notifier registration and the shared reference to
      * @c notification_channel from @p other without locking the @c notification_channel or changing
@@ -71,7 +71,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
     event_notifier(event_notifier&& other) noexcept;
 
     /**
-     * @brief Drops any held registration and transfers ownership from @p other
+     * @brief Drops any held registration and transfers ownership from @p other.
      *
      * If this @c event_notifier holds an Active Notifier registration, drops it on its
      * @c notification_channel without posting a notification (waking any waiting
@@ -85,7 +85,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
     event_notifier& operator=(event_notifier&& other) noexcept;
 
     /**
-     * @brief Drops the Active Notifier registration, if one is held
+     * @brief Drops the Active Notifier registration, if one is held.
      *
      * If this @c event_notifier is registered with a @c notification_channel, drops its Active
      * Notifier registration without posting a notification. When this was the last Active Notifier
@@ -95,7 +95,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
     ~event_notifier() noexcept;
 
     /**
-     * @brief Checks whether this @c event_notifier holds an Active Notifier registration
+     * @brief Checks whether this @c event_notifier holds an Active Notifier registration.
      *
      * @return @c true if this @c event_notifier is currently registered on a
      *         @c notification_channel, @c false otherwise
@@ -103,7 +103,7 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
     [[nodiscard]] explicit operator bool() const noexcept { return _channel != nullptr; }
 
     /**
-     * @brief Drops the Active Notifier registration without posting a notification
+     * @brief Drops the Active Notifier registration without posting a notification.
      *
      * Detaches this @c event_notifier from its @c notification_channel so @c bool(*this) becomes
      * @c false. When this was the last Active Notifier on the @c notification_channel, waiting
@@ -199,11 +199,19 @@ using event_notifier = notification_channel::event_notifier;
  * destruction.
  */
 struct notify_on_exit {
+  /**
+   * @brief Constructs a guard that takes ownership of @p notifier and posts and releases it on
+   * destruction.
+   *
+   * @param notifier The @c event_notifier to post on destruction, or null for a no-op guard.
+   */
   explicit notify_on_exit(std::unique_ptr<event_notifier> notifier) noexcept;
   notify_on_exit(notify_on_exit const&)            = delete;
   notify_on_exit& operator=(notify_on_exit const&) = delete;
   notify_on_exit(notify_on_exit&&)                 = delete;
   notify_on_exit& operator=(notify_on_exit&&)      = delete;
+
+  /// @brief Calls @c event_notifier::post_and_release() on the held notifier, if non-null.
   ~notify_on_exit() noexcept;
 
   /**

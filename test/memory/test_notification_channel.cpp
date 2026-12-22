@@ -21,10 +21,9 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <cstddef>
 #include <future>
-#include <latch>
 #include <memory>
-#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -33,7 +32,9 @@ using cucascade::memory::event_notifier;
 using cucascade::memory::notification_channel;
 using cucascade::memory::notify_on_exit;
 using cucascade::test::becomes_ready;
+using cucascade::test::bounded_start_gate;
 using cucascade::test::run_detached;
+using cucascade::test::scoped_gate_cancel;
 using cucascade::test::stays_blocked;
 using wait_status = notification_channel::wait_status;
 
@@ -404,24 +405,32 @@ TEST_CASE("event_notifier post_and_release is idempotent and orders NOTIFIED bef
 TEST_CASE("event_notifier concurrent post() calls on the same engaged notifier are thread-safe",
           "[notification_channel][threading]")
 {
-  constexpr int num_posters = 4;
-  constexpr int posts_each  = 500;
-  auto channel              = std::make_shared<notification_channel>();
-  event_notifier const notifier(*channel);
+  constexpr std::size_t num_posters = 4;
+  constexpr int posts_each          = 500;
+  auto channel                      = std::make_shared<notification_channel>();
+  auto notifier                     = std::make_shared<event_notifier const>(*channel);
 
   auto waiter = std::make_shared<notification_channel::scoped_waiter>(*channel);
-  std::latch start_gate{num_posters};
-  std::vector<std::jthread> posters;
+  auto gate   = std::make_shared<bounded_start_gate>(num_posters + 1);
+  scoped_gate_cancel cancel_on_exit{gate};
+
+  std::vector<std::future<bool>> posters;
   posters.reserve(num_posters);
-  for (int t = 0; t < num_posters; ++t) {
-    posters.emplace_back([&] {
-      start_gate.arrive_and_wait();
+  for (std::size_t t = 0; t < num_posters; ++t) {
+    posters.push_back(run_detached([gate, notifier]() {
+      if (!gate->arrive_and_wait()) { return false; }
       for (int i = 0; i < posts_each; ++i) {
-        notifier.post();
+        notifier->post();
       }
-    });
+      return true;
+    }));
   }
-  posters.clear();  // joins all std::jthread posters
+
+  REQUIRE(gate->arrive_and_wait());
+  for (auto& poster : posters) {
+    REQUIRE(becomes_ready(poster));
+    CHECK(poster.get());
+  }
 
   auto status = wait_detached(waiter);
   REQUIRE(becomes_ready(status));
