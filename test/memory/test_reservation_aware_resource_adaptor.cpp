@@ -30,6 +30,7 @@
  */
 
 #include "utils/allocation_counter.hpp"
+#include "utils/detached_task.hpp"
 #include "utils/test_memory_resources.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -39,6 +40,8 @@
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/notification_channel.hpp>
+#include <cucascade/memory/null_device_memory_resource.hpp>
 #include <cucascade/memory/oom_handling_policy.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
@@ -1042,4 +1045,122 @@ TEST_CASE("A policy displaced by an attach may call the resource from its destru
   }
   CHECK_FALSE(mr->is_stream_tracked(stream));
   CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("Failed arena allocation in reserve and reserve_upto leaves adaptor accounting intact",
+          "[reservation_aware]")
+{
+  auto const scope =
+    GENERATE(reservation_aware_resource_adaptor::AllocationTrackingScope::PER_STREAM,
+             reservation_aware_resource_adaptor::AllocationTrackingScope::PER_THREAD);
+  bool const exact        = GENERATE(true, false);
+  bool const has_existing = GENERATE(true, false);
+  CAPTURE(scope, exact, has_existing);
+
+  constexpr std::size_t charge = 112ULL << 20;
+  constexpr std::size_t cap    = 4 * charge;
+
+  null_device_memory_resource upstream;
+  reservation_aware_resource_adaptor adaptor{memory_space_id{Tier::GPU, 0},
+                                             ::cuda::mr::device_resource_ref{upstream},
+                                             cap,
+                                             cap,
+                                             nullptr,
+                                             nullptr,
+                                             scope};
+
+  std::unique_ptr<reserved_arena> live;
+  if (has_existing) {
+    live = adaptor.reserve(charge);
+    REQUIRE(live != nullptr);
+  }
+  std::size_t const baseline_bytes = has_existing ? charge : 0;
+  std::size_t const baseline_count = has_existing ? 1 : 0;
+  std::size_t const baseline_peak  = adaptor.get_peak_total_allocated_bytes();
+
+  auto channel = std::make_shared<notification_channel>();
+  std::unique_ptr<reserved_arena> arena;
+  std::size_t faults = 0;
+  for (std::size_t n = 1;; ++n) {
+    auto notifier = channel->get_notifier();
+    auto waiter   = std::make_shared<notification_channel::scoped_waiter>(*channel);
+
+    bool injected    = false;
+    std::size_t made = 0;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_at(n);
+      try {
+        arena = exact ? adaptor.reserve(charge, std::move(notifier))
+                      : adaptor.reserve_upto(charge, std::move(notifier));
+      } catch (std::bad_alloc const&) {
+        injected = true;
+      }
+      made = counter.count();
+    }
+    INFO("fault armed at allocation " << n);
+    if (made < n) {
+      REQUIRE_FALSE(injected);
+      break;
+    }
+    ++faults;
+    REQUIRE(injected);
+    CHECK(arena == nullptr);
+    CHECK(adaptor.get_total_allocated_bytes() == baseline_bytes);
+    CHECK(adaptor.get_total_reserved_bytes() == baseline_bytes);
+    CHECK(adaptor.get_peak_total_allocated_bytes() == baseline_peak);
+    CHECK(adaptor.get_active_reservation_count() == baseline_count);
+    CHECK(adaptor.get_available_memory() == cap - baseline_bytes);
+
+    auto status_future =
+      cucascade::test::run_detached([waiter = std::move(waiter)] { return waiter->wait(); });
+    bool const ready = cucascade::test::becomes_ready(status_future);
+    if (!ready) { channel->shutdown(); }
+    REQUIRE(ready);
+    CHECK(status_future.get() == notification_channel::wait_status::IDLE);
+  }
+
+  CHECK(faults >= 1);
+  REQUIRE(arena != nullptr);
+  CHECK(static_cast<std::size_t>(arena->size()) == charge);
+  CHECK(adaptor.get_total_allocated_bytes() == baseline_bytes + charge);
+  CHECK(adaptor.get_total_reserved_bytes() == baseline_bytes + charge);
+  CHECK(adaptor.get_active_reservation_count() == baseline_count + 1);
+
+  arena.reset();
+  live.reset();
+  CHECK(adaptor.get_total_allocated_bytes() == 0);
+  CHECK(adaptor.get_total_reserved_bytes() == 0);
+  CHECK(adaptor.get_active_reservation_count() == 0);
+
+  auto full = adaptor.reserve(cap);
+  REQUIRE(full != nullptr);
+  CHECK(static_cast<std::size_t>(full->size()) == cap);
+
+  // Over-limit exact reserve returns null without allocating an arena.
+  std::unique_ptr<reserved_arena> rejected;
+  std::size_t rejected_allocs = 0;
+  {
+    cucascade::test::scoped_allocation_counter counter;
+    rejected        = adaptor.reserve(1);
+    rejected_allocs = counter.count();
+  }
+  CHECK(rejected == nullptr);
+  CHECK(rejected_allocs == 0);
+
+  // At full capacity, a failed zero-byte reserve_upto must not leak active reservation count.
+  bool zero_byte_threw = false;
+  {
+    cucascade::test::scoped_allocation_counter counter;
+    counter.fail_at(1);
+    try {
+      (void)adaptor.reserve_upto(charge);
+    } catch (std::bad_alloc const&) {
+      zero_byte_threw = true;
+    }
+  }
+  CHECK(zero_byte_threw);
+  CHECK(adaptor.get_total_allocated_bytes() == cap);
+  CHECK(adaptor.get_total_reserved_bytes() == cap);
+  CHECK(adaptor.get_active_reservation_count() == 1);
 }

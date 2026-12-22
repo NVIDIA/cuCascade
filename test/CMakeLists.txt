@@ -29,6 +29,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
   add_executable(
     cucascade_tests
     # Memory tests
+    memory/test_disk_access_limiter.cpp
     memory/test_fixed_size_host_memory_resource.cpp
     memory/test_fixed_size_host_memory_resource_reservation_reuse.cpp
     memory/test_host_reservation_ledger.cpp

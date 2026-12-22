@@ -61,21 +61,26 @@ std::size_t disk_access_limiter::get_total_reserved_bytes() const
 std::unique_ptr<reserved_arena> disk_access_limiter::reserve(
   std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
 {
-  if (do_reserve(bytes, _memory_limit)) {
-    auto slot = std::make_unique<disk_reserved_arena>(
-      *this, bytes, mounting_path_, std::move(release_notifer));
-    _total_reservation_count.fetch_add(1);
-    return slot;
-  }
-  return nullptr;
+  auto const current = _total_allocated_bytes.load();
+  if (_memory_limit < current || (_memory_limit - current) < bytes) { return nullptr; }
+
+  // Allocate the arena and its path copy before charging so std::bad_alloc leaves accounting
+  // untouched and does not post release_notifer during constructor unwinding.
+  auto slot =
+    std::make_unique<disk_reserved_arena>(disk_reserved_arena::unarmed_tag{}, mounting_path_);
+  if (!do_reserve(bytes, _memory_limit)) { return nullptr; }
+  slot->arm(*this, bytes, std::move(release_notifer));
+  _total_reservation_count.fetch_add(1);
+  return slot;
 }
 
 std::unique_ptr<reserved_arena> disk_access_limiter::reserve_upto(
   std::size_t bytes, std::unique_ptr<event_notifier> release_notifer)
 {
-  auto reserved_bytes = do_reserve_upto(bytes, _memory_limit);
-  auto slot           = std::make_unique<disk_reserved_arena>(
-    *this, reserved_bytes, mounting_path_, std::move(release_notifer));
+  auto slot =
+    std::make_unique<disk_reserved_arena>(disk_reserved_arena::unarmed_tag{}, mounting_path_);
+  auto const reserved_bytes = do_reserve_upto(bytes, _memory_limit);
+  slot->arm(*this, reserved_bytes, std::move(release_notifer));
   _total_reservation_count.fetch_add(1);
   return slot;
 }
