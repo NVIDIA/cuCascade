@@ -493,7 +493,11 @@ class device_planner {
   /// back).
   bool tick(std::size_t free_slots) noexcept
   {
-    if (!std::exchange(_entered, true)) { std::ignore = cudaSetDevice(_device); }
+    // The worker may be shared by the planners of several GPUs (see shared_rest_reader): make
+    // this planner's GPU current on every pass, not once.
+    if (int current = -1; cudaGetDevice(&current) != cudaSuccess || current != _device) {
+      std::ignore = cudaSetDevice(_device);
+    }
 
     for (job* arrived = nullptr; _inbox.try_dequeue(arrived);) {
       (_pending == nullptr ? _pending : _last->next) = arrived;
@@ -1015,7 +1019,6 @@ class device_planner {
   std::vector<std::size_t> _sizes;                       ///< and how many each
   job* _pending{nullptr};                ///< requests with bytes no chunk has yet, oldest first
   job* _last{nullptr};                   ///< the newest of them
-  bool _entered{false};                  ///< the worker has made the GPU current
   concurrent_queue<job*> _inbox;         ///< requests the worker has not seen yet
   concurrent_queue<cudaEvent_t> _gates;  ///< idle stream marks, recycled
   std::atomic<std::size_t> _live{0};     ///< requests not done

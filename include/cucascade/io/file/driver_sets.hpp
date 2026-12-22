@@ -28,12 +28,15 @@
 #include <cuda_runtime_api.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 /**
  * @file driver_sets.hpp
@@ -178,6 +181,66 @@ class local_driver_set {
   std::unique_ptr<write_half> _write;
 };
 
+/**
+ * @brief A REST reader that several S3 driver sets read through: one worker thread, one ring
+ *        and one pool of connections (leaving from one NIC when its options name a source
+ *        address), whose reap hook serves the device planner of every set attached to it.
+ *
+ * The hooks run on the reader's worker, in turn, each with every free connection: what one
+ * planner queues beyond the free connections waits in the reader's queue, and each planner
+ * bounds its own staging.  Any thread.
+ */
+class shared_rest_reader {
+ public:
+  /// @throws as rest_reader does
+  explicit shared_rest_reader(driver::rest_options options);
+  /// Stops the reader.  Nothing is attached by then.
+  ~shared_rest_reader();
+
+  shared_rest_reader(shared_rest_reader const&)            = delete;
+  shared_rest_reader& operator=(shared_rest_reader const&) = delete;
+
+  [[nodiscard]] driver::rest_reader& reader() noexcept { return *_reader; }
+  [[nodiscard]] driver::rest_options const& options() const noexcept { return _options; }
+
+  /// Add @p hook to those the worker calls after its passes; it must outlive its detach().
+  /// @return what detach() names it by
+  [[nodiscard]] std::uint64_t attach(driver::reap_hook hook);
+
+  /**
+   * @brief Remove the hook @p id.  Once this returns, the worker runs neither the hook nor
+   *        anything that completes a request queued before (it has finished a pass since).
+   *        Not on the reader's worker.
+   */
+  void detach(std::uint64_t id) noexcept;
+
+  /// The hooks attached now.
+  [[nodiscard]] std::size_t attached() const;
+
+ private:
+  struct fan {
+    shared_rest_reader* self;
+    bool operator()(std::size_t free_slots) const noexcept { return self->fan_out(free_slots); }
+  };
+  struct entry {
+    std::uint64_t id;
+    driver::reap_hook hook;
+  };
+  /// The reader's one hook: every attached hook in turn, starting one further each pass.
+  bool fan_out(std::size_t free_slots) noexcept;
+
+  driver::rest_options const _options;
+  mutable std::mutex _lock;
+  std::condition_variable _passed;  ///< a pass ended while someone waited in detach()
+  std::vector<entry> _hooks;        ///< under `_lock`
+  std::uint64_t _next_id{1};        ///< under `_lock`
+  std::uint64_t _passes{0};         ///< fan_out calls; under `_lock`
+  std::size_t _waiting{0};          ///< detach() calls waiting for a pass; under `_lock`
+  std::size_t _first{0};            ///< the hook that goes first next pass; under `_lock`
+  fan const _fan{this};
+  std::optional<driver::rest_reader> _reader;  ///< last: stopped before the rest goes
+};
+
 struct s3_set_options {
   /// The GPU of the destinations of device reads and of their streams; -1 for a set that reads
   /// into host memory only.
@@ -204,6 +267,9 @@ struct s3_set_options {
   /// The store: who signs, the connections (`config.max_connections` of them), the addresses
   /// they leave from and how the worker threads run.
   driver::rest_options rest{};
+  /// The reader the set's reads go through, shared with other sets (null: the set makes its
+  /// own from `rest`).  Writes always go through the set's own writer, made from `rest`.
+  std::shared_ptr<shared_rest_reader> shared{};
 };
 
 /// Objects of an S3 store, read over the set's own connections.

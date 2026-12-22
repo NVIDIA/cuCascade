@@ -24,6 +24,7 @@
 #include <cucascade/io/file/io_context.hpp>
 #include <cucascade/io/file/staging.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/net_topology.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -34,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <tuple>
@@ -55,6 +57,7 @@ namespace cucascade::io::file {
 class local_driver_set;
 class s3_driver_set;
 class gds_driver_set;
+class shared_rest_reader;
 
 struct io_executor_options {
   /// A NUMA node: where the staging blocks of its GPUs' driver sets come from (it outlives the
@@ -86,6 +89,17 @@ struct io_executor_options {
   std::size_t object_chunk_bytes{16UL << 20};
   std::size_t object_staging_slots{0};
   std::size_t object_staging_keep_bytes{0};
+  /// With a store's `config.topology_nic_binding` (and no `config.interface` or source address):
+  /// the S3 drivers (readers: a worker, a ring, `config.max_connections` connections) made for
+  /// every routed NIC, each leaving from that NIC and running on the CPUs of its NUMA node but
+  /// the NICs' queue-IRQ CPUs.  Every driver set of a GPU or a NUMA node reads through a driver
+  /// of a NIC on its node: the least used one, the node's NICs in turn.  0, or no binding: each
+  /// set reads through a driver of its own, leaving through the system's routing.
+  std::size_t object_drivers_per_nic{8};
+  /// The CPUs those NIC drivers run on (their workers and io-wq): of a NIC's drivers, those of
+  /// these CPUs that are on the NIC's NUMA node.  Empty, or none on the node: the node's CPUs
+  /// but the NICs' queue-IRQ CPUs.
+  std::vector<int> object_driver_cpus{};
   /// Of every cuFile driver set (see gds_set_options).  A set holds `cufile_slots` (0: two for
   /// every lane) times `cufile_slot_bytes` of its GPU's memory from its first read on.
   unsigned cufile_lanes{16};
@@ -226,11 +240,29 @@ class io_executor {
  private:
   using set_key = std::tuple<int, int, int>;  ///< GPU or -1, NUMA node, thread index or -1
 
+  /// A driver of a NIC: which of `_nics`, its lane, and how many sets read through it.
+  struct nic_driver_slot {
+    std::size_t nic{0};
+    std::size_t lane{0};
+    std::shared_ptr<shared_rest_reader> reader;
+    std::size_t sets{0};
+  };
+
   [[nodiscard]] io_executor_options::host_node const& node(int numa) const;
   [[nodiscard]] std::atomic<std::uint64_t>* pressure(int numa) noexcept;
   [[nodiscard]] local_driver_set* local_set(set_key const& key);
   [[nodiscard]] s3_driver_set* s3_set(set_key const& key, int store);
   [[nodiscard]] gds_driver_set* gds_set(set_key const& key);
+  /// The NIC driver the S3 set of @p key reads through (see
+  /// io_executor_options::object_drivers_per_nic), making the store's drivers with its first
+  /// set; null when the store does not bind to NICs.  Under `_sets_lock`.
+  [[nodiscard]] std::shared_ptr<shared_rest_reader> nic_driver(set_key const& key, int store);
+  /// The NIC drivers of @p store, made the first time it is asked for (empty when the store
+  /// does not bind to NICs).  Under `_sets_lock`.
+  [[nodiscard]] std::vector<nic_driver_slot>& nic_pool(int store);
+  /// The NIC drivers of @p store for NUMA node @p numa (those of its NICs, or all when it has
+  /// none), the node's NICs in turn: lane 0 of each, then lane 1, ...  Under `_sets_lock`.
+  [[nodiscard]] std::vector<nic_driver_slot*> node_drivers(int store, int numa);
 
   io_executor_options const _options;
   staging_arena_manager _staging;  ///< outlives the sets: their reads give staging back
@@ -244,6 +276,13 @@ class io_executor {
   /// By set and store; under `_sets_lock`.
   std::map<std::pair<set_key, int>, std::unique_ptr<s3_driver_set>> _s3;
   std::map<set_key, std::unique_ptr<gds_driver_set>> _gds;  ///< under `_sets_lock`
+  /// The routed NICs, discovered when the first store binds to them; under `_sets_lock`.
+  std::optional<std::vector<memory::routed_nic>> _nics;
+  /// By store: its NIC drivers, `object_drivers_per_nic` per NIC; under `_sets_lock`.  Empty
+  /// for a store that does not bind (with an entry, so it is not asked again).
+  std::map<int, std::vector<nic_driver_slot>> _nic_drivers;
+  /// Turns of the jobs of host memory over the NIC drivers of their node (see acquire_ticket).
+  std::atomic<std::uint64_t> _host_turn{0};
   std::shared_ptr<object_remover> _remover{std::make_shared<object_remover>()};
 };
 

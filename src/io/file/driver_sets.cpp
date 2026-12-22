@@ -31,6 +31,7 @@
 #include <cucascade/log/logging.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -179,16 +180,114 @@ exec::semi_future<std::size_t> local_driver_set::device_copyv_async(
   return reads().planner->device_copyv_async(copies, stream, std::move(keep));
 }
 
-/// The reader of a set: alone when the set has no GPU, else inside the device planner.
+shared_rest_reader::shared_rest_reader(driver::rest_options options) : _options(std::move(options))
+{
+  _reader.emplace(_options);
+  _reader->on_reap(_fan);
+}
+
+shared_rest_reader::~shared_rest_reader()
+{
+  _reader.reset();  // joins the worker: no pass runs after this
+}
+
+std::uint64_t shared_rest_reader::attach(driver::reap_hook hook)
+{
+  std::lock_guard const lock{_lock};
+  auto const id = _next_id++;
+  _hooks.push_back({id, hook});
+  return id;
+}
+
+void shared_rest_reader::detach(std::uint64_t id) noexcept
+{
+  std::unique_lock lock{_lock};
+  auto const it =
+    std::find_if(_hooks.begin(), _hooks.end(), [id](auto const& e) { return e.id == id; });
+  if (it == _hooks.end()) { return; }
+  _hooks.erase(it);
+  // What the worker was in the middle of for this hook (a gets completion, a pass) ends with
+  // the pass it is in: wait for one more pass to end.  A poke makes the worker pass even when
+  // nothing else would; a worker that is gone makes none, so the wait is bounded.
+  auto const seen     = _passes;
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  ++_waiting;
+  while (_passes == seen && std::chrono::steady_clock::now() < deadline) {
+    lock.unlock();
+    std::ignore = _reader->poke();
+    lock.lock();
+    _passed.wait_for(lock, std::chrono::milliseconds(10), [&] { return _passes != seen; });
+  }
+  --_waiting;
+  if (_passes == seen) {
+    CUCASCADE_LOG_WARN("shared_rest_reader: no pass of the worker within 5 s of a detach");
+  }
+}
+
+std::size_t shared_rest_reader::attached() const
+{
+  std::lock_guard const lock{_lock};
+  return _hooks.size();
+}
+
+bool shared_rest_reader::fan_out(std::size_t free_slots) noexcept
+{
+  std::lock_guard const lock{_lock};
+  ++_passes;
+  bool again    = false;
+  auto const nh = _hooks.size();
+  for (std::size_t k = 0; k < nh; ++k) {
+    again = _hooks[(_first + k) % nh].hook(free_slots) || again;
+  }
+  if (nh != 0) { _first = (_first + 1) % nh; }
+  if (_waiting != 0) { _passed.notify_all(); }
+  return again;
+}
+
+namespace {
+
+/// What a device planner reads through: a shared reader, whose fan-out runs the planner's reap
+/// hook from its attach to its detach.
+class shared_reader_ref {
+ public:
+  explicit shared_reader_ref(std::shared_ptr<shared_rest_reader> shared)
+    : _shared(std::move(shared))
+  {
+  }
+  ~shared_reader_ref()
+  {
+    if (_id != 0) { _shared->detach(_id); }
+  }
+  shared_reader_ref(shared_reader_ref const&)            = delete;
+  shared_reader_ref& operator=(shared_reader_ref const&) = delete;
+
+  void on_reap(driver::reap_hook hook) { _id = _shared->attach(hook); }
+  [[nodiscard]] bool poke() noexcept { return _shared->reader().poke(); }
+  [[nodiscard]] std::size_t depth() const noexcept { return _shared->reader().depth(); }
+  [[nodiscard]] exec::semi_future<std::span<driver::segment>> enqueue(
+    driver::rest_read_request request)
+  {
+    return _shared->reader().enqueue(std::move(request));
+  }
+  [[nodiscard]] driver::rest_reader& reader() noexcept { return _shared->reader(); }
+
+ private:
+  std::shared_ptr<shared_rest_reader> _shared;
+  std::uint64_t _id{0};
+};
+
+}  // namespace
+
+/// The reader of a set, shared with other sets or its own; with a GPU, behind the device
+/// planner.
 struct s3_driver_set::read_half {
-  using planner_type = driver::rest_device_planner<driver::rest_reader>;
+  using planner_type = driver::rest_device_planner<shared_reader_ref>;
 
   explicit read_half(s3_set_options const& options)
+    : shared(options.shared != nullptr ? options.shared
+                                       : std::make_shared<shared_rest_reader>(options.rest))
   {
-    if (options.device < 0) {
-      reader.emplace(options.rest);
-      return;
-    }
+    if (options.device < 0) { return; }
     auto const block = options.staging->get_block_size();
     driver::rest_planner_options planning;
     planning.device              = options.device;
@@ -198,15 +297,12 @@ struct s3_driver_set::read_half {
     planning.staging.soft_bytes =
       std::clamp(options.staging_keep_bytes, block, planning.staging.max_bytes);
     planning.staging.pressure = options.pressure;
-    planner.emplace(*options.staging, planning, options.rest);
+    planner.emplace(*options.staging, planning, shared);
   }
 
-  [[nodiscard]] driver::rest_reader& host() noexcept
-  {
-    return planner ? planner->reader() : *reader;
-  }
+  [[nodiscard]] driver::rest_reader& host() noexcept { return shared->reader(); }
 
-  std::optional<driver::rest_reader> reader;
+  std::shared_ptr<shared_rest_reader> shared;  ///< outlives the planner, which detaches first
   std::optional<planner_type> planner;
 };
 
