@@ -165,14 +165,6 @@ allocate_part_blocks(memory::fixed_size_host_memory_resource& resource, std::uin
   }
 }
 
-int hex_value(char c) noexcept
-{
-  if (c >= '0' && c <= '9') { return c - '0'; }
-  if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
-  if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
-  return -1;
-}
-
 /// @return @p etag without surrounding quotes, lowercased.
 std::string bare_etag(std::string_view etag)
 {
@@ -187,45 +179,6 @@ std::string bare_etag(std::string_view etag)
 }
 
 }  // namespace
-
-namespace detail {
-
-/// The ETag S3 gives an object completed from @p part_etags: `md5(concat(binary part MD5s))-N`,
-/// without quotes, lowercase.  Empty when a part ETag is not a plain 32-hex MD5 (SSE-KMS / SSE-C
-/// objects, S3-compatible stores with other tags) or MD5 is unavailable (FIPS).
-std::string multipart_etag(std::span<std::string const> part_etags)
-{
-  if (part_etags.empty()) { return {}; }
-  std::string digests;
-  digests.reserve(part_etags.size() * 16);
-  for (auto const& tag : part_etags) {
-    auto const bare = bare_etag(tag);
-    if (bare.size() != 32) { return {}; }
-    for (std::size_t i = 0; i < 32; i += 2) {
-      int const hi = hex_value(bare[i]);
-      int const lo = hex_value(bare[i + 1]);
-      if (hi < 0 || lo < 0) { return {}; }
-      digests.push_back(static_cast<char>((hi << 4) | lo));
-    }
-  }
-  std::array<unsigned char, EVP_MAX_MD_SIZE> md{};
-  unsigned int len = 0;
-  if (EVP_Digest(digests.data(), digests.size(), md.data(), &len, EVP_md5(), nullptr) != 1 ||
-      len != 16) {
-    return {};
-  }
-  static constexpr char digits[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(40);
-  for (unsigned int i = 0; i < len; ++i) {
-    out.push_back(digits[md[i] >> 4]);
-    out.push_back(digits[md[i] & 0xF]);
-  }
-  out += "-" + std::to_string(part_etags.size());
-  return out;
-}
-
-}  // namespace detail
 
 // =================================================================================================
 // slots and queues

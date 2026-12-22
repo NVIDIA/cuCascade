@@ -21,6 +21,8 @@
 
 #include "io/rest/errc.hpp"
 
+#include <cucascade/io/io_errors.hpp>
+
 #include <string>
 
 namespace cucascade::io::rest {
@@ -129,6 +131,11 @@ std::error_category const& http_status_category() noexcept
 {
   static http_status_error_category const cat;
   return cat;
+}
+
+bool may_be_commit_outcome_unknown(std::error_code ec) noexcept
+{
+  return ec == make_error_code(errc::io_error);
 }
 
 }  // namespace cucascade::io::rest

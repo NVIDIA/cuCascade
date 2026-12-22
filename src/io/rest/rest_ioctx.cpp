@@ -252,12 +252,13 @@ std::vector<int> planned_nic_irq_cpus(std::size_t n_reactors, config const& cfg)
 rest_ioctx::rest_ioctx(std::shared_ptr<detail::pool_placement const> placement,
                        std::shared_ptr<rest_reactor::reactor_context> ctx)
   : templated_ioctx<rest_reactor>(placement->plan.n_reactors,
-                                  [ctx = std::move(ctx), placement, i = std::size_t{0}]() mutable {
+                                  [ctx, placement, i = std::size_t{0}]() mutable {
                                     auto const index = i++;
                                     return std::make_unique<rest_reactor>(
                                       ctx, "rest-" + std::to_string(index), index, placement);
                                   }),
     _placement(std::move(placement)),
+    _authorizer(ctx->authorizer()),
     _lister(
       [this](std::string_view bucket, std::string_view prefix, std::string_view canonical_query) {
         if (_reactors.empty()) {
@@ -817,11 +818,6 @@ exec::semi_future<std::size_t> rest_ioctx::mixed_writev_async_io(
     return exec::make_semi_future<std::size_t>(std::current_exception());
   }
   return templated_ioctx<rest_reactor>::mixed_writev_async_io(object, std::move(slices));
-}
-
-bool may_be_commit_outcome_unknown(std::error_code ec) noexcept
-{
-  return ec == make_error_code(errc::io_error);
 }
 
 }  // namespace cucascade::io::rest

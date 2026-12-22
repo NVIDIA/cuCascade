@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cucascade/exec/admission_control.hpp>
+#include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/rest/object_store_lister.hpp>
 #include <cucascade/io/rest/rest_reactor.hpp>
 #include <cucascade/io/rest/s3/list_parser.hpp>
@@ -98,6 +99,13 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   [[nodiscard]] transport_stats stats() const noexcept;
 
   [[nodiscard]] io_context_type type() const noexcept override { return io_context_type::restful; }
+
+  /// Who signs this pool's requests: with the reactors' @c config, what a reader of the same
+  /// store outside the pool is made with.
+  [[nodiscard]] std::shared_ptr<request_authorizer> const& authorizer() const noexcept
+  {
+    return _authorizer;
+  }
 
   /// Stream a bucket's ListObjectsV2 pages under @p prefix to @p sink, one call
   /// per page (a page holds at most 1000 entries, so peak memory is one page
@@ -195,6 +203,7 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   /// This pool's placement (plan and NIC), computed at construction and shared with its
   /// reactors; never stored on the reactor_context, which several pools may share.
   std::shared_ptr<detail::pool_placement const> _placement;
+  std::shared_ptr<request_authorizer> _authorizer;
 
   /// Open @p path (s3://bucket/key) for writing: a @c rest_write_object whose
   /// writes become an S3 upload, committed by @c flush (docs/io/rest-transport.md
@@ -326,18 +335,5 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
  * CPUs so they carry only the NIC's interrupts and the reactors.  Sorted and unique.
  */
 [[nodiscard]] std::vector<int> planned_nic_irq_cpus(std::size_t n_reactors, config const& cfg);
-
-/**
- * @brief True when a flush (commit) failed with the code under which the REST backend reports
- *        a commit whose outcome it cannot know.
- *
- * A @c write_mode::create_new commit whose earlier attempt went out whole and lost its answer,
- * and whose retry was refused with 412, may or may not have created the key; likewise a
- * CompleteMultipartUpload whose lost answer could not be verified.  Neither @c EEXIST nor
- * success is claimed: the flush fails with the backend's generic I/O error code, which this
- * recognizes.  That code also marks other failures without a more specific one, so a caller
- * must only act on it where acting is safe either way (e.g. writing again under a fresh key).
- */
-[[nodiscard]] bool may_be_commit_outcome_unknown(std::error_code ec) noexcept;
 
 }  // namespace cucascade::io::rest
