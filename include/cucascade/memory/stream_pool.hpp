@@ -18,12 +18,13 @@
 #pragma once
 
 #include <cucascade/cuda/stream.hpp>
+#include <cucascade/memory/detail/fifo_ring_buffer.hpp>
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 
 #include <condition_variable>
-#include <deque>
+#include <cstddef>
 #include <mutex>
 
 namespace cucascade {
@@ -38,7 +39,7 @@ class borrowed_stream {
   [[nodiscard]] ::cuda::stream_ref get() const noexcept;
   [[nodiscard]] const rmm::cuda_stream* operator->() const noexcept;
   [[nodiscard]] const rmm::cuda_stream* operator->() noexcept;
-  operator ::cuda::stream_ref() const;
+  operator ::cuda::stream_ref() const noexcept;
 
   ~borrowed_stream() noexcept;
 
@@ -50,10 +51,11 @@ class borrowed_stream {
   void reset() noexcept;
 
  private:
-  borrowed_stream(rmm::cuda_stream s, std::function<void(rmm::cuda_stream&&)> release_fn) noexcept;
+  borrowed_stream(rmm::cuda_stream s, exclusive_stream_pool* pool) noexcept;
 
   rmm::cuda_stream _stream;
-  std::function<void(rmm::cuda_stream&&)> _release_fn;
+  // Non-owning pointer back to the owning pool; null when moved-from or already released.
+  exclusive_stream_pool* _pool{nullptr};
 };
 
 class exclusive_stream_pool {
@@ -83,18 +85,26 @@ class exclusive_stream_pool {
   exclusive_stream_pool& operator=(exclusive_stream_pool const&) = delete;
 
   /**
-   * @brief Get a `stream_ref` of a stream in the pool.
+   * @brief Acquire an exclusive stream lease from the pool.
    *
    * This function is thread safe with respect to other calls to the same function.
+   * Under BLOCK, no host memory allocations occur. Under GROW, backing storage is
+   * reserved before creating and handing out a new stream so returning the lease
+   * never allocates.
    *
    * @throws rmm::cuda_error if creating a stream under GROW fails.
+   * @throws std::bad_alloc if growing pool storage under GROW fails.
    * @return An exclusive stream lease.
    */
-  borrowed_stream acquire_stream(stream_acquire_policy policy = stream_acquire_policy::BLOCK);
+  [[nodiscard]] borrowed_stream acquire_stream(
+    stream_acquire_policy policy = stream_acquire_policy::BLOCK);
 
-  std::size_t size() const noexcept;
+  /// @brief Return the number of currently idle streams available in the pool.
+  [[nodiscard]] std::size_t size() const noexcept;
 
  private:
+  friend void borrowed_stream::reset() noexcept;
+
   void release_stream(rmm::cuda_stream&& s) noexcept;
 
   mutable std::mutex _mutex;
@@ -103,7 +113,9 @@ class exclusive_stream_pool {
   rmm::cuda_stream::flags _flags;
   // Streams are acquired from the front and returned to the back so the pool cycles through
   // all streams round-robin, rather than repeatedly reusing the most-recently-returned one.
-  std::deque<rmm::cuda_stream> _streams;
+  // Capacity is always >= _total_streams so release_stream() never allocates.
+  detail::fifo_ring_buffer<rmm::cuda_stream> _streams;
+  std::size_t _total_streams{0};
 };
 
 }  // namespace memory
