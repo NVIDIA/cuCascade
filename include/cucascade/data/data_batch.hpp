@@ -276,9 +276,23 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
 
  private:
   data_batch(uint64_t batch_id,
-             std::unique_ptr<idata_representation> data,
+             std::unique_ptr<idata_representation>&& data,
              std::unique_ptr<idata_batch_probe> probe,
              std::shared_ptr<const idata_batch_properties> properties);
+
+  /**
+   * @brief make() for a representation that a converter has just written on @p stream.
+   *
+   * The converter may return with copies into @p data still pending on @p stream. If the batch
+   * cannot be made, @p data is kept until @p stream has finished: freed earlier, its memory could
+   * be handed out again and then overwritten by those copies.
+   */
+  static std::shared_ptr<data_batch> make_converted(
+    uint64_t batch_id,
+    std::unique_ptr<idata_representation> data,
+    std::unique_ptr<idata_batch_probe> probe,
+    std::shared_ptr<const idata_batch_properties> properties,
+    ::cuda::stream_ref stream);
 
   /**
    * @brief Get the memory tier of the held data.
@@ -308,9 +322,10 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
 
   /**
    * @brief Install a representation and publish its sizes after any conversion has completed.
+   * @param data Taken only on success: when this throws, the caller still owns it.
    * @warning Requires construction or exclusive access to the batch.
    */
-  void install_data(std::unique_ptr<idata_representation> data);
+  void install_data(std::unique_ptr<idata_representation>&& data);
 
   struct reader_event_pool {
     // Events are stored as a pending prefix followed by reusable completed events. This bounds
@@ -846,8 +861,11 @@ std::shared_ptr<data_batch> read_only_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, target_memory_space, stream);
-  return data_batch::make(
-    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
+  return data_batch::make_converted(new_batch_id,
+                                    std::move(new_representation),
+                                    std::move(probe),
+                                    _batch->get_properties(),
+                                    stream);
 }
 
 template <typename TargetRepresentation>
@@ -860,8 +878,11 @@ std::shared_ptr<data_batch> read_only_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, reservation, stream);
-  return data_batch::make(
-    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
+  return data_batch::make_converted(new_batch_id,
+                                    std::move(new_representation),
+                                    std::move(probe),
+                                    _batch->get_properties(),
+                                    stream);
 }
 
 // -- mutable_data_batch::convert_to (in-place conversion) --
@@ -930,8 +951,11 @@ std::shared_ptr<data_batch> mutable_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, target_memory_space, stream);
-  return data_batch::make(
-    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
+  return data_batch::make_converted(new_batch_id,
+                                    std::move(new_representation),
+                                    std::move(probe),
+                                    _batch->get_properties(),
+                                    stream);
 }
 
 template <typename TargetRepresentation>
@@ -944,8 +968,11 @@ std::shared_ptr<data_batch> mutable_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, reservation, stream);
-  return data_batch::make(
-    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
+  return data_batch::make_converted(new_batch_id,
+                                    std::move(new_representation),
+                                    std::move(probe),
+                                    _batch->get_properties(),
+                                    stream);
 }
 
 }  // namespace cucascade

@@ -83,8 +83,31 @@ std::shared_ptr<data_batch> data_batch::make(
     new data_batch(batch_id, std::move(data), std::move(probe), std::move(properties)));
 }
 
+std::shared_ptr<data_batch> data_batch::make_converted(
+  uint64_t batch_id,
+  std::unique_ptr<idata_representation> data,
+  std::unique_ptr<idata_batch_probe> probe,
+  std::shared_ptr<const idata_batch_properties> properties,
+  ::cuda::stream_ref stream)
+{
+  try {
+    if (data == nullptr) { throw std::runtime_error("data is null in data_batch factory"); }
+    if (probe == nullptr) { throw std::runtime_error("probe is null in data_batch factory"); }
+    return std::shared_ptr<data_batch>(
+      new data_batch(batch_id, std::move(data), std::move(probe), std::move(properties)));
+  } catch (...) {
+    // The constructor takes `data` only on success, so it is still alive here. Best effort drain:
+    // a second failure must neither replace the original exception nor stay pending for later
+    // CUDA calls on this thread.
+    if (::cudaStreamSynchronize(stream.get()) != cudaSuccess) {
+      static_cast<void>(::cudaGetLastError());
+    }
+    throw;
+  }
+}
+
 data_batch::data_batch(uint64_t batch_id,
-                       std::unique_ptr<idata_representation> data,
+                       std::unique_ptr<idata_representation>&& data,
                        std::unique_ptr<idata_batch_probe> probe,
                        std::shared_ptr<const idata_batch_properties> properties)
   : _batch_id(batch_id), _probe(std::move(probe)), _properties(std::move(properties))
@@ -143,7 +166,7 @@ void data_batch::set_data(std::unique_ptr<idata_representation> data)
   _probe->data_replaced(*_data);
 }
 
-void data_batch::install_data(std::unique_ptr<idata_representation> data)
+void data_batch::install_data(std::unique_ptr<idata_representation>&& data)
 {
   if (!data) { throw std::runtime_error("cannot install a null representation"); }
   // A virtual getter can throw. Leave the source and both sizes intact until both reads succeed.

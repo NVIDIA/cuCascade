@@ -1280,6 +1280,76 @@ TEST_CASE("a failed size lookup leaves the batch and both published sizes unchan
   CHECK(batch->get_last_known_uncompressed_size_in_bytes() == 1024);
 }
 
+TEST_CASE("clone_to keeps a target whose size lookup fails until its pending copy has landed",
+          "[data_batch][clone_to]")
+{
+  rmm::cuda_stream stream;
+
+  constexpr std::size_t buf_size = 4 * 1024 * 1024;  // 4 MB
+  rmm::device_buffer gpu_buf(buf_size, stream);
+  CUCASCADE_CUDA_TRY(cudaMemsetAsync(gpu_buf.data(), 0xAB, buf_size, stream.value()));
+  stream.synchronize();
+
+  void* pinned_host = nullptr;
+  CUCASCADE_CUDA_TRY(cudaMallocHost(&pinned_host, buf_size));
+
+  // Destroying the target hands its pinned buffer to the next owner, as a pooled allocation
+  // would, and the next owner writes to it at once.
+  struct reused_when_destroyed : mock_data_representation {
+    reused_when_destroyed(void* pinned, std::size_t size)
+      : mock_data_representation(memory::Tier::HOST, size), _pinned(pinned)
+    {
+    }
+    ~reused_when_destroyed() override { std::memset(_pinned, 0xEE, get_size_in_bytes()); }
+    std::size_t get_uncompressed_data_size_in_bytes() const override
+    {
+      throw std::runtime_error("size unavailable");
+    }
+    void* _pinned;
+  };
+
+  conversion_sync_observer observer;
+  representation_converter_registry registry;
+  registry.register_converter<observed_gpu_representation, reused_when_destroyed>(
+    [&](const idata_representation& source,
+        const memory::memory_space* /*target_space*/,
+        ::cuda::stream_ref s,
+        memory::reservation* /*reservation*/) -> std::unique_ptr<idata_representation> {
+      auto& gpu_src = source.cast<observed_gpu_representation>();
+      // The delay holds the copy back until well after the size lookup has failed.
+      CUCASCADE_CUDA_TRY(cudaLaunchHostFunc(s.get(), stream_delay_callback, nullptr));
+      CUCASCADE_CUDA_TRY(
+        cudaMemcpyAsync(pinned_host, gpu_src.data(), buf_size, cudaMemcpyDeviceToHost, s.get()));
+      // Deliberately NO stream.synchronize(): the copy is pending when the converter returns
+      return std::make_unique<reused_when_destroyed>(pinned_host, buf_size);
+    });
+
+  auto host_space = make_mock_memory_space(memory::Tier::HOST, 0);
+  auto batch      = data_batch::make(
+    1, std::make_unique<observed_gpu_representation>(std::move(gpu_buf), observer));
+  SECTION("from a read-only accessor")
+  {
+    REQUIRE_THROWS_WITH(
+      batch->to_read_only().clone_to<reused_when_destroyed>(registry, 2, host_space.get(), stream),
+      "size unavailable");
+  }
+  SECTION("from a mutable accessor")
+  {
+    REQUIRE_THROWS_WITH(
+      batch->to_mutable().clone_to<reused_when_destroyed>(registry, 2, host_space.get(), stream),
+      "size unavailable");
+  }
+  stream.synchronize();
+
+  // With the fix: the target outlives the copy, so the next owner's bytes are written last.
+  // Without the fix: the target is destroyed as soon as the lookup throws, and the copy then
+  // lands on top of the next owner's bytes.
+  auto const* const bytes = static_cast<std::uint8_t const*>(pinned_host);
+  CHECK(std::all_of(bytes, bytes + buf_size, [](std::uint8_t byte) { return byte == 0xEE; }));
+
+  CUCASCADE_CUDA_TRY(cudaFreeHost(pinned_host));
+}
+
 TEST_CASE("mutable_data_batch holds exclusive lock during convert_to stream sync",
           "[data_batch][convert_to]")
 {
