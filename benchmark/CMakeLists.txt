@@ -215,6 +215,27 @@ if(CUCASCADE_BUILD_IO)
   target_link_libraries(
     cucascade_tpch_s3_spill_benchmark
     PRIVATE cucascade_cudf cucascade_io CUDA::cudart_static OpenSSL::Crypto)
+
+  # Resident-cache device reads of a parquet-style range scatter: the
+  # fs_cache::device_read_ranges_async lookup path against batching the copies
+  # straight from the advised chunks.  Real io_uring context, real cache.
+  add_executable(cucascade_fs_cache_device_read_benchmark
+                 ${CMAKE_CURRENT_SOURCE_DIR}/benchmark_fs_cache_device_read.cpp)
+
+  target_include_directories(
+    cucascade_fs_cache_device_read_benchmark
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../test ${benchmark_SOURCE_DIR}/include)
+
+  target_compile_options(
+    cucascade_fs_cache_device_read_benchmark
+    PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:${CUCASCADE_CXX_WARNING_FLAGS};-Wno-null-dereference>
+      ${CUCASCADE_CUDA_WARNING_FLAGS})
+
+  target_link_libraries(
+    cucascade_fs_cache_device_read_benchmark
+    PRIVATE cucascade_cudf cucascade_io benchmark::benchmark
+            benchmark::benchmark_main CUDA::cudart_static)
 endif()
 
 # =============================================================================
