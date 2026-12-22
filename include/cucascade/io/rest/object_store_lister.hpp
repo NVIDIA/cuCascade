@@ -31,6 +31,10 @@
 #include <utility>
 #include <vector>
 
+namespace cucascade::io::driver {
+class rest_reader;
+}  // namespace cucascade::io::driver
+
 namespace cucascade::io::rest {
 
 // ---------------------------------------------------------------------------
@@ -69,6 +73,13 @@ class object_store_lister {
       _error_context(std::move(error_context))
   {
   }
+
+  /// Lists the store of @p reader: every page is one request on its connections, waited for
+  /// on the calling thread.  @p reader outlives the lister, and the calling thread is not
+  /// its worker.
+  explicit object_store_lister(driver::rest_reader& reader,
+                               std::size_t max_scanned = s3::default_max_scanned_objects,
+                               std::size_t max_matches = s3::default_max_list_objects);
 
   /// Stream ListObjectsV2 pages under @p prefix to @p sink, one call per
   /// page.  @p sink returns false to stop early.  @p page_size is clamped

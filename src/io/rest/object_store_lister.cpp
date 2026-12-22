@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+#include <cucascade/io/driver/rest_driver.hpp>
 #include <cucascade/io/rest/object_store_lister.hpp>
 #include <cucascade/io/rest/s3/sigv4.hpp>
 
@@ -23,6 +24,19 @@
 #include <string>
 
 namespace cucascade::io::rest {
+
+object_store_lister::object_store_lister(driver::rest_reader& reader,
+                                         std::size_t max_scanned,
+                                         std::size_t max_matches)
+  : object_store_lister(
+      [&reader](std::string_view bucket, std::string_view, std::string_view canonical_query) {
+        return reader.list(std::string(bucket), std::string(canonical_query)).get();
+      },
+      max_scanned,
+      max_matches,
+      "object_store_lister")
+{
+}
 
 void object_store_lister::list_objects_paged(
   std::string_view bucket,
