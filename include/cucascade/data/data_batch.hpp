@@ -182,6 +182,35 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
   }
 
   /**
+   * @brief Stored size of the data as of the last time a representation was installed.
+   *
+   * Atomic, lock-free. For a caller that must size the batch without waiting on a conversion
+   * that holds it exclusively. While a conversion is in flight this is the size of the source
+   * representation; under a read-only or mutable accessor, read the representation instead.
+   *
+   * The two getters are separate loads: a representation installed between two calls can make
+   * them report sizes of different representations.
+   *
+   * @return idata_representation::get_size_in_bytes() of that representation.
+   */
+  [[nodiscard]] size_t get_last_known_size_in_bytes() const
+  {
+    return _last_known_size.load(std::memory_order_relaxed);
+  }
+
+  /**
+   * @brief Uncompressed size of the data as of the last time a representation was installed.
+   *
+   * Atomic, lock-free, and read independently of get_last_known_size_in_bytes(); see there.
+   *
+   * @return idata_representation::get_uncompressed_data_size_in_bytes() of that representation.
+   */
+  [[nodiscard]] size_t get_last_known_uncompressed_size_in_bytes() const
+  {
+    return _last_known_uncompressed_size.load(std::memory_order_relaxed);
+  }
+
+  /**
    * @brief Transition from read-only back to idle (release shared lock).
    *
    * @param accessor Rvalue reference to the read-only accessor (consumed).
@@ -247,9 +276,23 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
 
  private:
   data_batch(uint64_t batch_id,
-             std::unique_ptr<idata_representation> data,
+             std::unique_ptr<idata_representation>&& data,
              std::unique_ptr<idata_batch_probe> probe,
              std::shared_ptr<const idata_batch_properties> properties);
+
+  /**
+   * @brief make() for a representation that a converter has just written on @p stream.
+   *
+   * The converter may return with copies into @p data still pending on @p stream. If the batch
+   * cannot be made, @p data is kept until @p stream has finished: freed earlier, its memory could
+   * be handed out again and then overwritten by those copies.
+   */
+  static std::shared_ptr<data_batch> make_converted(
+    uint64_t batch_id,
+    std::unique_ptr<idata_representation> data,
+    std::unique_ptr<idata_batch_probe> probe,
+    std::shared_ptr<const idata_batch_properties> properties,
+    ::cuda::stream_ref stream);
 
   /**
    * @brief Get the memory tier of the held data.
@@ -276,6 +319,13 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
    * CUDA synchronization; see mutable_data_batch::set_data() for lifetime requirements.
    */
   void set_data(std::unique_ptr<idata_representation> data);
+
+  /**
+   * @brief Install a representation and publish its sizes after any conversion has completed.
+   * @param data Taken only on success: when this throws, the caller still owns it.
+   * @warning Requires construction or exclusive access to the batch.
+   */
+  void install_data(std::unique_ptr<idata_representation>&& data);
 
   struct reader_event_pool {
     // Events are stored as a pending prefix followed by reusable completed events. This bounds
@@ -342,6 +392,10 @@ class data_batch : public std::enable_shared_from_this<data_batch> {
   mutable std::atomic<batch_state> _state{batch_state::idle};  ///< Observable lock state
   mutable std::atomic<size_t> _read_only_count{
     0};  ///< Count of active read_only_data_batch instances
+
+  // Sizes of _data as of its last installation, for the lock-free size getters.
+  std::atomic<size_t> _last_known_size{0};
+  std::atomic<size_t> _last_known_uncompressed_size{0};
 
   // CUDA events are device-associated, so each device needs an independent reusable pool.
   // mutable is for read_only case which holds `const data_batch`, but is OK because this
@@ -745,13 +799,11 @@ class mutable_data_batch {
   void install_converted_representation(std::unique_ptr<idata_representation> new_representation,
                                         ::cuda::stream_ref stream)
   {
-    auto old_representation = std::move(_batch->_data);
-    _batch->_data           = std::move(new_representation);
-
-    bool needs_sync = old_representation != nullptr &&
-                      (old_representation->get_current_tier() == memory::Tier::GPU ||
-                       _batch->_data->get_current_tier() == memory::Tier::GPU);
-    if (needs_sync) { stream.sync(); }
+    if (_batch->_data->get_current_tier() == memory::Tier::GPU ||
+        (new_representation && new_representation->get_current_tier() == memory::Tier::GPU)) {
+      stream.sync();
+    }
+    _batch->install_data(std::move(new_representation));
   }
 
   // INVARIANT: _batch must be declared before _lock -- destruction order is load-bearing.
@@ -809,8 +861,11 @@ std::shared_ptr<data_batch> read_only_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, target_memory_space, stream);
-  return data_batch::make(
-    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
+  return data_batch::make_converted(new_batch_id,
+                                    std::move(new_representation),
+                                    std::move(probe),
+                                    _batch->get_properties(),
+                                    stream);
 }
 
 template <typename TargetRepresentation>
@@ -823,8 +878,11 @@ std::shared_ptr<data_batch> read_only_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, reservation, stream);
-  return data_batch::make(
-    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
+  return data_batch::make_converted(new_batch_id,
+                                    std::move(new_representation),
+                                    std::move(probe),
+                                    _batch->get_properties(),
+                                    stream);
 }
 
 // -- mutable_data_batch::convert_to (in-place conversion) --
@@ -893,8 +951,11 @@ std::shared_ptr<data_batch> mutable_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, target_memory_space, stream);
-  return data_batch::make(
-    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
+  return data_batch::make_converted(new_batch_id,
+                                    std::move(new_representation),
+                                    std::move(probe),
+                                    _batch->get_properties(),
+                                    stream);
 }
 
 template <typename TargetRepresentation>
@@ -907,8 +968,11 @@ std::shared_ptr<data_batch> mutable_data_batch::clone_to(
 {
   auto new_representation =
     registry.convert<TargetRepresentation>(*_batch->_data, reservation, stream);
-  return data_batch::make(
-    new_batch_id, std::move(new_representation), std::move(probe), _batch->get_properties());
+  return data_batch::make_converted(new_batch_id,
+                                    std::move(new_representation),
+                                    std::move(probe),
+                                    _batch->get_properties(),
+                                    stream);
 }
 
 }  // namespace cucascade

@@ -83,15 +83,36 @@ std::shared_ptr<data_batch> data_batch::make(
     new data_batch(batch_id, std::move(data), std::move(probe), std::move(properties)));
 }
 
+std::shared_ptr<data_batch> data_batch::make_converted(
+  uint64_t batch_id,
+  std::unique_ptr<idata_representation> data,
+  std::unique_ptr<idata_batch_probe> probe,
+  std::shared_ptr<const idata_batch_properties> properties,
+  ::cuda::stream_ref stream)
+{
+  try {
+    if (data == nullptr) { throw std::runtime_error("data is null in data_batch factory"); }
+    if (probe == nullptr) { throw std::runtime_error("probe is null in data_batch factory"); }
+    return std::shared_ptr<data_batch>(
+      new data_batch(batch_id, std::move(data), std::move(probe), std::move(properties)));
+  } catch (...) {
+    // The constructor takes `data` only on success, so it is still alive here. Best effort drain:
+    // a second failure must neither replace the original exception nor stay pending for later
+    // CUDA calls on this thread.
+    if (::cudaStreamSynchronize(stream.get()) != cudaSuccess) {
+      static_cast<void>(::cudaGetLastError());
+    }
+    throw;
+  }
+}
+
 data_batch::data_batch(uint64_t batch_id,
-                       std::unique_ptr<idata_representation> data,
+                       std::unique_ptr<idata_representation>&& data,
                        std::unique_ptr<idata_batch_probe> probe,
                        std::shared_ptr<const idata_batch_properties> properties)
-  : _batch_id(batch_id),
-    _data(std::move(data)),
-    _probe(std::move(probe)),
-    _properties(std::move(properties))
+  : _batch_id(batch_id), _probe(std::move(probe)), _properties(std::move(properties))
 {
+  install_data(std::move(data));
   _probe->created(get_batch_id(), *get_data());
 }
 
@@ -141,8 +162,19 @@ memory::memory_space* data_batch::get_memory_space() const
 void data_batch::set_data(std::unique_ptr<idata_representation> data)
 {
   if (data == nullptr) { throw std::runtime_error("data is null in data_batch::set_data"); }
-  _data = std::move(data);
+  install_data(std::move(data));
   _probe->data_replaced(*_data);
+}
+
+void data_batch::install_data(std::unique_ptr<idata_representation>&& data)
+{
+  if (!data) { throw std::runtime_error("cannot install a null representation"); }
+  // A virtual getter can throw. Leave the source and both sizes intact until both reads succeed.
+  auto const stored       = data->get_size_in_bytes();
+  auto const uncompressed = data->get_uncompressed_data_size_in_bytes();
+  _data                   = std::move(data);
+  _last_known_size.store(stored, std::memory_order_relaxed);
+  _last_known_uncompressed_size.store(uncompressed, std::memory_order_relaxed);
 }
 
 void data_batch::reader_event_pool_map::recycle_completed_reader_events(
