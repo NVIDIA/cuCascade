@@ -40,6 +40,9 @@ namespace cucascade {
 
 namespace io {
 class ioctx;
+namespace file {
+class io_executor;
+}  // namespace file
 }  // namespace io
 
 namespace detail {
@@ -125,6 +128,35 @@ void read_disk_file_device(io::ioctx& ctx,
  * @throws std::system_error / std::runtime_error on any I/O or short-read failure.
  */
 void read_disk_file_host(io::ioctx& ctx,
+                         std::string const& path,
+                         std::span<io::slice const> slices);
+
+// The same four through an io_executor (memory_space::set_io_executor): each takes a SPILLING
+// ticket for the one request, of device memory on the current device or of host memory, and
+// waits for it.  They throw what the ioctx ones do.  With @p gds the device ones go through
+// cuFile where it takes the file (a ticket of kind gds).
+
+/// The file is created (emptied when generate_disk_file_path() made it) and committed.
+void write_disk_file_device(io::file::io_executor& io,
+                            std::string const& path,
+                            std::span<io::write_slice const> slices,
+                            ::cuda::stream_ref stream,
+                            std::size_t file_size,
+                            bool gds = false);
+
+void write_disk_file_host(io::file::io_executor& io,
+                          std::string const& path,
+                          std::span<io::write_slice const> slices,
+                          std::size_t file_size);
+
+/// Returns once the copies to the destinations have run on @p stream.
+void read_disk_file_device(io::file::io_executor& io,
+                           std::string const& path,
+                           std::span<io::slice const> slices,
+                           ::cuda::stream_ref stream,
+                           bool gds = false);
+
+void read_disk_file_host(io::file::io_executor& io,
                          std::string const& path,
                          std::span<io::slice const> slices);
 

@@ -541,6 +541,17 @@ void memory_space::set_io_context(std::shared_ptr<io::ioctx> context)
   // down joins its reactor threads, which must not happen while holding the space's lock.
 }
 
+void memory_space::set_io_executor(io::file::io_executor* executor, int store, bool gds)
+{
+  if (!has_io_context(_id.tier)) {
+    throw std::logic_error(
+      "set_io_executor called on a memory space that is neither DISK nor REMOTE");
+  }
+  _io_store.store(store, std::memory_order_release);
+  _io_gds.store(gds, std::memory_order_release);
+  _io_executor.store(executor, std::memory_order_release);
+}
+
 std::shared_ptr<io::ioctx> memory_space::get_or_init_io_context(
   const std::function<std::shared_ptr<io::ioctx>()>& make_default) const
 {

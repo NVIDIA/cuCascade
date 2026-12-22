@@ -29,6 +29,7 @@
 
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/exec/admission_control.hpp>
+#include <cucascade/io/file/io_executor.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/types.hpp>
 
@@ -102,12 +103,18 @@ class remote_rest_ioctx final : public io::rest::rest_ioctx {
  * Holds the context that wrote it and the committed write object (reads go through it, so they
  * carry the commit's ETag as If-Match and need no HEAD). Destroying it hands both to the
  * removal_queue, which deletes the object; it never blocks and never does I/O itself.
+ *
+ * One written through an io_executor holds no context: it is read by its identity (the
+ * commit's ETag) through that executor, and destroying it has the executor's remover delete
+ * the object, if the executor still lives.
  */
 struct remote_object {
   remote_object(std::shared_ptr<io::ioctx> context,
                 std::shared_ptr<io::io_object> object,
                 std::string uri,
                 std::size_t size) noexcept;
+  /// An object of @p io's store @p store, as its commit identified it.
+  remote_object(io::file::io_executor& io, int store, io::file::file_identity identity);
   ~remote_object() noexcept;
 
   remote_object(remote_object const&)            = delete;
@@ -117,6 +124,11 @@ struct remote_object {
   std::shared_ptr<io::io_object> object;
   std::string uri;
   std::size_t size{0};
+  // Written through an executor (else null): it is alive whenever the object is read.
+  io::file::io_executor* executor{nullptr};
+  std::shared_ptr<io::file::object_remover> remover;
+  int store{0};
+  io::object_identity identity;
 };
 
 /**
@@ -256,6 +268,21 @@ class removal_queue {
  */
 [[nodiscard]] std::shared_ptr<remote_object const> write_remote_object(
   std::shared_ptr<io::ioctx> context,
+  std::string_view prefix,
+  std::span<io::write_slice const> slices,
+  std::size_t object_size,
+  std::optional<::cuda::stream_ref> device_stream);
+
+/**
+ * @brief Write one batch object under @p prefix through a SPILLING ticket of @p io, to its
+ *        store @p store, and commit it.
+ *
+ * As the overload for an io context, with the executor's staging: device memory goes a part at
+ * a time through the staging of the ticket's driver set. The object ends with its last slice.
+ */
+[[nodiscard]] std::shared_ptr<remote_object const> write_remote_object(
+  io::file::io_executor& io,
+  int store,
   std::string_view prefix,
   std::span<io::write_slice const> slices,
   std::size_t object_size,

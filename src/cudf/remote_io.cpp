@@ -17,7 +17,11 @@
 
 #include "remote_io.hpp"
 
+#include <cucascade/error.hpp>
 #include <cucascade/exec/semi_future.hpp>
+#include <cucascade/io/driver/segment.hpp>
+#include <cucascade/io/file/io_context.hpp>
+#include <cucascade/io/file/io_executor.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/disk_table.hpp>
@@ -280,8 +284,24 @@ remote_object::remote_object(std::shared_ptr<io::ioctx> context_,
 {
 }
 
+remote_object::remote_object(io::file::io_executor& io,
+                             int store_,
+                             io::file::file_identity identity_)
+  : uri(std::move(identity_.uri)),
+    size(identity_.id.size),
+    executor(&io),
+    remover(io.remover()),
+    store(store_),
+    identity(std::move(identity_.id))
+{
+}
+
 remote_object::~remote_object() noexcept
 {
+  if (remover != nullptr) {
+    remover->remove(uri, store);
+    return;
+  }
   if (context == nullptr) { return; }
   // Never any I/O or blocking here: this may run on a reactor thread of `context` itself (a
   // representation released from a completion callback). The removal queue issues the delete
@@ -714,10 +734,112 @@ std::shared_ptr<remote_object const> write_remote_object(
   }
 }
 
+namespace {
+
+/// The context of one request of a conversion through an executor: of host memory, or of
+/// device memory on the current device.
+[[nodiscard]] std::unique_ptr<io::file::io_context> spill_context(io::file::io_executor& io,
+                                                                  int store,
+                                                                  bool device,
+                                                                  io::file::io_intent intent,
+                                                                  std::size_t bytes,
+                                                                  std::size_t requests)
+{
+  io::file::placement where;
+  where.kind  = io::file::store_kind::s3;
+  where.store = store;
+  if (device) { CUCASCADE_CUDA_TRY(cudaGetDevice(&where.gpu)); }
+  return io.acquire_io_context(
+    io.acquire_ticket(device ? io::file::io_capabilities::DEVICE : io::file::io_capabilities::HOST,
+                      intent,
+                      io::file::io_priority::SPILLING,
+                      bytes,
+                      requests,
+                      where));
+}
+
+/// The segments that read @p slices, in object order.
+[[nodiscard]] std::vector<io::driver::segment> read_segments(std::span<io::slice const> slices)
+{
+  std::vector<io::driver::segment> segments;
+  segments.reserve(slices.size());
+  for (auto const& slice : slices) {
+    segments.push_back({slice.offset(), slice.size(), slice.dst});
+  }
+  std::ranges::sort(segments, {}, &io::driver::segment::offset);
+  return segments;
+}
+
+}  // namespace
+
+std::shared_ptr<remote_object const> write_remote_object(
+  io::file::io_executor& io,
+  int store,
+  std::string_view prefix,
+  std::span<io::write_slice const> slices,
+  std::size_t object_size,
+  std::optional<::cuda::stream_ref> device_stream)
+{
+  bool const device = device_stream.has_value();
+  // Host memory goes as the object's bytes end to end, zeros between the slices included; of
+  // device memory the driver set's planner writes the zeros.
+  std::vector<io::driver::segment> segments;
+  std::size_t named = 0;
+  if (device) {
+    segments.reserve(slices.size());
+    for (auto const& slice : slices) {
+      if (slice.size() == 0) { continue; }
+      segments.push_back({slice.offset(), slice.size(), const_cast<std::uint8_t*>(slice.src)});
+      named += slice.size();
+    }
+    std::ranges::sort(segments, {}, &io::driver::segment::offset);
+  } else {
+    for (auto const& piece : cover(slices, object_size, false)) {
+      segments.push_back({piece.offset, piece.size, const_cast<std::uint8_t*>(piece.src)});
+      named += piece.size;
+    }
+  }
+  auto context =
+    spill_context(io, store, device, io::file::io_intent::OUT, object_size, segments.size());
+
+  // As the overload for an io context: a name that is taken, or a commit whose outcome the
+  // store left unknown, is replaced once by a fresh name.
+  constexpr int max_attempts = 2;
+  for (int attempt = 1;; ++attempt) {
+    auto const uri  = memory::generate_remote_object_uri(prefix);
+    auto const file = context->create(uri, object_size, /*exclusive=*/true);
+    try {
+      auto written = device ? context->device_writev_async(file, segments, device_stream->get())
+                            : context->host_writev_async(file, segments);
+      check_transferred(std::move(written).get(), named, "write", uri);
+    } catch (std::system_error const& error) {
+      if (attempt < max_attempts && (error.code() == std::errc::file_exists ||
+                                     io::rest::may_be_commit_outcome_unknown(error.code()))) {
+        CUCASCADE_LOG_WARN(
+          "remote tier: writing '{}' failed ({}); writing the batch under a new name",
+          uri,
+          error.what());
+        continue;
+      }
+      throw;
+    }
+    return std::make_shared<remote_object const>(io, store, context->commit(file));
+  }
+}
+
 void read_remote_object_host(remote_object const& object, std::span<io::slice const> slices)
 {
   auto const expected = total_bytes(slices);
   if (expected == 0) { return; }
+  if (object.executor != nullptr) {
+    auto segments = read_segments(slices);
+    auto context  = spill_context(
+      *object.executor, object.store, false, io::file::io_intent::IN, expected, segments.size());
+    auto const file = context->open(io::file::file_identity{object.uri, object.identity});
+    check_transferred(
+      context->host_readv_async(file, segments).get(), expected, "read", object.uri);
+    return;
+  }
   // Host destinations need no staging: the bytes land in them directly.
   await_on_unwind request{object.context->host_readv_async_io(*object.object, slices)};
   check_transferred(request.get(), expected, "read", object.uri);
@@ -727,6 +849,19 @@ void read_remote_object_device(remote_object const& object,
                                std::span<io::slice const> slices,
                                ::cuda::stream_ref stream)
 {
+  if (object.executor != nullptr) {
+    auto const expected = total_bytes(slices);
+    if (expected == 0) { return; }
+    auto const segments = read_segments(slices);
+    auto context        = spill_context(
+      *object.executor, object.store, true, io::file::io_intent::IN, expected, segments.size());
+    auto const file = context->open(io::file::file_identity{object.uri, object.identity});
+    // The future is ready with the last copy queued; the helper's callers get the bytes.
+    auto const read = context->device_readv_async(file, segments, stream.get()).get();
+    CUCASCADE_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    check_transferred(read, expected, "read", object.uri);
+    return;
+  }
   auto& context = *object.context;
   if (!context.supports_device_read()) {
     throw std::logic_error("remote tier: the io context cannot read into device memory");

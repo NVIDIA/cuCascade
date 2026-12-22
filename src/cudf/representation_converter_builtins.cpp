@@ -1472,6 +1472,22 @@ std::unique_ptr<idata_representation> convert_host_fast_to_host_fast(
 static_assert(DISK_FILE_ALIGNMENT % io::IO_BLOCK_SIZE == 0,
               "disk file buffers must start on O_DIRECT / GPUDirect Storage boundaries");
 
+/// How the conversions of a DISK space do their I/O: through the executor the space was given
+/// (memory_space::set_io_executor), else through its io context.
+struct disk_space_io {
+  io::file::io_executor* executor{nullptr};
+  std::shared_ptr<io::ioctx> context;
+  bool gds{false};  ///< of an executor: device memory goes through cuFile
+};
+
+[[nodiscard]] static disk_space_io resolve_disk_io(memory::memory_space const& disk_space)
+{
+  auto* const executor = disk_space.get_io_executor();
+  return {executor,
+          executor != nullptr ? nullptr : resolve_disk_io_context(disk_space),
+          disk_space.get_io_gds()};
+}
+
 /**
  * @brief RAII guard that deletes a file on destruction unless released.
  *
@@ -1778,15 +1794,19 @@ static std::unique_ptr<idata_representation> convert_host_data_to_disk(
   [[maybe_unused]] memory::reservation* reservation)
 {
   nvtx_scope convert_range{"convert:host_to_disk"};
-  auto const io_context = resolve_disk_io_context(*target_memory_space);
-  auto layout           = layout_host_batch(source.cast<host_data_representation>());
+  auto const disk_io = resolve_disk_io(*target_memory_space);
+  auto layout        = layout_host_batch(source.cast<host_data_representation>());
 
   // Generate unique file path under the disk memory space's mount directory
   auto mount_path = target_memory_space->get_disk_mount_path();
   auto file_path  = memory::generate_disk_file_path(mount_path);
 
   disk_file_guard guard{file_path};
-  detail::write_disk_file_host(*io_context, file_path, layout.slices, layout.size);
+  if (disk_io.executor != nullptr) {
+    detail::write_disk_file_host(*disk_io.executor, file_path, layout.slices, layout.size);
+  } else {
+    detail::write_disk_file_host(*disk_io.context, file_path, layout.slices, layout.size);
+  }
   guard.release();
 
   auto disk_table = std::make_unique<memory::disk_table_allocation>(
@@ -1808,11 +1828,15 @@ static std::unique_ptr<idata_representation> convert_disk_to_host_data(
   memory::reservation* reservation)
 {
   nvtx_scope convert_range{"convert:disk_to_host"};
-  auto const io_context  = resolve_disk_io_context(source.get_memory_space());
+  auto const disk_io     = resolve_disk_io(source.get_memory_space());
   const auto& disk_table = source.cast<disk_data_representation>().get_disk_table();
   return restore_host_batch(
     disk_table.columns, target_memory_space, reservation, [&](std::span<io::slice const> slices) {
-      detail::read_disk_file_host(*io_context, disk_table.file_path, slices);
+      if (disk_io.executor != nullptr) {
+        detail::read_disk_file_host(*disk_io.executor, disk_table.file_path, slices);
+      } else {
+        detail::read_disk_file_host(*disk_io.context, disk_table.file_path, slices);
+      }
     });
 }
 
@@ -1916,8 +1940,8 @@ static std::unique_ptr<idata_representation> convert_gpu_to_disk(
   [[maybe_unused]] memory::reservation* reservation)
 {
   nvtx_scope convert_range{"convert:gpu_to_disk"};
-  auto const io_context = resolve_disk_io_context(*target_memory_space);
-  auto& gpu_source      = source.cast<gpu_table_representation>();
+  auto const disk_io = resolve_disk_io(*target_memory_space);
+  auto& gpu_source   = source.cast<gpu_table_representation>();
   // The source device is current from the writer ordering through the write: a null `stream`
   // names the current device's default stream, so the stream the writer is waited on, the one
   // planning and compaction run on, and the one the io context reads the sources on must all be
@@ -1933,7 +1957,12 @@ static std::unique_ptr<idata_representation> convert_gpu_to_disk(
   auto file_path  = memory::generate_disk_file_path(mount_path);
 
   disk_file_guard guard{file_path};
-  detail::write_disk_file_device(*io_context, file_path, layout.slices, stream, layout.size);
+  if (disk_io.executor != nullptr) {
+    detail::write_disk_file_device(
+      *disk_io.executor, file_path, layout.slices, stream, layout.size, disk_io.gds);
+  } else {
+    detail::write_disk_file_device(*disk_io.context, file_path, layout.slices, stream, layout.size);
+  }
   guard.release();
 
   auto disk_table = std::make_unique<memory::disk_table_allocation>(
@@ -2190,11 +2219,16 @@ static std::unique_ptr<idata_representation> convert_disk_to_gpu(
   [[maybe_unused]] memory::reservation* reservation)
 {
   nvtx_scope convert_range{"convert:disk_to_gpu"};
-  auto const io_context  = resolve_disk_io_context(source.get_memory_space());
+  auto const disk_io     = resolve_disk_io(source.get_memory_space());
   const auto& disk_table = source.cast<disk_data_representation>().get_disk_table();
   return restore_gpu_batch(
     disk_table.columns, target_memory_space, stream, [&](std::span<io::slice const> slices) {
-      detail::read_disk_file_device(*io_context, disk_table.file_path, slices, stream);
+      if (disk_io.executor != nullptr) {
+        detail::read_disk_file_device(
+          *disk_io.executor, disk_table.file_path, slices, stream, disk_io.gds);
+      } else {
+        detail::read_disk_file_device(*disk_io.context, disk_table.file_path, slices, stream);
+      }
     });
 }
 
@@ -2214,11 +2248,33 @@ static std::unique_ptr<idata_representation> convert_disk_to_gpu(
 static const detail::remote_object& remote_object_of(const remote_data_representation& source)
 {
   auto const& object = source.get_remote_object();
-  if (object == nullptr || object->context == nullptr || object->object == nullptr) {
+  if (object == nullptr ||
+      (object->executor == nullptr && (object->context == nullptr || object->object == nullptr))) {
     throw std::logic_error("remote tier: the REMOTE representation of '" + source.get_object_uri() +
                            "' has no readable object");
   }
   return *object;
+}
+
+/// Write one batch object of @p remote_space: through the executor the space was given
+/// (memory_space::set_io_executor), else through its io context, which it must then have.
+static std::shared_ptr<detail::remote_object const> write_remote_batch(
+  memory::memory_space const& remote_space,
+  std::span<io::write_slice const> slices,
+  std::size_t object_size,
+  std::optional<::cuda::stream_ref> device_stream)
+{
+  auto const prefix = remote_space.get_remote_uri_prefix();
+  if (auto* const executor = remote_space.get_io_executor(); executor != nullptr) {
+    return detail::write_remote_object(
+      *executor, remote_space.get_io_store(), prefix, slices, object_size, device_stream);
+  }
+  return detail::write_remote_object(
+    detail::require_remote_io_context(remote_space, device_stream.has_value()),
+    prefix,
+    slices,
+    object_size,
+    device_stream);
 }
 
 /**
@@ -2234,14 +2290,9 @@ static std::unique_ptr<idata_representation> convert_host_data_to_remote(
   [[maybe_unused]] memory::reservation* reservation)
 {
   nvtx_scope convert_range{"convert:host_to_remote"};
-  auto io_context = detail::require_remote_io_context(*target_memory_space, /*device=*/false);
-  auto layout     = layout_host_batch(source.cast<host_data_representation>());
-  auto object     = detail::write_remote_object(std::move(io_context),
-                                            target_memory_space->get_remote_uri_prefix(),
-                                            layout.slices,
-                                            layout.size,
-                                            std::nullopt);
-  auto table      = std::make_unique<memory::disk_table_allocation>(
+  auto layout = layout_host_batch(source.cast<host_data_representation>());
+  auto object = write_remote_batch(*target_memory_space, layout.slices, layout.size, std::nullopt);
+  auto table  = std::make_unique<memory::disk_table_allocation>(
     object->uri, std::move(layout.columns), layout.size);
   return std::make_unique<remote_data_representation>(
     std::move(table), const_cast<memory::memory_space&>(*target_memory_space), std::move(object));
@@ -2282,7 +2333,6 @@ static std::unique_ptr<idata_representation> convert_gpu_to_remote(
   [[maybe_unused]] memory::reservation* reservation)
 {
   nvtx_scope convert_range{"convert:gpu_to_remote"};
-  auto io_context  = detail::require_remote_io_context(*target_memory_space, /*device=*/true);
   auto& gpu_source = source.cast<gpu_table_representation>();
   // The source device is current from the writer ordering through the write (see
   // layout_gpu_batch()); the io context also binds device sources to the current device.
@@ -2291,11 +2341,7 @@ static std::unique_ptr<idata_representation> convert_gpu_to_remote(
   // On a failure after work reading the source was enqueued, wait for it before unwinding.
   drain_on_unwind drain{stream};
   auto layout = layout_gpu_batch(gpu_source, stream);
-  auto object = detail::write_remote_object(std::move(io_context),
-                                            target_memory_space->get_remote_uri_prefix(),
-                                            layout.slices,
-                                            layout.size,
-                                            stream);
+  auto object = write_remote_batch(*target_memory_space, layout.slices, layout.size, stream);
   auto table  = std::make_unique<memory::disk_table_allocation>(
     object->uri, std::move(layout.columns), layout.size);
   return std::make_unique<remote_data_representation>(

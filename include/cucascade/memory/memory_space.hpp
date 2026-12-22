@@ -25,6 +25,7 @@
 
 #include <cuda/memory_resource>
 
+#include <atomic>
 #include <concepts>
 #include <cstdint>
 #include <cstring>
@@ -49,6 +50,9 @@ namespace cucascade {
 // cucascade-cudf layer.
 namespace io {
 class ioctx;
+namespace file {
+class io_executor;
+}  // namespace file
 }  // namespace io
 
 namespace memory {
@@ -252,6 +256,36 @@ class memory_space {
   std::shared_ptr<io::ioctx> get_or_init_io_context(
     const std::function<std::shared_ptr<io::ioctx>()>& make_default) const;
 
+  /**
+   * @brief Have the conversions into and out of this DISK or REMOTE space take tickets of
+   *        @p executor for their I/O, instead of going through the space's io context.
+   *
+   * Thread-safe. The executor is not owned: it outlives the space's conversions. Null goes
+   * back to the io context.
+   *
+   * @param store For a REMOTE space: the executor's S3 store that holds the space's objects
+   *              (what `io::file::placement::store` names it by).
+   * @param gds For a DISK space: device memory is spilled and restored through cuFile
+   *            (tickets of kind gds) where cuFile takes the space's files.
+   * @throws std::logic_error if this is neither a DISK- nor a REMOTE-tier memory space.
+   */
+  void set_io_executor(io::file::io_executor* executor, int store = 0, bool gds = false);
+
+  /// The executor set_io_executor() installed, or null.
+  [[nodiscard]] io::file::io_executor* get_io_executor() const noexcept
+  {
+    return _io_executor.load(std::memory_order_acquire);
+  }
+
+  /// The store set_io_executor() named.
+  [[nodiscard]] int get_io_store() const noexcept
+  {
+    return _io_store.load(std::memory_order_acquire);
+  }
+
+  /// Whether set_io_executor() asked for cuFile.
+  [[nodiscard]] bool get_io_gds() const noexcept { return _io_gds.load(std::memory_order_acquire); }
+
   // Utility methods
   std::string to_string() const;
 
@@ -283,7 +317,10 @@ class memory_space {
   /// io context serving a DISK or REMOTE space (null for other tiers and until set or adopted).
   /// Mutable: get_or_init_io_context() lazily adopts a default on a const space.
   mutable std::shared_ptr<io::ioctx> _io_context;
-  mutable std::mutex _io_context_mutex;  ///< Guards _io_context
+  mutable std::mutex _io_context_mutex;                       ///< Guards _io_context
+  std::atomic<io::file::io_executor*> _io_executor{nullptr};  ///< see set_io_executor()
+  std::atomic<int> _io_store{0};                              ///< see set_io_executor()
+  std::atomic<bool> _io_gds{false};                           ///< see set_io_executor()
 };
 
 /**
