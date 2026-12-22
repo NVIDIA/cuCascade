@@ -301,7 +301,7 @@ void fixed_size_host_memory_resource::shrink_reservation_to_fit(reserved_arena& 
   auto& tracker = iter->second;
   auto current  = std::max(int64_t{0}, tracker.allocated_bytes.load());
   if (current < h_reservation_slot->size()) {
-    auto old_res = std::exchange(h_reservation_slot->_size, current);
+    auto old_res = h_reservation_slot->_size.exchange(current);
     _allocated_bytes.sub(static_cast<std::size_t>(old_res - current));
   }
 }
