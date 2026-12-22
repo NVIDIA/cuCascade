@@ -41,7 +41,7 @@ namespace memory {
  * appropriate size.
  *
  * Satisfies the ::cuda::mr::device_accessible and ::cuda::mr::host_accessible
- * properties, making it compatible with rmm::host_device_async_resource_ref
+ * properties, making it compatible with ::cuda::mr::host_device_resource_ref
  * and suitable for use as cuDF's default pinned memory resource.
  *
  * Typical use:
@@ -129,7 +129,7 @@ class small_pinned_host_memory_resource {
 
   /**
    * @brief Declares that memory allocated here is accessible from GPU devices.
-   * Required to satisfy rmm::host_device_async_resource_ref.
+   * Required to satisfy ::cuda::mr::host_device_resource_ref.
    */
   friend void get_property(small_pinned_host_memory_resource const&,
                            ::cuda::mr::device_accessible) noexcept
@@ -138,7 +138,7 @@ class small_pinned_host_memory_resource {
 
   /**
    * @brief Declares that memory allocated here is accessible from the host.
-   * Required to satisfy rmm::host_device_async_resource_ref.
+   * Required to satisfy ::cuda::mr::host_device_resource_ref.
    */
   friend void get_property(small_pinned_host_memory_resource const&,
                            ::cuda::mr::host_accessible) noexcept

@@ -26,6 +26,8 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <array>
 #include <cstddef>
 #include <initializer_list>
@@ -581,8 +583,7 @@ void enable_pool_peer_access_for_all_visible_devices(cudaMemPool_t pool, int own
   }
 }
 
-cuda::mr::any_resource<cuda::mr::device_accessible> make_default_gpu_memory_resource(
-  int device_id, size_t capacity)
+::cuda::mr::any_device_resource make_default_gpu_memory_resource(int device_id, size_t capacity)
 {
   rmm::cuda_set_device_raii set_device(rmm::cuda_device_id{device_id});
   return {rmm::mr::cuda_async_memory_resource(capacity)};
@@ -611,9 +612,8 @@ DeviceMemoryResourceFactoryFn make_default_allocator_for_tier(Tier tier)
       return make_default_host_memory_resource(numa_node_id, capacity);
     };
   } else {
-    return [](int, size_t) {
-      return cuda::mr::any_resource<cuda::mr::device_accessible>{null_device_memory_resource{}};
-    };
+    return
+      [](int, size_t) { return ::cuda::mr::any_device_resource{null_device_memory_resource{}}; };
   }
 }
 

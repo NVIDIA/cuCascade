@@ -44,26 +44,23 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table_view.hpp>
-#include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
 
 #include <algorithm>
 #include <cassert>
-#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <mutex>
 #include <sstream>
@@ -533,33 +530,6 @@ std::unique_ptr<idata_representation> convert_gpu_to_host_fast(
 // =============================================================================
 
 /**
- * @brief Best-effort lookup of the NUMA node a GPU's PCI device is attached to.
- *        Returns -1 if the device id is invalid, the PCI bus id is unknown, or
- *        /sys/bus/pci/devices/<bus>/numa_node is unreadable / -1. Pure topology
- *        query — no allocation, no side effects.
- */
-int resolve_gpu_numa_node(int device_id) noexcept
-{
-  if (device_id < 0) { return -1; }
-  char pci_buf[32] = {0};
-  if (cudaDeviceGetPCIBusId(pci_buf, sizeof(pci_buf), device_id) != cudaSuccess) { return -1; }
-  std::string pci(pci_buf);
-  for (auto& c : pci) {
-    c = static_cast<char>(std::tolower(c));
-  }
-  std::ifstream f("/sys/bus/pci/devices/" + pci + "/numa_node");
-  if (!f.is_open()) { return -1; }
-  std::string content;
-  std::getline(f, content);
-  if (content.empty()) { return -1; }
-  try {
-    return std::stoi(content);
-  } catch (...) {
-    return -1;
-  }
-}
-
-/**
  * @brief Copy @p size bytes from @p src_ptr
  * (on @p src_device) into a buffer.
  *
@@ -602,7 +572,7 @@ Buffer peer_copy_into_async(Buffer buf,
   // convert_gpu_to_host does. Stream-ordering inside the loop preserves the
   // same-stream invariant the original implementation relied on.
   memory::fixed_size_host_memory_resource* host_pool =
-    memory::find_host_pool(resolve_gpu_numa_node(dst_device));
+    memory::find_host_pool(memory::gpu_numa_node(dst_device));
   // Without working peer DMA, each leg must run with its own device current (the D2H leg
   // fails with cudaErrorInvalidValue otherwise). Both legs stay on target_stream, so they are
   // still ordered.
@@ -612,7 +582,7 @@ Buffer peer_copy_into_async(Buffer buf,
     // standalone test builds that exercise the converter without constructing
     // a memory_reservation_manager. Fall back to a one-shot pinned allocation
     // (slow path — preserves correctness).
-    memory::numa_region_pinned_host_memory_resource mr(resolve_gpu_numa_node(dst_device),
+    memory::numa_region_pinned_host_memory_resource mr(memory::gpu_numa_node(dst_device),
                                                        /*make_portable=*/true);
     void* host_buf = mr.allocate_sync(size_in_bytes);
 
@@ -730,7 +700,7 @@ std::unique_ptr<cudf::column> reconstruct_column_p2p_async(const cudf::column_vi
                                                            int src_device,
                                                            int dst_device,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   assert(src.offset() == 0 && "column_view with non-zero offset is not supported");
 
@@ -974,7 +944,7 @@ static cudf_compat::data_buffer alloc_and_schedule_h2d(
   std::size_t alloc_offset,
   std::size_t size,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   BatchCopyAccumulator& batch)
 {
   auto buf = cudf_compat::make_data_buffer(0, stream, mr);
@@ -1024,7 +994,7 @@ static cudf_compat::null_mask_buffer alloc_and_copy_h2d_sync(
   std::size_t alloc_offset,
   cudf::size_type rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scope range{"convert:host_to_gpu:nullmask_sync"};
   auto buf = [&] {
@@ -1074,7 +1044,7 @@ static std::unique_ptr<cudf::column> reconstruct_column(
   const memory::column_metadata& meta,
   memory::fixed_size_host_memory_resource::multiple_blocks_allocation& alloc,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   BatchCopyAccumulator& batch)
 {
   // Null mask — copied synchronously because cudf factories access it on construction.
@@ -1099,15 +1069,6 @@ static std::unique_ptr<cudf::column> reconstruct_column(
         "reconstruct_column: STRING column metadata must have at least one child (offsets)");
     }
     auto offsets_col = reconstruct_column(meta.children[0], alloc, stream, mr, batch);
-    if (offsets_col->type().id() == cudf::type_id::INT32) {
-      // Flush pending H2D copies so the INT32 offsets buffer has valid data on device
-      // before the cast reads from it. The cast replaces offsets_col, freeing the old
-      // INT32 buffer, so batch must not hold dangling pointers to it.
-      nvtx_scope cast_range{"convert:host_to_gpu:offsets_cast"};
-      batch.flush(stream, cudaMemcpySrcAccessOrderDuringApiCall);
-      offsets_col =
-        cudf::cast(offsets_col->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
-    }
     return cudf::make_strings_column(
       meta.num_rows,
       std::move(offsets_col),
@@ -1812,7 +1773,7 @@ static bool reads_data_buffer(const memory::column_metadata& meta)
  */
 static disk_column_buffers allocate_disk_column(const memory::column_metadata& meta,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                ::cuda::mr::device_resource_ref mr,
                                                 std::vector<io::slice>& slices)
 {
   // create_null_mask(num_rows) allocates exactly cudf::bitmask_allocation_size_bytes(num_rows),
@@ -1852,7 +1813,7 @@ static disk_column_buffers allocate_disk_column(const memory::column_metadata& m
 static std::unique_ptr<cudf::column> assemble_disk_column(const memory::column_metadata& meta,
                                                           disk_column_buffers& buffers,
                                                           ::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          ::cuda::mr::device_resource_ref mr)
 {
   const cudf::size_type null_count = meta.has_null_mask ? meta.null_count : 0;
   auto const type                  = as_cudf_type_id(meta.type_id);

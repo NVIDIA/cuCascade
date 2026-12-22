@@ -15,13 +15,6 @@
  * limitations under the License.
  */
 
-// TODO(cudf 26.10): cudf 26.10's `cudf/ast/expressions.hpp`, included by `cudf/io/parquet.hpp`,
-// uses std::variant without including <variant>, so it must be included before any cudf header.
-// Remove once cudf 26.10 is no longer supported.
-// clang-format off
-#include <variant>
-// clang-format on
-
 #include "utils/cudf_test_utils.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -36,8 +29,6 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
-
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 
@@ -63,7 +54,7 @@ using cucascade::memory::pinned_host_pool_memory_resource;
  */
 class largest_request_recorder {
  public:
-  largest_request_recorder(rmm::host_device_async_resource_ref upstream,
+  largest_request_recorder(::cuda::mr::host_device_resource_ref upstream,
                            std::atomic<std::size_t>& largest_request) noexcept
     : _upstream(upstream), _largest_request(&largest_request)
   {
@@ -116,7 +107,7 @@ class largest_request_recorder {
            !_largest_request->compare_exchange_weak(seen, bytes, std::memory_order_relaxed)) {}
   }
 
-  rmm::host_device_async_resource_ref _upstream;
+  ::cuda::mr::host_device_resource_ref _upstream;
   std::atomic<std::size_t>* _largest_request;
 };
 
@@ -150,7 +141,7 @@ class scoped_cudf_pinned_threshold {
  */
 class scoped_cudf_pinned_provider {
  public:
-  explicit scoped_cudf_pinned_provider(rmm::host_device_async_resource_ref provider)
+  explicit scoped_cudf_pinned_provider(::cuda::mr::host_device_resource_ref provider)
     : _previous(cudf::set_pinned_memory_resource(provider))
   {
   }
@@ -163,7 +154,7 @@ class scoped_cudf_pinned_provider {
   ~scoped_cudf_pinned_provider() { cudf::set_pinned_memory_resource(_previous); }
 
  private:
-  rmm::host_device_async_resource_ref _previous;
+  ::cuda::mr::host_device_resource_ref _previous;
 };
 
 }  // namespace

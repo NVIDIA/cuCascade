@@ -30,8 +30,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
@@ -78,8 +78,8 @@ void expect_cudf_tables_equal_on_stream(const cudf::table_view& left,
 inline cudf::table create_simple_cudf_table(
   int num_rows,
   int num_columns,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  ::cuda::stream_ref stream         = ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}})
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  ::cuda::stream_ref stream          = ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}})
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
 
@@ -112,15 +112,15 @@ inline cudf::table create_simple_cudf_table(
 
 inline cudf::table create_simple_cudf_table(
   int num_rows,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  ::cuda::stream_ref stream         = ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}})
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  ::cuda::stream_ref stream          = ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}})
 {
   return create_simple_cudf_table(num_rows, 2, mr, stream);
 }
 
 inline cudf::table create_simple_cudf_table(
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  ::cuda::stream_ref stream         = ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}})
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  ::cuda::stream_ref stream          = ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}})
 {
   return create_simple_cudf_table(100, 2, mr, stream);
 }

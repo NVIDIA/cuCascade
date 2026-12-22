@@ -11,6 +11,7 @@
 #include <cudf_test/default_stream.hpp>
 
 #include <cucascade/cuda/event.hpp>
+#include <cucascade/cuda/stream.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -20,9 +21,7 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
 
-#include <rmm/resource_ref.hpp>
-
-#include <cuda/stream_ref>
+#include <cuda/memory_resource>
 
 #include <array>
 #include <cstddef>
@@ -45,7 +44,7 @@ namespace test {
  */
 inline std::unique_ptr<cudf::column> widen_string_offsets(std::unique_ptr<cudf::column> strings,
                                                           ::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          ::cuda::mr::device_resource_ref mr)
 {
   CUDF_EXPECTS(strings->type().id() == cudf::type_id::STRING, "expected a STRING column");
 
@@ -104,7 +103,7 @@ constexpr std::size_t kMixedTableFixedBytes = 32 * 1024;
  */
 inline std::unique_ptr<cudf::table> make_mixed_table(cudf::size_type rows,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   CUDF_EXPECTS(rows >= 0 && rows <= std::numeric_limits<cudf::size_type>::max() / 3,
                "Invalid row count or potentially overflowing list size");
@@ -237,7 +236,7 @@ inline std::unique_ptr<cudf::table> make_mixed_table(cudf::size_type rows,
   fixed_width_column_wrapper<int32_t> row_map(row_indices.begin(), row_indices.end(), stream, mr);
 
   // cudf_test wrappers may enqueue work on cudf::test::get_default_stream() regardless of the
-  // stream passed (e.g. older cudf releases). Order the gather after it without blocking the host.
+  // stream passed. Order the gather after it without blocking the host.
   cucascade::cuda::cuda_event wrappers_done;
   wrappers_done.record(cudf::test::get_default_stream());
   wrappers_done.wait(stream);

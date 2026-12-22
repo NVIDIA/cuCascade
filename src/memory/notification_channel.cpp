@@ -159,6 +159,11 @@ notify_on_exit::notify_on_exit(std::unique_ptr<event_notifier> notifier) noexcep
 {
 }
 
+void notify_on_exit::set_notifier(std::unique_ptr<event_notifier> notifier) noexcept
+{
+  _notifier = std::move(notifier);
+}
+
 notify_on_exit::~notify_on_exit() noexcept
 {
   if (_notifier) { _notifier->post_and_release(); }

@@ -16,16 +16,19 @@
  */
 
 #include "utils/allocation_counter.hpp"
+#include "utils/detached_task.hpp"
 
 #include <cucascade/memory/config.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/notification_channel.hpp>
 #include <cucascade/memory/numa_region_pinned_host_allocator.hpp>
 #include <cucascade/utils/cleanup_utils.hpp>
 
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
@@ -122,9 +125,11 @@ class counting_host_resource {
 std::unique_ptr<memory_reservation_manager> make_counting_host_memory(
   std::shared_ptr<counting_host_resource::state> state,
   std::size_t capacity,
-  std::size_t initial_pools)
+  std::size_t initial_pools,
+  bool share_host_pool = true)
 {
   host_memory_space_config config;
+  config.share_host_pool            = share_host_pool;
   config.numa_id                    = 0;
   config.memory_capacity            = capacity;
   config.reservation_limit_fraction = 1.0;
@@ -132,14 +137,38 @@ std::unique_ptr<memory_reservation_manager> make_counting_host_memory(
   config.pool_size                  = pool_size;
   config.initial_number_pools       = initial_pools;
   config.mr_factory_fn              = [state](int, std::size_t) {
-    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{counting_host_resource{state}};
+    return ::cuda::mr::any_device_resource{counting_host_resource{state}};
   };
   std::vector<memory_space_config> configs;
   configs.emplace_back(config);
   return std::make_unique<memory_reservation_manager>(std::move(configs));
 }
 
+fixed_size_host_memory_resource* host_pool_of(memory_reservation_manager& memory)
+{
+  return memory.get_memory_space(Tier::HOST, 0)
+    ->get_memory_resource_as<fixed_size_host_memory_resource>();
+}
+
 }  // namespace
+
+TEST_CASE("Only a shared host pool can be borrowed through the registry", "[fixed_size_host]")
+{
+  auto state  = std::make_shared<counting_host_resource::state>();
+  auto shared = make_counting_host_memory(state, pool_size * block_size, 1);
+  REQUIRE(find_host_pool(0) == host_pool_of(*shared));
+
+  // A private pool created later must not replace the shared one as the newest pool.
+  auto priv = make_counting_host_memory(state, pool_size * block_size, 1, false);
+  REQUIRE(find_host_pool(0) == host_pool_of(*shared));
+
+  // Destroying the shared space leaves nothing to borrow, even with the private pool alive: neither
+  // the private pool nor the destroyed shared one.
+  auto* const shared_pool = host_pool_of(*shared);
+  shared.reset();
+  REQUIRE(find_host_pool(0) != host_pool_of(*priv));
+  REQUIRE(find_host_pool(0) != shared_pool);
+}
 
 TEST_CASE("Initial pools are all pinned and usable", "[fixed_size_host]")
 {
@@ -604,4 +633,117 @@ TEST_CASE("Growing a reservation partly over blocks allocated past it charges on
   allocation.reset();
   res.reset();
   CHECK(mr->get_total_allocated_bytes() == 0);
+}
+
+TEST_CASE("Failed arena allocation or registration in host reserve leaves accounting intact",
+          "[fixed_size_host]")
+{
+  bool const exact        = GENERATE(true, false);
+  bool const has_existing = GENERATE(true, false);
+  CAPTURE(exact, has_existing);
+
+  constexpr std::size_t charge = 2 * block_size;
+  constexpr std::size_t cap    = 4 * charge;
+  auto state                   = std::make_shared<counting_host_resource::state>();
+  counting_host_resource upstream{state};
+  fixed_size_host_memory_resource mr{
+    0, ::cuda::mr::device_resource_ref{upstream}, cap, cap, block_size, pool_size, 0};
+
+  std::unique_ptr<reserved_arena> live;
+  if (has_existing) {
+    live = mr.reserve(charge);
+    REQUIRE(live != nullptr);
+  }
+  std::size_t const baseline_bytes = has_existing ? charge : 0;
+  std::size_t const baseline_count = has_existing ? 1 : 0;
+  std::size_t const baseline_peak  = mr.get_peak_total_allocated_bytes();
+
+  auto channel = std::make_shared<notification_channel>();
+  std::unique_ptr<reserved_arena> arena;
+  std::size_t faults = 0;
+  for (std::size_t n = 1;; ++n) {
+    auto notifier = channel->get_notifier();
+    auto waiter   = std::make_shared<notification_channel::scoped_waiter>(*channel);
+
+    bool injected    = false;
+    std::size_t made = 0;
+    {
+      scoped_allocation_counter counter;
+      counter.fail_at(n);
+      try {
+        arena = exact ? mr.reserve(charge, std::move(notifier))
+                      : mr.reserve_upto(charge, std::move(notifier));
+      } catch (std::bad_alloc const&) {
+        injected = true;
+      }
+      made = counter.count();
+    }
+    INFO("fault armed at allocation " << n);
+    if (made < n) {
+      REQUIRE_FALSE(injected);
+      break;
+    }
+    ++faults;
+    REQUIRE(injected);
+    CHECK(arena == nullptr);
+    CHECK(mr.get_total_allocated_bytes() == baseline_bytes);
+    CHECK(mr.get_total_reserved_bytes() == baseline_bytes);
+    CHECK(mr.get_peak_total_allocated_bytes() == baseline_peak);
+    CHECK(mr.get_active_reservation_count() == baseline_count);
+    CHECK(mr.get_available_memory() == cap - baseline_bytes);
+
+    auto status_future =
+      cucascade::test::run_detached([waiter = std::move(waiter)] { return waiter->wait(); });
+    bool const ready = cucascade::test::becomes_ready(status_future);
+    if (!ready) { channel->shutdown(); }
+    REQUIRE(ready);
+    CHECK(status_future.get() == notification_channel::wait_status::IDLE);
+  }
+
+  // Covers both arena allocation and _active_reservations map insertion.
+  CHECK(faults >= 2);
+  REQUIRE(arena != nullptr);
+  CHECK(static_cast<std::size_t>(arena->size()) == charge);
+  CHECK(mr.get_total_allocated_bytes() == baseline_bytes + charge);
+  CHECK(mr.get_total_reserved_bytes() == baseline_bytes + charge);
+  CHECK(mr.get_active_reservation_count() == baseline_count + 1);
+
+  arena.reset();
+  live.reset();
+  CHECK(mr.get_total_allocated_bytes() == 0);
+  CHECK(mr.get_total_reserved_bytes() == 0);
+  CHECK(mr.get_active_reservation_count() == 0);
+
+  auto full = mr.reserve(cap);
+  REQUIRE(full != nullptr);
+  CHECK(static_cast<std::size_t>(full->size()) == cap);
+
+  // Over-limit exact reserve returns null without allocating an arena.
+  std::unique_ptr<reserved_arena> rejected;
+  std::size_t rejected_allocs = 0;
+  {
+    scoped_allocation_counter counter;
+    rejected        = mr.reserve(block_size);
+    rejected_allocs = counter.count();
+  }
+  CHECK(rejected == nullptr);
+  CHECK(rejected_allocs == 0);
+
+  // At full capacity, a failed zero-byte reserve_upto must neither leak nor terminate.
+  for (std::size_t n = 1; n <= 2; ++n) {
+    bool zero_byte_threw = false;
+    {
+      scoped_allocation_counter counter;
+      counter.fail_at(n);
+      try {
+        (void)mr.reserve_upto(charge);
+      } catch (std::bad_alloc const&) {
+        zero_byte_threw = true;
+      }
+    }
+    CHECK(zero_byte_threw);
+  }
+  CHECK(mr.get_total_allocated_bytes() == cap);
+  CHECK(mr.get_total_reserved_bytes() == cap);
+  CHECK(mr.get_active_reservation_count() == 1);
 }

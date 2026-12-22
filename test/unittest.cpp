@@ -18,8 +18,6 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
-#include <rmm/version_config.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
@@ -34,14 +32,13 @@
 
 namespace {
 
-using current_device_resource_handle = cuda::mr::any_resource<cuda::mr::device_accessible>;
+using current_device_resource_handle = ::cuda::mr::any_device_resource;
 
 current_device_resource_handle replace_current_device_resource(std::size_t initial_bytes,
                                                                std::size_t max_bytes)
 {
   rmm::mr::cuda_async_memory_resource resource{initial_bytes, max_bytes};
-  return rmm::mr::set_current_device_resource(
-    cuda::mr::any_resource<cuda::mr::device_accessible>{std::move(resource)});
+  return rmm::mr::set_current_device_resource(::cuda::mr::any_device_resource{std::move(resource)});
 }
 
 void restore_current_device_resource(current_device_resource_handle previous)
@@ -53,13 +50,20 @@ class test_gpu_pool {
  public:
   test_gpu_pool()
   {
+    // "0" disables the pool before any CUDA call, so a child process can start without a context.
+    auto const configured_bytes = read_configured_pool_bytes();
+    if (configured_bytes == 0) { return; }
+
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) { return; }
 
     auto [free_bytes, total_bytes] = rmm::available_device_memory();
     if (total_bytes == 0) { return; }
 
-    auto max_bytes = read_pool_max_bytes(total_bytes);
+    auto const default_bytes =
+      std::min(default_max_bytes, static_cast<std::size_t>(static_cast<double>(total_bytes) * 0.9));
+    auto const max_bytes =
+      configured_bytes.has_value() ? std::min(*configured_bytes, default_bytes) : default_bytes;
     if (max_bytes == 0) { return; }
 
     auto initial_bytes = default_initial_bytes;
@@ -74,15 +78,14 @@ class test_gpu_pool {
   }
 
  private:
-  static std::size_t read_pool_max_bytes(std::size_t total_bytes)
+  static std::optional<std::size_t> read_configured_pool_bytes()
   {
-    auto default_bytes = std::min(default_max_bytes, static_cast<std::size_t>(total_bytes * 0.9));
-    const char* env    = std::getenv("CUCASCADE_TEST_GPU_POOL_BYTES");
-    if (env == nullptr || *env == '\0') { return default_bytes; }
+    const char* env = std::getenv("CUCASCADE_TEST_GPU_POOL_BYTES");
+    if (env == nullptr || *env == '\0') { return std::nullopt; }
     char* end = nullptr;
     auto val  = std::strtoull(env, &end, 10);
-    if (end == env) { return default_bytes; }
-    return std::min(static_cast<std::size_t>(val), default_bytes);
+    if (end == env) { return std::nullopt; }
+    return static_cast<std::size_t>(val);
   }
 
   static constexpr std::size_t default_initial_bytes = 2ULL * 1024 * 1024 * 1024;

@@ -11,6 +11,7 @@
 
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 namespace cucascade::test {
@@ -20,7 +21,7 @@ inline cudf_compat::data_buffer copy_column_data(
   void const* source,
   std::size_t bytes,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref())
 {
   auto buffer = cudf_compat::make_data_buffer(bytes, stream, mr);
   if (bytes != 0) {

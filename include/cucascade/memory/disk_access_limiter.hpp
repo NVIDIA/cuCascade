@@ -37,6 +37,13 @@ class disk_access_limiter {
   struct disk_reserved_arena : public reserved_arena {
     friend class disk_access_limiter;
 
+   private:
+    /// Passkey restricting unarmed @c disk_reserved_arena construction to @c disk_access_limiter.
+    struct unarmed_tag {
+      explicit unarmed_tag() = default;
+    };
+
+   public:
     explicit disk_reserved_arena(disk_access_limiter& mr,
                                  std::size_t bytes,
                                  std::string_view base_fname,
@@ -47,7 +54,26 @@ class disk_access_limiter {
     {
     }
 
-    ~disk_reserved_arena() noexcept { _mr->do_release_reservation(this); }
+    /**
+     * @brief Constructs an unarmed @c disk_reserved_arena holding a copy of @p base_fname with
+     * zero size and no owning limiter.
+     *
+     * Allows @c disk_access_limiter::reserve() and @c disk_access_limiter::reserve_upto() to
+     * perform both arena allocation and the @c std::string copy of @p base_fname before charging
+     * accounting counters or taking ownership of an @c event_notifier. Destroying an unarmed
+     * arena does not call @c disk_access_limiter::do_release_reservation().
+     *
+     * @param base_fname The mount path prefix copied into @c _base_name.
+     */
+    explicit disk_reserved_arena(unarmed_tag, std::string_view base_fname)
+      : reserved_arena(0, nullptr), _base_name(base_fname.data(), base_fname.size()), _mr(nullptr)
+    {
+    }
+
+    ~disk_reserved_arena() noexcept
+    {
+      if (_mr != nullptr) { _mr->do_release_reservation(this); }
+    }
 
     std::string_view base_name() const noexcept { return _base_name; }
 
@@ -56,6 +82,28 @@ class disk_access_limiter {
     void shrink_to_fit() final {}
 
    private:
+    /**
+     * @brief Binds an unarmed @c disk_reserved_arena to @p mr after reservation accounting has been
+     * committed.
+     *
+     * Sets the reported reservation size to @p bytes, transfers @p notifier to the base
+     * @c reserved_arena, and records @p mr so destruction calls
+     * @c disk_access_limiter::do_release_reservation().
+     *
+     * @param mr The @c disk_access_limiter that admitted the reservation.
+     * @param bytes The number of reserved bytes committed in @p mr.
+     * @param notifier The @c event_notifier to post when this @c disk_reserved_arena is
+     *        destroyed, or null.
+     */
+    void arm(disk_access_limiter& mr,
+             std::size_t bytes,
+             std::unique_ptr<event_notifier> notifier) noexcept
+    {
+      set_size(static_cast<int64_t>(bytes));
+      set_notifier(std::move(notifier));
+      _mr = &mr;
+    }
+
     std::string _base_name;
     disk_access_limiter* _mr;
   };

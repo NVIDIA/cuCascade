@@ -18,6 +18,8 @@
 // Standalone parquet read benchmark: cudf's default datasource (mmap/pread)
 // vs the cucascade::io uring datasource (O_DIRECT io_uring + DMA to GPU).
 
+#include "parquet_metadata_compat.hpp"
+
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/types.hpp>
@@ -172,12 +174,8 @@ int main(int argc, char** argv)
 
   cudaFree(nullptr);
 
-  rmm::mr::cuda_async_memory_resource async_mr;
-  // set_current_device_resource now takes an owning any_resource by value; wrap
-  // a non-owning ref to our stack resource (kept alive for the run) so we don't
-  // hand over ownership.
-  rmm::mr::set_current_device_resource(::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-    rmm::device_async_resource_ref{async_mr}});
+  // RMM keeps the pool alive for the rest of the run.
+  rmm::mr::set_current_device_resource(rmm::mr::cuda_async_memory_resource{});
 
   auto time_ms = [](auto fn) -> double {
     auto t0 = std::chrono::high_resolution_clock::now();
@@ -237,7 +235,8 @@ int main(int argc, char** argv)
 
     cudf::io::parquet::experimental::hybrid_scan_reader scanner{
       {footer_buf.data(), footer_buf.size()}, scan_opts};
-    auto file_metadata = scanner.parquet_metadata();
+    auto const metadata_holder = scanner.parquet_metadata();
+    auto const& file_metadata  = cucascade::bench::file_metadata(metadata_holder);
 
     std::vector<cudf::size_type> selected_row_groups;
     if (num_rows == 0) {
@@ -278,7 +277,7 @@ int main(int argc, char** argv)
     total_row_groups += selected_row_groups.size();
     total_ranges += coalesced.size();
 
-    metadatas.push_back(std::move(file_metadata));
+    metadatas.push_back(file_metadata);
   }
 
   std::cout << "Hybrid scan: " << total_row_groups << " row group(s), " << total_ranges
