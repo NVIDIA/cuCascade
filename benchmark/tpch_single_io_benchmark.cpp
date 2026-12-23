@@ -96,6 +96,9 @@ constexpr char const* usage =
                                (default 1)
   --hugepages=0|1              io: back the slots' buffers with transparent huge pages
                                (madvise), so kTLS decrypts into 2 MiB pages (default 0)
+  --shared_buffer=0|1          io: every task of a NIC reads into the same buffer, as large as one
+                               task, on the NIC's node.  The bytes are overwritten: it measures
+                               the receive path with destinations that stay in L3 (default 0)
   --issuers=N                  threads that issue and reap the tasks, each the slots of every N-th
                                NIC's drivers, on a core of the NIC's node (default 1; 0: one per
                                NIC)
@@ -114,6 +117,10 @@ constexpr char const* usage =
   --min_max=MIN,MAX            physical GET size range (default 4,16 MiB)
   --inflight=N                 tasks in flight at once (default 8)
   --scan_size_chunk=SIZE       uncompressed bytes of the needed columns per task (default 256)
+  --raw_chunk=SIZE             ignore the columns: read the tables' files whole, front to back,
+                               in GETs of this size (sets --min_max); a task is then
+                               --scan_size_chunk contiguous bytes of one file (io, dio; default
+                               0: the column chunks)
   --iterations=N               runs of each query (default 1)
 
  Staging (dio, decode):
@@ -160,6 +167,7 @@ struct options {
   int main_cpu{-1};
   std::size_t issuers{1};
   bool hugepages{false};
+  bool shared_buffer{false};
   std::vector<int> driver_cpus;
   double start_at{0};
   std::size_t connections{128};
@@ -167,6 +175,7 @@ struct options {
   std::size_t max_io{16 * MiB};
   std::size_t inflight{8};
   std::size_t scan_size_chunk{256 * MiB};
+  std::size_t raw_chunk{0};
   int iterations{1};
   std::size_t staging{1 * GiB};
   std::size_t staging_block{1 * MiB};
@@ -225,6 +234,8 @@ struct options {
       o.driver_cpus = cmem::parse_cpu_list(v);
     } else if (k == "start_at") {
       o.start_at = std::stod(v);
+    } else if (k == "shared_buffer") {
+      o.shared_buffer = v != "0";
     } else if (k == "hugepages") {
       o.hugepages = v != "0";
     } else if (k == "issuers") {
@@ -248,6 +259,10 @@ struct options {
       o.inflight = std::stoull(v);
     } else if (k == "scan_size_chunk") {
       o.scan_size_chunk = parse_size(v);
+    } else if (k == "raw_chunk") {
+      o.raw_chunk = parse_size(v);
+      o.min_io    = o.raw_chunk;
+      o.max_io    = o.raw_chunk;
     } else if (k == "iterations") {
       o.iterations = std::stoi(v);
     } else if (k == "staging") {
@@ -308,6 +323,14 @@ struct options {
   }
   if (o.mode != "io" && o.mode != "dio" && o.mode != "decode") {
     throw std::invalid_argument("--mode: io, dio or decode");
+  }
+  if (o.shared_buffer && o.mode != "io") {
+    throw std::invalid_argument("--shared_buffer: --mode=io only");
+  }
+  if (o.raw_chunk != 0 && (o.mode == "decode" || o.min_io != o.raw_chunk ||
+                           o.max_io != o.raw_chunk || o.scan_size_chunk % o.raw_chunk != 0)) {
+    throw std::invalid_argument(
+      "--raw_chunk: io or dio, without --min_max, and --scan_size_chunk a multiple of it");
   }
   if (o.inflight == 0 || o.iterations < 1 || o.drivers == 0) {
     throw std::invalid_argument("--drivers, --inflight and --iterations must not be 0");
@@ -465,6 +488,37 @@ void compute_ranges(task& t)
     t.compressed += static_cast<std::uint64_t>(r.size());
     t.buffer_bytes += tpch_s3::aligned(static_cast<std::size_t>(r.size()));
   }
+}
+
+/// The tables' files whole: tasks of --scan_size_chunk contiguous bytes, which the driver cuts
+/// into GETs of --raw_chunk (its smallest and largest).
+[[nodiscard]] query_plan plan_raw(int query,
+                                  query_columns const& wanted,
+                                  std::map<std::string, std::vector<file_info>> const& files,
+                                  options const& o)
+{
+  query_plan plan;
+  plan.query = query;
+  for (auto const& entry : wanted) {
+    for (auto const& f : files.at(entry.table)) {
+      for (std::uint64_t at = 0; at < f.object.size;) {
+        auto const size = std::min<std::uint64_t>(o.scan_size_chunk, f.object.size - at);
+        task t;
+        t.table = entry.table;
+        t.files.push_back(&f);
+        t.ranges.emplace_back(static_cast<std::int64_t>(at), static_cast<std::int64_t>(size));
+        t.range_file.push_back(0);
+        t.buffer_bytes = tpch_s3::aligned(static_cast<std::size_t>(size));
+        t.compressed   = size;
+        t.uncompressed = size;
+        plan.compressed += size;
+        plan.uncompressed += size;
+        plan.tasks.push_back(std::move(t));
+        at += size;
+      }
+    }
+  }
+  return plan;
 }
 
 [[nodiscard]] query_plan plan_query(int query,
@@ -860,6 +914,7 @@ struct slot {
   std::size_t driver{0};  ///< the driver its reads go through, on whose node its buffer is
   IO_STAT(clock_type::time_point issued;)
   host_buffer host;                          ///< io
+  std::byte* shared{nullptr};                ///< io, --shared_buffer: the NIC's, in its place
   std::unique_ptr<rmm::cuda_stream> stream;  ///< dio, decode
   std::optional<rmm::device_buffer> device;  ///< dio, decode
   std::vector<cudf::device_span<std::uint8_t const>> spans;
@@ -888,7 +943,7 @@ void issue(runtime& rt, options const& o, slot& s, task const& t, std::size_t dr
   s.spans.clear();
   std::byte* base = nullptr;
   if (o.mode == "io") {
-    base = s.host.data();  // as large as the largest task's
+    base = s.shared != nullptr ? s.shared : s.host.data();  // as large as the largest task's
   } else {
     // Stream ordered: the previous task's buffer is free once its stream got here.
     s.device.reset();
@@ -990,10 +1045,19 @@ std::uint64_t complete(options const& o,
   for (auto const& t : plan.tasks) {
     largest = std::max(largest, t.buffer_bytes);
   }
+  std::vector<host_buffer> shared(o.shared_buffer ? rt.drivers() / o.drivers : 0);  ///< per NIC
+  for (std::size_t n = 0; n < shared.size(); ++n) {
+    std::thread([&] {
+      tpch_s3::pin_current_thread({rt.driver_cpus0[n * o.drivers]});
+      shared[n].allocate(largest, o.hugepages);
+    }).join();
+  }
   for (std::size_t k = 0; k < slots.size(); ++k) {
     auto& s  = slots[k];
     s.driver = k % rt.drivers();
-    if (o.mode == "io") {
+    if (o.shared_buffer) {
+      s.shared = shared[s.driver / o.drivers].data();
+    } else if (o.mode == "io") {
       // First touched on the driver's node, where its io-wq writes it.
       std::thread([&] {
         tpch_s3::pin_current_thread({rt.driver_cpus0[s.driver]});
@@ -1233,7 +1297,8 @@ int run(int argc, char** argv)
   auto const files  = discover_files(rt.rest(), o, tables);
   std::vector<query_plan> plans;
   for (auto const q : queries) {
-    plans.push_back(plan_query(q, profile.at(q), files, o));
+    plans.push_back(o.raw_chunk != 0 ? plan_raw(q, profile.at(q), files, o)
+                                     : plan_query(q, profile.at(q), files, o));
     auto const& p = plans.back();
     std::cout << "q" << q << ": " << p.tasks.size() << " tasks, " << format_bytes(p.compressed)
               << " to read (" << format_bytes(p.uncompressed) << " uncompressed)\n";
