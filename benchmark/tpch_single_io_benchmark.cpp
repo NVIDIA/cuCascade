@@ -37,10 +37,16 @@
 
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <sys/mman.h>
+
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <deque>
+#include <new>
 #include <thread>
+#include <utility>
 
 // Per-task timing and the drivers' counters: on by default, -DTPCH_IO_STATS=0 compiles them out
 // (only the run's wall clock and its bytes stay).
@@ -88,6 +94,8 @@ constexpr char const* usage =
   --drivers=N                  REST drivers on each NIC, each its own worker, ring and share of
                                the cores; in-flight slot k reads through driver k mod (NICs x N)
                                (default 1)
+  --hugepages=0|1              io: back the slots' buffers with transparent huge pages
+                               (madvise), so kTLS decrypts into 2 MiB pages (default 0)
   --issuers=N                  threads that issue and reap the tasks, each the slots of every N-th
                                NIC's drivers, on a core of the NIC's node (default 1; 0: one per
                                NIC)
@@ -97,6 +105,9 @@ constexpr char const* usage =
                                by physical core (one NIC only; default: see --driver_cores)
   --start_at=EPOCH             after planning, wait until this Unix time (s) to start reading,
                                to line up concurrent processes
+  --driver_per_cpu=0|1         give each driver logical CPUs of its own (one per driver when
+                               --drivers equals them), first hyperthreads first, instead of whole
+                               physical cores (default 0)
   --driver_cores=N             physical cores of each NIC's drivers and their io-wq (default 0:
                                the NIC's share of its node's cores but the IRQ cores)
   --connections=N              connections of each driver (default 128)
@@ -117,6 +128,7 @@ constexpr char const* usage =
   --recv_waitall=0|1           MSG_WAITALL on body receives
   --so_rcvbuf=SIZE             SO_RCVBUF (0: autotuned)
   --min_mtu=BYTES              reject connections of a smaller MTU (0: off)
+  --mtu_reject_bench=S         seconds a frontend below --min_mtu is passed over (0: never)
   --dns_accumulate=0|1         union DNS answers over time: connections spread over more
                                front-end addresses
   --dns_max_addresses=N        addresses kept per host
@@ -144,8 +156,10 @@ struct options {
   std::vector<std::string> nics;
   std::size_t drivers{1};
   std::size_t driver_cores{0};
+  bool driver_per_cpu{false};
   int main_cpu{-1};
   std::size_t issuers{1};
+  bool hugepages{false};
   std::vector<int> driver_cpus;
   double start_at{0};
   std::size_t connections{128};
@@ -211,10 +225,14 @@ struct options {
       o.driver_cpus = cmem::parse_cpu_list(v);
     } else if (k == "start_at") {
       o.start_at = std::stod(v);
+    } else if (k == "hugepages") {
+      o.hugepages = v != "0";
     } else if (k == "issuers") {
       o.issuers = std::stoull(v);
     } else if (k == "main_cpu") {
       o.main_cpu = std::stoi(v);
+    } else if (k == "driver_per_cpu") {
+      o.driver_per_cpu = v != "0";
     } else if (k == "driver_cores") {
       o.driver_cores = std::stoull(v);
     } else if (k == "drivers") {
@@ -248,6 +266,8 @@ struct options {
       r.so_rcvbuf = static_cast<int>(parse_size(v));
     } else if (k == "min_mtu") {
       r.min_mtu = std::stoull(v);
+    } else if (k == "mtu_reject_bench") {
+      r.mtu_reject_bench = std::chrono::seconds{std::stoll(v)};
     } else if (k == "dns_accumulate") {
       r.dns_accumulate = v != "0";
     } else if (k == "dns_max_addresses") {
@@ -551,6 +571,7 @@ struct runtime {
       t.timeouts += s.timeouts;
       t.errors += s.errors;
       t.mtu_rejects += s.mtu_rejects;
+      t.mtu_fallbacks += s.mtu_fallbacks;
       t.ktls_sessions += s.ktls_sessions;
       if (s.mss_min != 0 && (t.mss_min == 0 || s.mss_min < t.mss_min)) { t.mss_min = s.mss_min; }
       t.mss_max = std::max(t.mss_max, s.mss_max);
@@ -670,13 +691,30 @@ struct runtime {
     auto const share  = cores.size() / nics_on_node[node];
     auto const from   = share * placed_on_node[node]++;
     auto const take   = o.driver_cores == 0 ? share : std::min(share, o.driver_cores);
-    if (take < o.drivers) {
-      throw std::runtime_error("fewer cores than --drivers on " + chosen[k]->topology.interface);
-    }
-    // Driver j of the NIC: every --drivers-th core of the NIC's block from the j-th.
-    for (std::size_t c = 0; c < take; ++c) {
-      auto& cpus = driver_cpus[k * o.drivers + c % o.drivers];
-      cpus.insert(cpus.end(), cores[from + c].begin(), cores[from + c].end());
+    if (o.driver_per_cpu) {
+      // Driver j of the NIC: every --drivers-th logical CPU of the block from the j-th, the
+      // first hyperthread of every core before any second one.
+      std::vector<int> flat;
+      for (std::size_t h = 0; h < 2; ++h) {
+        for (std::size_t c = 0; c < take; ++c) {
+          if (cores[from + c].size() > h) { flat.push_back(cores[from + c][h]); }
+        }
+      }
+      if (flat.size() < o.drivers) {
+        throw std::runtime_error("fewer CPUs than --drivers on " + chosen[k]->topology.interface);
+      }
+      for (std::size_t c = 0; c < flat.size(); ++c) {
+        driver_cpus[k * o.drivers + c % o.drivers].push_back(flat[c]);
+      }
+    } else {
+      if (take < o.drivers) {
+        throw std::runtime_error("fewer cores than --drivers on " + chosen[k]->topology.interface);
+      }
+      // Driver j of the NIC: every --drivers-th core of the NIC's block from the j-th.
+      for (std::size_t c = 0; c < take; ++c) {
+        auto& cpus = driver_cpus[k * o.drivers + c % o.drivers];
+        cpus.insert(cpus.end(), cores[from + c].begin(), cores[from + c].end());
+      }
     }
     for (std::size_t j = 0; j < o.drivers; ++j) {
       driver_nic[k * o.drivers + j] = chosen[k];
@@ -771,12 +809,57 @@ struct runtime {
 // One run: --inflight tasks at once, from one thread.
 //===----------------------------------------------------------------------===//
 
+/// Host memory of a slot (io): anonymous pages, optionally transparent huge pages.
+class host_buffer {
+ public:
+  host_buffer()                              = default;
+  host_buffer(host_buffer const&)            = delete;
+  host_buffer& operator=(host_buffer const&) = delete;
+  host_buffer(host_buffer&& other) noexcept
+    : _data{std::exchange(other._data, nullptr)}, _size{std::exchange(other._size, 0)}
+  {
+  }
+  host_buffer& operator=(host_buffer&&) = delete;
+  ~host_buffer()
+  {
+    if (_data != nullptr) { ::munmap(_data, _size); }
+  }
+  /// Map @p bytes (2 MiB aligned with @p huge) and touch them from the calling thread.
+  void allocate(std::size_t bytes, bool huge)
+  {
+    constexpr std::size_t huge_page = std::size_t{2} << 20;
+    auto const size                 = (bytes + huge_page - 1) / huge_page * huge_page;
+    auto const span                 = size + (huge ? huge_page : 0);
+    void* const at =
+      ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (at == MAP_FAILED) { throw std::bad_alloc(); }
+    auto* base = static_cast<std::byte*>(at);
+    if (huge) {  // trim to a 2 MiB-aligned run
+      auto const addr = reinterpret_cast<std::uintptr_t>(base);
+      auto const head = (huge_page - addr % huge_page) % huge_page;
+      if (head != 0) { ::munmap(base, head); }
+      ::munmap(base + head + size, span - head - size);
+      base += head;
+      std::ignore = ::madvise(base, size, MADV_HUGEPAGE);
+    }
+    std::memset(base, 0, size);
+    _data = base;
+    _size = size;
+  }
+  [[nodiscard]] std::byte* data() const noexcept { return _data; }
+  [[nodiscard]] std::size_t size() const noexcept { return _size; }
+
+ private:
+  std::byte* _data{nullptr};
+  std::size_t _size{0};
+};
+
 /// A task in flight, and what it reads into: kept from task to task.
 struct slot {
   task const* t{nullptr};
   std::size_t driver{0};  ///< the driver its reads go through, on whose node its buffer is
   IO_STAT(clock_type::time_point issued;)
-  std::vector<std::byte> host;               ///< io
+  host_buffer host;                          ///< io
   std::unique_ptr<rmm::cuda_stream> stream;  ///< dio, decode
   std::optional<rmm::device_buffer> device;  ///< dio, decode
   std::vector<cudf::device_span<std::uint8_t const>> spans;
@@ -805,8 +888,7 @@ void issue(runtime& rt, options const& o, slot& s, task const& t, std::size_t dr
   s.spans.clear();
   std::byte* base = nullptr;
   if (o.mode == "io") {
-    if (s.host.size() < t.buffer_bytes) { s.host.resize(t.buffer_bytes); }  // touched once
-    base = s.host.data();
+    base = s.host.data();  // as large as the largest task's
   } else {
     // Stream ordered: the previous task's buffer is free once its stream got here.
     s.device.reset();
@@ -915,7 +997,7 @@ std::uint64_t complete(options const& o,
       // First touched on the driver's node, where its io-wq writes it.
       std::thread([&] {
         tpch_s3::pin_current_thread({rt.driver_cpus0[s.driver]});
-        s.host.assign(largest, std::byte{0});
+        s.host.allocate(largest, o.hugepages);
       }).join();
     } else {
       s.stream = std::make_unique<rmm::cuda_stream>(rmm::cuda_stream::flags::non_blocking);
@@ -1041,6 +1123,7 @@ std::uint64_t complete(options const& o,
     d.mss_min        = after.mss_min;
     d.mss_max        = after.mss_max;
     d.mtu_rejects    = after.mtu_rejects - before.mtu_rejects;
+    d.mtu_fallbacks  = after.mtu_fallbacks - before.mtu_fallbacks;
     d.ktls_sessions  = after.ktls_sessions - before.ktls_sessions;
   }
   {  // steady state: from the task that took the bytes past 10% to the one past 90%
@@ -1093,7 +1176,8 @@ void report(options const& o, run_result const& r)
             << " Mbit/s per GET); " << d.attempts << " attempts, " << d.retries << " retries ("
             << d.throttled << " throttled), " << d.connects << " connects, " << d.timeouts
             << " timeouts, " << d.errors << " errors, " << d.mtu_rejects << " MTU rejects, "
-            << d.ktls_sessions << " kTLS sessions; MSS " << d.mss_min << "-" << d.mss_max << "\n"
+            << d.mtu_fallbacks << " kept small, " << d.ktls_sessions << " kTLS sessions; MSS "
+            << d.mss_min << "-" << d.mss_max << "\n"
             << "    active GETs: " << static_cast<double>(d.get_ns) / 1e9 / r.wall
             << " on average (GET time / wall)\n";
 #endif
