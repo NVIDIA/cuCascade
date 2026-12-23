@@ -29,7 +29,6 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
@@ -344,7 +343,9 @@ void expect_cudf_tables_equal_on_stream(const cudf::table_view& left,
 // Simple logging adaptor to print all RMM device allocations/frees with pointers/sizes/stream/tid
 class logging_device_resource {
  public:
-  explicit logging_device_resource(rmm::device_async_resource_ref upstream) : _upstream(upstream) {}
+  explicit logging_device_resource(::cuda::mr::device_resource_ref upstream) : _upstream(upstream)
+  {
+  }
 
   ~logging_device_resource() = default;
 
@@ -389,7 +390,7 @@ class logging_device_resource {
   friend void get_property(logging_device_resource const&, cuda::mr::device_accessible) noexcept {}
 
  private:
-  rmm::device_async_resource_ref _upstream;
+  ::cuda::mr::device_resource_ref _upstream;
 };
 
 // Install the logging resource once per process (wraps whatever the current device resource is)
@@ -399,7 +400,7 @@ static void install_rmm_logging_resource_once()
   if (!installed) {
     auto prev = rmm::mr::get_current_device_resource_ref();
     rmm::mr::set_current_device_resource(
-      cuda::mr::any_resource<cuda::mr::device_accessible>{logging_device_resource{prev}});
+      ::cuda::mr::any_device_resource{logging_device_resource{prev}});
     installed = true;
     std::cout << "[rmm-log ] installed logging device resource adaptor" << std::endl << std::flush;
   }

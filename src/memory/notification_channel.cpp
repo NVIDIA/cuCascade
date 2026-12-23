@@ -102,9 +102,14 @@ void notification_channel::release_notifier()
 // notify_on_exit
 //===----------------------------------------------------------------------===//
 
-notify_on_exit::notify_on_exit(std::unique_ptr<event_notifier> notifier)
+notify_on_exit::notify_on_exit(std::unique_ptr<event_notifier> notifier) noexcept
   : _notifier(std::move(notifier))
 {
+}
+
+void notify_on_exit::set_notifier(std::unique_ptr<event_notifier> notifier) noexcept
+{
+  _notifier = std::move(notifier);
 }
 
 notify_on_exit::~notify_on_exit() noexcept

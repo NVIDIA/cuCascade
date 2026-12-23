@@ -95,8 +95,20 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
 using event_notifier = notification_channel::event_notifier;
 
 struct notify_on_exit {
-  explicit notify_on_exit(std::unique_ptr<event_notifier> notifier);
+  explicit notify_on_exit(std::unique_ptr<event_notifier> notifier) noexcept;
   ~notify_on_exit() noexcept;
+
+  /**
+   * @brief Replaces the @c event_notifier that @c notify_on_exit posts on destruction.
+   *
+   * Used by @c reserved_arena implementations that construct an unarmed arena before committing
+   * reservation accounting and attach @p notifier only once the reservation succeeds. Replacing an
+   * existing non-null notifier releases it without posting.
+   *
+   * @param notifier The @c event_notifier to post when this @c notify_on_exit is destroyed, or
+   *        null to disarm notification.
+   */
+  void set_notifier(std::unique_ptr<event_notifier> notifier) noexcept;
 
  private:
   std::unique_ptr<event_notifier> _notifier;

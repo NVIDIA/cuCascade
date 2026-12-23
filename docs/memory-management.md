@@ -107,7 +107,7 @@ memory_space gpu_space(gpu_memory_space_config{
 
 Each memory space holds:
 
-- **Default allocator** (`cuda::mr::any_resource<cuda::mr::device_accessible>`) -- the underlying memory resource
+- **Default allocator** (`::cuda::mr::any_device_resource`) -- the underlying memory resource
 - **Reservation allocator** (variant of GPU/HOST/DISK types) -- wraps the default allocator with reservation tracking
 - **Stream pool** (`rmm::cuda_stream_pool`, GPU spaces only) -- pre-allocated CUDA streams for async operations
 - **io context** (`shared_ptr<io::ioctx>`, DISK spaces only) -- reads and writes the tier's files
@@ -205,7 +205,7 @@ auto policy = std::make_unique<increase_reservation_limit_policy>(
 
 **File**: `include/cucascade/memory/reservation_aware_resource_adaptor.hpp`
 
-The `reservation_aware_resource_adaptor` wraps an upstream `rmm::device_async_resource_ref` (by default an `rmm::mr::cuda_async_memory_resource`) and adds:
+The `reservation_aware_resource_adaptor` wraps an upstream `::cuda::mr::device_resource_ref` (by default an `rmm::mr::cuda_async_memory_resource`) and adds:
 
 1. **Global allocation tracking** -- total allocated bytes across all streams
 2. **Per-stream reservation enforcement** -- each stream has its own reservation and policy
@@ -446,7 +446,7 @@ The memory comes from one CUDA HostNuma memory pool (`cudaMemPool_t`) that the r
 
 `numa_node` and `max_pool_bytes` are required, so a pool cannot be created with a node or limit chosen by default. `pinned_host_pool_memory_resource::pool_alignment` (256) is the alignment of every returned pointer and the largest alignment a caller may request.
 
-`pinned_host_pool_memory_resource` is a copyable handle that inherits `cuda::mr::shared_resource` over `detail::pinned_host_pool_memory_resource_impl`. Copies share one pool and compare equal; handles over different pools compare unequal; the pool is destroyed with the last handle. It declares the `cuda::mr::device_accessible` and `cuda::mr::host_accessible` properties, so it converts to `cuda::mr::any_resource` and `rmm::host_device_async_resource_ref`. Allocation, deallocation, `trim_to` and the counters are safe to call from many threads at once, on one handle or across copies. As with `std::shared_ptr`, one handle object must not be assigned to while another thread uses it.
+`pinned_host_pool_memory_resource` is a copyable handle that inherits `cuda::mr::shared_resource` over `detail::pinned_host_pool_memory_resource_impl`. Copies share one pool and compare equal; handles over different pools compare unequal; the pool is destroyed with the last handle. It declares the `cuda::mr::device_accessible` and `cuda::mr::host_accessible` properties, so it converts to `cuda::mr::any_resource` and `::cuda::mr::host_device_resource_ref`. Allocation, deallocation, `trim_to` and the counters are safe to call from many threads at once, on one handle or across copies. As with `std::shared_ptr`, one handle object must not be assigned to while another thread uses it.
 
 ```cpp
 using namespace cucascade::memory;
@@ -562,12 +562,12 @@ The configured devices are those in `accessing_devices()`.
 
 ### Use as cudf's Pinned Provider
 
-The embedder installs the pool by passing it, as `rmm::host_device_async_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it. Because `cudf::set_pinned_memory_resource` is process-wide and `rmm::host_device_async_resource_ref` carries no device list, a pool installed there must list every GPU cuDF runs on in `accessing_devices`, or leave `accessing_devices` empty; otherwise cuDF faults when reading its buffers from a kernel on an unlisted GPU (see [Device Access](#device-access)).
+The embedder installs the pool by passing it, as `::cuda::mr::host_device_resource_ref`, to `cudf::set_pinned_memory_resource`, and chooses cudf's pinned threshold with `cudf::set_allocate_host_as_pinned_threshold`. cuCascade never changes these cudf settings outside tests. The pool must outlive the installation, because cudf keeps only a reference to it. Because `cudf::set_pinned_memory_resource` is process-wide and `::cuda::mr::host_device_resource_ref` carries no device list, a pool installed there must list every GPU cuDF runs on in `accessing_devices`, or leave `accessing_devices` empty; otherwise cuDF faults when reading its buffers from a kernel on an unlisted GPU (see [Device Access](#device-access)).
 
 ```cpp
 struct scoped_cudf_pinned_provider {
-  rmm::host_device_async_resource_ref previous;
-  explicit scoped_cudf_pinned_provider(rmm::host_device_async_resource_ref mr)
+  ::cuda::mr::host_device_resource_ref previous;
+  explicit scoped_cudf_pinned_provider(::cuda::mr::host_device_resource_ref mr)
     : previous(cudf::set_pinned_memory_resource(mr)) {}
   ~scoped_cudf_pinned_provider() { cudf::set_pinned_memory_resource(previous); }
   scoped_cudf_pinned_provider(scoped_cudf_pinned_provider const&)            = delete;

@@ -30,6 +30,7 @@
  */
 
 #include "utils/allocation_counter.hpp"
+#include "utils/detached_task.hpp"
 #include "utils/test_memory_resources.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -39,6 +40,8 @@
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/notification_channel.hpp>
+#include <cucascade/memory/null_device_memory_resource.hpp>
 #include <cucascade/memory/oom_handling_policy.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
@@ -47,8 +50,8 @@
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_async_view_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
@@ -75,7 +78,7 @@ namespace {
 constexpr std::size_t tiny_capacity   = 1024;
 constexpr std::size_t oversized_bytes = 1ULL << 20;  // 1 MiB >> tiny_capacity
 
-reservation_aware_resource_adaptor make_adaptor(rmm::device_async_resource_ref upstream,
+reservation_aware_resource_adaptor make_adaptor(::cuda::mr::device_resource_ref upstream,
                                                 cudaMemPool_t pool = nullptr)
 {
   return reservation_aware_resource_adaptor{
@@ -97,7 +100,7 @@ bool has_cuda_device()
 
 // Builds an adaptor over `upstream` with a tiny capacity, forces an OOM, and
 // returns the pool handle carried by the thrown cucascade_out_of_memory.
-cudaMemPool_t oom_pool_handle_for(rmm::device_async_resource_ref upstream)
+cudaMemPool_t oom_pool_handle_for(::cuda::mr::device_resource_ref upstream)
 {
   reservation_aware_resource_adaptor adaptor{
     memory_space_id{Tier::GPU, 0}, upstream, tiny_capacity, tiny_capacity};
@@ -326,7 +329,7 @@ TEST_CASE("Pool accessor exposes pools discovered from supported RMM resources",
   SECTION("cuda_async_memory_resource")
   {
     rmm::mr::cuda_async_memory_resource upstream{};
-    auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream});
+    auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream});
     CHECK(adaptor.pool_handle() == upstream.pool_handle());
   }
 
@@ -335,7 +338,7 @@ TEST_CASE("Pool accessor exposes pools discovered from supported RMM resources",
     cudaMemPool_t default_pool = nullptr;
     REQUIRE(cudaDeviceGetDefaultMemPool(&default_pool, 0) == cudaSuccess);
     rmm::mr::cuda_async_view_memory_resource upstream{default_pool};
-    auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream});
+    auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream});
     CHECK(adaptor.pool_handle() == upstream.pool_handle());
   }
 
@@ -343,7 +346,7 @@ TEST_CASE("Pool accessor exposes pools discovered from supported RMM resources",
   SECTION("cuda_async_managed_memory_resource")
   {
     rmm::mr::cuda_async_managed_memory_resource upstream{};
-    auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream});
+    auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream});
     CHECK(adaptor.pool_handle() == upstream.pool_handle());
   }
 #endif
@@ -355,7 +358,7 @@ TEST_CASE("Pool accessor is null when the upstream pool is unknown",
   if (!has_cuda_device()) { SKIP("requires a CUDA device"); }
 
   rmm::mr::cuda_memory_resource upstream{};
-  auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream});
+  auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream});
   CHECK(adaptor.pool_handle() == nullptr);
 }
 
@@ -371,7 +374,7 @@ TEST_CASE("Pool accessor preserves explicit handles through shared wrapper copie
   REQUIRE(explicit_pool != upstream.pool_handle());
 
   auto copy = [&] {
-    auto adaptor = make_adaptor(rmm::device_async_resource_ref{upstream}, explicit_pool);
+    auto adaptor = make_adaptor(::cuda::mr::device_resource_ref{upstream}, explicit_pool);
     CHECK(adaptor.pool_handle() == explicit_pool);
     // Construct from an lvalue so the shared wrapper is copied rather than moved or elided.
     return reservation_aware_resource_adaptor{adaptor};
@@ -386,7 +389,7 @@ TEST_CASE("OOM reports the pool of a cuda_async_memory_resource upstream",
   if (!has_cuda_device()) { return; }
 
   rmm::mr::cuda_async_memory_resource async_mr{};
-  auto reported = oom_pool_handle_for(rmm::device_async_resource_ref{async_mr});
+  auto reported = oom_pool_handle_for(::cuda::mr::device_resource_ref{async_mr});
 
   CHECK(reported != nullptr);
   CHECK(reported == async_mr.pool_handle());
@@ -402,7 +405,7 @@ TEST_CASE("OOM reports the viewed pool of a cuda_async_view_memory_resource upst
   REQUIRE(default_pool != nullptr);
 
   rmm::mr::cuda_async_view_memory_resource view_mr{default_pool};
-  auto reported = oom_pool_handle_for(rmm::device_async_resource_ref{view_mr});
+  auto reported = oom_pool_handle_for(::cuda::mr::device_resource_ref{view_mr});
 
   CHECK(reported == default_pool);
   CHECK(reported == view_mr.pool_handle());
@@ -417,7 +420,7 @@ TEST_CASE("OOM reports the default managed pool of a cuda_async_managed_memory_r
   if (!has_cuda_device()) { return; }
 
   rmm::mr::cuda_async_managed_memory_resource managed_mr{};
-  auto reported = oom_pool_handle_for(rmm::device_async_resource_ref{managed_mr});
+  auto reported = oom_pool_handle_for(::cuda::mr::device_resource_ref{managed_mr});
 
   CHECK(reported != nullptr);
   CHECK(reported == managed_mr.pool_handle());
@@ -430,7 +433,7 @@ TEST_CASE("OOM reports a null pool for a non-pool upstream (cuda_memory_resource
   if (!has_cuda_device()) { return; }
 
   rmm::mr::cuda_memory_resource cuda_mr{};
-  auto reported = oom_pool_handle_for(rmm::device_async_resource_ref{cuda_mr});
+  auto reported = oom_pool_handle_for(::cuda::mr::device_resource_ref{cuda_mr});
 
   CHECK(reported == nullptr);
 }
@@ -449,7 +452,7 @@ TEST_CASE("An explicitly supplied pool handle overrides upstream introspection",
 
   reservation_aware_resource_adaptor adaptor{
     memory_space_id{Tier::GPU, 0},
-    rmm::device_async_resource_ref{async_mr},
+    ::cuda::mr::device_resource_ref{async_mr},
     tiny_capacity,
     tiny_capacity,
     nullptr,
@@ -1042,4 +1045,122 @@ TEST_CASE("A policy displaced by an attach may call the resource from its destru
   }
   CHECK_FALSE(mr->is_stream_tracked(stream));
   CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("Failed arena allocation in reserve and reserve_upto leaves adaptor accounting intact",
+          "[reservation_aware]")
+{
+  auto const scope =
+    GENERATE(reservation_aware_resource_adaptor::AllocationTrackingScope::PER_STREAM,
+             reservation_aware_resource_adaptor::AllocationTrackingScope::PER_THREAD);
+  bool const exact        = GENERATE(true, false);
+  bool const has_existing = GENERATE(true, false);
+  CAPTURE(scope, exact, has_existing);
+
+  constexpr std::size_t charge = 112ULL << 20;
+  constexpr std::size_t cap    = 4 * charge;
+
+  null_device_memory_resource upstream;
+  reservation_aware_resource_adaptor adaptor{memory_space_id{Tier::GPU, 0},
+                                             ::cuda::mr::device_resource_ref{upstream},
+                                             cap,
+                                             cap,
+                                             nullptr,
+                                             nullptr,
+                                             scope};
+
+  std::unique_ptr<reserved_arena> live;
+  if (has_existing) {
+    live = adaptor.reserve(charge);
+    REQUIRE(live != nullptr);
+  }
+  std::size_t const baseline_bytes = has_existing ? charge : 0;
+  std::size_t const baseline_count = has_existing ? 1 : 0;
+  std::size_t const baseline_peak  = adaptor.get_peak_total_allocated_bytes();
+
+  auto channel = std::make_shared<notification_channel>();
+  std::unique_ptr<reserved_arena> arena;
+  std::size_t faults = 0;
+  for (std::size_t n = 1;; ++n) {
+    auto notifier = channel->get_notifier();
+    auto waiter   = std::make_shared<notification_channel::scoped_waiter>(*channel);
+
+    bool injected    = false;
+    std::size_t made = 0;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_at(n);
+      try {
+        arena = exact ? adaptor.reserve(charge, std::move(notifier))
+                      : adaptor.reserve_upto(charge, std::move(notifier));
+      } catch (std::bad_alloc const&) {
+        injected = true;
+      }
+      made = counter.count();
+    }
+    INFO("fault armed at allocation " << n);
+    if (made < n) {
+      REQUIRE_FALSE(injected);
+      break;
+    }
+    ++faults;
+    REQUIRE(injected);
+    CHECK(arena == nullptr);
+    CHECK(adaptor.get_total_allocated_bytes() == baseline_bytes);
+    CHECK(adaptor.get_total_reserved_bytes() == baseline_bytes);
+    CHECK(adaptor.get_peak_total_allocated_bytes() == baseline_peak);
+    CHECK(adaptor.get_active_reservation_count() == baseline_count);
+    CHECK(adaptor.get_available_memory() == cap - baseline_bytes);
+
+    auto status_future =
+      cucascade::test::run_detached([waiter = std::move(waiter)] { return waiter->wait(); });
+    bool const ready = cucascade::test::becomes_ready(status_future);
+    if (!ready) { channel->shutdown(); }
+    REQUIRE(ready);
+    CHECK(status_future.get() == notification_channel::wait_status::IDLE);
+  }
+
+  CHECK(faults >= 1);
+  REQUIRE(arena != nullptr);
+  CHECK(static_cast<std::size_t>(arena->size()) == charge);
+  CHECK(adaptor.get_total_allocated_bytes() == baseline_bytes + charge);
+  CHECK(adaptor.get_total_reserved_bytes() == baseline_bytes + charge);
+  CHECK(adaptor.get_active_reservation_count() == baseline_count + 1);
+
+  arena.reset();
+  live.reset();
+  CHECK(adaptor.get_total_allocated_bytes() == 0);
+  CHECK(adaptor.get_total_reserved_bytes() == 0);
+  CHECK(adaptor.get_active_reservation_count() == 0);
+
+  auto full = adaptor.reserve(cap);
+  REQUIRE(full != nullptr);
+  CHECK(static_cast<std::size_t>(full->size()) == cap);
+
+  // Over-limit exact reserve returns null without allocating an arena.
+  std::unique_ptr<reserved_arena> rejected;
+  std::size_t rejected_allocs = 0;
+  {
+    cucascade::test::scoped_allocation_counter counter;
+    rejected        = adaptor.reserve(1);
+    rejected_allocs = counter.count();
+  }
+  CHECK(rejected == nullptr);
+  CHECK(rejected_allocs == 0);
+
+  // At full capacity, a failed zero-byte reserve_upto must not leak active reservation count.
+  bool zero_byte_threw = false;
+  {
+    cucascade::test::scoped_allocation_counter counter;
+    counter.fail_at(1);
+    try {
+      (void)adaptor.reserve_upto(charge);
+    } catch (std::bad_alloc const&) {
+      zero_byte_threw = true;
+    }
+  }
+  CHECK(zero_byte_threw);
+  CHECK(adaptor.get_total_allocated_bytes() == cap);
+  CHECK(adaptor.get_total_reserved_bytes() == cap);
+  CHECK(adaptor.get_active_reservation_count() == 1);
 }

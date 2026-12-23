@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "utils/cuda_test_utils.hpp"
 #include "utils/cudf_test_utils.hpp"
 #include "utils/hardware_requirements.hpp"
 #include "utils/mock_test_utils.hpp"
@@ -542,6 +543,104 @@ TEST_CASE("data_batch clone preserves tier information", "[data_batch]")
     auto ro_cl  = cloned->to_read_only();
     REQUIRE(ro_cl.get_current_tier() == memory::Tier::DISK);
   }
+}
+
+// =============================================================================
+// Properties tests
+// =============================================================================
+
+namespace {
+
+class sorted_on_properties final : public idata_batch_properties {
+ public:
+  explicit sorted_on_properties(int column) : column(column) {}
+  int column;
+};
+
+void register_mock_to_mock(representation_converter_registry& registry)
+{
+  registry.register_converter<mock_data_representation, mock_data_representation>(
+    [](const idata_representation& source,
+       const memory::memory_space* target_space,
+       ::cuda::stream_ref,
+       memory::reservation*) -> std::unique_ptr<idata_representation> {
+      return std::make_unique<mock_data_representation>(target_space->get_tier(),
+                                                        source.get_size_in_bytes());
+    });
+}
+
+std::shared_ptr<data_batch> make_batch_with(
+  std::shared_ptr<const idata_batch_properties> properties)
+{
+  return data_batch::make(1,
+                          std::make_unique<mock_data_representation>(memory::Tier::GPU),
+                          std::make_unique<idata_batch_probe>(),
+                          std::move(properties));
+}
+
+}  // namespace
+
+TEST_CASE("data_batch made without properties has none", "[data_batch][properties]")
+{
+  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(memory::Tier::GPU));
+  REQUIRE(batch->get_properties() == nullptr);
+  REQUIRE(batch->to_read_only().get_properties() == nullptr);
+}
+
+TEST_CASE("data_batch keeps the properties it was made with", "[data_batch][properties]")
+{
+  auto properties = std::make_shared<const sorted_on_properties>(3);
+  auto batch      = make_batch_with(properties);
+  REQUIRE(batch->get_properties() == properties);
+  REQUIRE(batch->to_read_only().get_properties() == properties);
+  REQUIRE(batch->to_mutable().get_properties() == properties);
+  auto const seen = std::dynamic_pointer_cast<const sorted_on_properties>(batch->get_properties());
+  REQUIRE(seen != nullptr);
+  REQUIRE(seen->column == 3);
+}
+
+TEST_CASE("data_batch properties are shared by clones", "[data_batch][properties]")
+{
+  auto properties = std::make_shared<const sorted_on_properties>(2);
+  auto batch      = make_batch_with(properties);
+  ::cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+
+  SECTION("clone of a read-only batch")
+  {
+    auto cloned = batch->to_read_only().clone(2, stream);
+    REQUIRE(cloned->get_properties() == properties);
+  }
+  SECTION("clone of a mutable batch")
+  {
+    auto cloned = batch->to_mutable().clone(2, stream);
+    REQUIRE(cloned->get_properties() == properties);
+  }
+  SECTION("clone_to another memory space")
+  {
+    representation_converter_registry registry;
+    register_mock_to_mock(registry);
+    auto host_space = make_mock_memory_space(memory::Tier::HOST, 0);
+    auto cloned     = batch->to_read_only().clone_to<mock_data_representation>(
+      registry, 2, host_space.get(), stream);
+    REQUIRE(cloned->get_properties() == properties);
+    REQUIRE(cloned->to_read_only().get_current_tier() == memory::Tier::HOST);
+  }
+}
+
+TEST_CASE("data_batch properties survive in-place conversion", "[data_batch][properties]")
+{
+  auto properties = std::make_shared<const sorted_on_properties>(1);
+  auto batch      = make_batch_with(properties);
+  representation_converter_registry registry;
+  register_mock_to_mock(registry);
+  auto host_space = make_mock_memory_space(memory::Tier::HOST, 0);
+  {
+    auto mut = batch->to_mutable();
+    mut.convert_to<mock_data_representation>(
+      registry, host_space.get(), ::cuda::stream_ref{cudaStream_t{cudaStreamDefault}});
+  }
+  REQUIRE(batch->to_read_only().get_current_tier() == memory::Tier::HOST);
+  REQUIRE(batch->get_properties() == properties);
 }
 
 // =============================================================================
@@ -1489,6 +1588,43 @@ TEST_CASE("reader event pool sustains cycles with a pending head and completed t
     REQUIRE(mutable_batch.has_value());
     batch = data_batch::to_idle(std::move(*mutable_batch));
   }
+}
+
+TEST_CASE("record_reader_event_any_tier keeps a writer out of a non-GPU batch",
+          "[data_batch][reader_event]")
+{
+  auto tier = GENERATE(memory::Tier::HOST, memory::Tier::DISK);
+  rmm::cuda_stream reader_stream;
+  rmm::device_buffer scratch(64, reader_stream);
+  std::atomic<bool> read_retired{false};
+  auto batch = data_batch::make(1, std::make_unique<mock_data_representation>(tier));
+  // Declared after the batch: on an early exit the gate opens and the stream drains before the
+  // batch waits for its reader events.
+  cucascade::test::stream_gate gate{reader_stream.value()};
+
+  {
+    auto reader = batch->to_read_only();
+    gate.arm();
+    CUCASCADE_CUDA_TRY(
+      ::cudaMemsetAsync(scratch.data(), 0x5A, scratch.size(), reader_stream.value()));
+    CUCASCADE_CUDA_TRY(
+      ::cudaLaunchHostFunc(reader_stream.value(), set_flag_callback, &read_retired));
+    reader.record_reader_event_any_tier(reader_stream);
+    std::ignore = data_batch::to_idle(std::move(reader));
+  }
+
+  // The read is parked behind the gate: no writer gets in.
+  REQUIRE_FALSE(read_retired.load(std::memory_order_acquire));
+  REQUIRE_FALSE(batch->try_to_mutable().has_value());
+
+  gate.release();
+  REQUIRE_FALSE(gate.timed_out());
+  {
+    // to_mutable() waits for the recorded read.
+    auto writer = batch->to_mutable();
+    REQUIRE(read_retired.load(std::memory_order_acquire));
+  }
+  REQUIRE(batch->try_to_mutable().has_value());
 }
 
 TEST_CASE("record_reader_event accepts the legacy default stream",

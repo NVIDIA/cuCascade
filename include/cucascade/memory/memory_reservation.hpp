@@ -22,7 +22,8 @@
 #include <cucascade/memory/notification_channel.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <concepts>
 #include <memory>
@@ -180,7 +181,8 @@ struct reserved_arena {
   friend class fixed_size_host_memory_resource;
   friend class disk_access_limiter;
 
-  explicit reserved_arena(int64_t len, std::unique_ptr<event_notifier> release_notifer = nullptr)
+  explicit reserved_arena(int64_t len,
+                          std::unique_ptr<event_notifier> release_notifer = nullptr) noexcept
     : _size(len), _on_exit(std::move(release_notifer))
   {
   }
@@ -201,9 +203,24 @@ struct reserved_arena {
    */
   void set_size(int64_t size) noexcept { _size = size; }
 
+  /**
+   * @brief Installs the @c event_notifier posted when this @c reserved_arena is destroyed.
+   *
+   * Derived arenas constructed unarmed before reservation accounting is committed call this
+   * method to hand ownership of @p release_notifier to @c _on_exit once the reservation is
+   * admitted.
+   *
+   * @param release_notifier The @c event_notifier to post on destruction, or null to disarm
+   *        notification.
+   */
+  void set_notifier(std::unique_ptr<event_notifier> release_notifier) noexcept
+  {
+    _on_exit.set_notifier(std::move(release_notifier));
+  }
+
  private:
   int64_t _size;
-  const notify_on_exit _on_exit;
+  notify_on_exit _on_exit;
 };
 
 /**
@@ -227,7 +244,7 @@ class reservation {
 
   [[nodiscard]] int device_id() const noexcept;
 
-  [[nodiscard]] rmm::device_async_resource_ref get_memory_resource() const noexcept;
+  [[nodiscard]] ::cuda::mr::device_resource_ref get_memory_resource() const noexcept;
 
   [[nodiscard]] const memory_space& get_memory_space() const noexcept;
 
