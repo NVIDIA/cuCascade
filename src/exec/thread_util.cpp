@@ -202,6 +202,39 @@ bool narrow_current_thread_affinity(std::span<int const> cpu_ids) noexcept
   return allowed.empty() || set_current_thread_affinity(allowed);
 }
 
+namespace {
+
+/// The startup affinity, read once: on first use, and at the latest when the library loads
+/// (`startup_affinity_at_load` below), which for a program linked against it is before main.
+std::vector<int> const& startup_affinity_list() noexcept
+{
+  static std::vector<int> const list = get_current_thread_affinity();
+  return list;
+}
+
+[[maybe_unused]] std::vector<int> const& startup_affinity_at_load = startup_affinity_list();
+
+}  // namespace
+
+std::span<int const> startup_affinity() noexcept { return startup_affinity_list(); }
+
+bool pin_current_thread_within_startup_affinity(std::span<int const> cpu_ids) noexcept
+{
+  auto const startup = startup_affinity();
+  if (startup.empty()) { return narrow_current_thread_affinity(cpu_ids); }
+  std::vector<int> allowed;
+  try {
+    allowed.reserve(cpu_ids.size());
+  } catch (...) {
+    return true;  // nothing changed: the thread keeps what it inherited
+  }
+  for (int const cpu : cpu_ids) {
+    if (std::find(startup.begin(), startup.end(), cpu) != startup.end()) { allowed.push_back(cpu); }
+  }
+  if (allowed.empty()) { return narrow_current_thread_affinity(cpu_ids); }
+  return set_current_thread_affinity(allowed);
+}
+
 scoped_thread_affinity::scoped_thread_affinity(std::span<int const> cpus)
 {
   if (cpus.empty()) return;

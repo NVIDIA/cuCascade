@@ -100,6 +100,19 @@ inline constexpr std::size_t max_thread_name_len = 15;
 /// when setting the affinity fails.
 [[nodiscard]] bool narrow_current_thread_affinity(std::span<int const> cpu_ids) noexcept;
 
+/// The CPUs the process was allowed when cuCascade's I/O library was loaded: the affinity of the
+/// thread that loaded it (@c taskset, @c numactl, the cgroup's cpuset), before the program
+/// pinned any of its threads.  Empty when it could not be read.
+[[nodiscard]] std::span<int const> startup_affinity() noexcept;
+
+/// Pin the calling thread to those of @p cpu_ids the process was allowed at startup (see
+/// @ref startup_affinity), whatever narrower affinity the thread inherited from the thread that
+/// created it: a thread made by a thread pinned to one core still gets its own CPUs.  When none
+/// of @p cpu_ids are allowed, or the startup affinity is unknown, behaves as
+/// @ref narrow_current_thread_affinity.  Returns @c false only when setting the affinity fails.
+[[nodiscard]] bool pin_current_thread_within_startup_affinity(
+  std::span<int const> cpu_ids) noexcept;
+
 /// Apply an exact CPU mask to the calling thread for a startup scope, then restore its
 /// original mask. Does not change CUDA/device/TLS state. Empty is a no-op. Construction
 /// throws before user work if the requested mask cannot be applied exactly; destruction

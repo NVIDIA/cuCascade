@@ -37,8 +37,11 @@ namespace cucascade::io::driver {
 struct thread_options {
   /// Thread name, at most 15 characters.  Empty keeps the driver's own.
   std::string name{};
-  /// CPUs the worker may run on, narrowed to those the process is allowed.  A worker spins while
-  /// I/O is in flight, so give it a CPU on the NUMA node of the memory it fills.
+  /// CPUs the worker may run on, narrowed to those the process was allowed at startup
+  /// (`exec::thread_util::startup_affinity`), not to the affinity the worker inherits from the
+  /// thread that creates the driver: a driver made by a thread pinned to one core still runs on
+  /// these.  A worker spins while I/O is in flight, so give it a CPU on the NUMA node of the
+  /// memory it fills.
   std::vector<int> cpus{};
   /// CPUs of the io-wq workers of the driver's ring (`io_uring_register_iowq_aff`), where the
   /// requests the ring punts run: kTLS receives of a REST driver on EC2, which decrypt there.

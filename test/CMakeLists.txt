@@ -237,6 +237,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     io/driver/test_io_uring_driver.cpp
     io/driver/test_rest_device_planner.cpp
     io/driver/test_rest_driver.cpp
+    io/driver/test_thread_options.cpp
     io/file/test_io_context_cache.cpp
     io/file/test_io_executor.cpp
     io/file/test_io_executor_s3.cpp

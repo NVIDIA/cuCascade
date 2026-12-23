@@ -28,7 +28,9 @@ void thread_options::apply(std::string_view default_name) const
   if (!tu::set_current_thread_name(called)) {
     CUCASCADE_LOG_WARN("io driver: cannot name the worker thread '{}'", called);
   }
-  if (!cpus.empty() && !tu::narrow_current_thread_affinity(cpus)) {
+  // Within the process's startup affinity, not the thread's: the worker inherits the affinity of
+  // the thread that made the driver, which may be pinned to a single core of its own.
+  if (!cpus.empty() && !tu::pin_current_thread_within_startup_affinity(cpus)) {
     CUCASCADE_LOG_WARN("io driver '{}': cannot set the CPU affinity", called);
   }
   if (niceness && !tu::set_current_thread_niceness(*niceness)) {
