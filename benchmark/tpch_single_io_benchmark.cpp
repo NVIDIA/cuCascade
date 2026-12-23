@@ -88,6 +88,15 @@ constexpr char const* usage =
   --drivers=N                  REST drivers on each NIC, each its own worker, ring and share of
                                the cores; in-flight slot k reads through driver k mod (NICs x N)
                                (default 1)
+  --issuers=N                  threads that issue and reap the tasks, each the slots of every N-th
+                               NIC's drivers, on a core of the NIC's node (default 1; 0: one per
+                               NIC)
+  --main_cpu=N                 the CPU of this thread (default: the last free core of the first
+                               NIC's node, which no driver gets)
+  --driver_cpus=LIST           the CPUs of the drivers and their io-wq, split between the drivers
+                               by physical core (one NIC only; default: see --driver_cores)
+  --start_at=EPOCH             after planning, wait until this Unix time (s) to start reading,
+                               to line up concurrent processes
   --driver_cores=N             physical cores of each NIC's drivers and their io-wq (default 0:
                                the NIC's share of its node's cores but the IRQ cores)
   --connections=N              connections of each driver (default 128)
@@ -113,6 +122,9 @@ constexpr char const* usage =
   --dns_max_addresses=N        addresses kept per host
   --dns_ttl=S                  DNS answer lifetime, seconds
   --connect_timeout_ms=N       TCP connect plus TLS handshake bound of one connection
+  --tls_recv=auto|inline|iowq  where kTLS receives decrypt: in the driver's task work (inline)
+                               or on io-wq workers (iowq); auto: iowq on EC2
+  --iowq_max=BOUND,UNBOUND     io-wq workers of each driver's ring (0: the kernel's default)
 
  Other:
   --region=NAME                default $AWS_REGION, else eu-west-2
@@ -132,6 +144,10 @@ struct options {
   std::vector<std::string> nics;
   std::size_t drivers{1};
   std::size_t driver_cores{0};
+  int main_cpu{-1};
+  std::size_t issuers{1};
+  std::vector<int> driver_cpus;
+  double start_at{0};
   std::size_t connections{128};
   std::size_t min_io{4 * MiB};
   std::size_t max_io{16 * MiB};
@@ -191,6 +207,14 @@ struct options {
         if (comma > from) { o.nics.push_back(v.substr(from, comma - from)); }
         from = comma + 1;
       }
+    } else if (k == "driver_cpus") {
+      o.driver_cpus = cmem::parse_cpu_list(v);
+    } else if (k == "start_at") {
+      o.start_at = std::stod(v);
+    } else if (k == "issuers") {
+      o.issuers = std::stoull(v);
+    } else if (k == "main_cpu") {
+      o.main_cpu = std::stoi(v);
     } else if (k == "driver_cores") {
       o.driver_cores = std::stoull(v);
     } else if (k == "drivers") {
@@ -230,6 +254,21 @@ struct options {
       r.dns_max_addresses = std::stoull(v);
     } else if (k == "dns_ttl") {
       r.dns_ttl = std::chrono::seconds{std::stoll(v)};
+    } else if (k == "tls_recv") {
+      if (v == "inline") {
+        r.tls.placement = cucascade::io::tls::recv_placement::inline_;
+      } else if (v == "iowq") {
+        r.tls.placement = cucascade::io::tls::recv_placement::iowq;
+      } else if (v == "auto") {
+        r.tls.placement = cucascade::io::tls::recv_placement::automatic;
+      } else {
+        throw std::invalid_argument("--tls_recv: auto, inline or iowq");
+      }
+    } else if (k == "iowq_max") {
+      auto const comma = v.find(',');
+      if (comma == std::string::npos) { throw std::invalid_argument("--iowq_max=BOUND,UNBOUND"); }
+      r.iowq_max_bound   = static_cast<unsigned>(std::stoul(v.substr(0, comma)));
+      r.iowq_max_unbound = static_cast<unsigned>(std::stoul(v.substr(comma + 1)));
     } else if (k == "connect_timeout_ms") {
       r.connect_timeout = std::chrono::milliseconds{std::stoll(v)};
     } else if (k == "region") {
@@ -480,6 +519,8 @@ struct runtime {
   int numa{0};                    ///< of the first NIC: the staging's node
   std::vector<int> driver_numa;   ///< the NUMA node of each driver's NIC
   std::vector<int> driver_cpus0;  ///< a CPU of each driver: where its slots' buffers are touched
+  std::vector<std::size_t> driver_issuer;     ///< the issuer of each driver's slots
+  std::vector<std::vector<int>> issuer_cpus;  ///< where each issuer runs
   /// dio, decode: the pinned staging, all of it allocated up front; outlives the planner.
   std::unique_ptr<cmem::numa_region_pinned_host_memory_resource> pinned;
   std::unique_ptr<cmem::fixed_size_host_memory_resource> staging;
@@ -574,10 +615,48 @@ struct runtime {
       list.push_back(std::move(cpus));
     }
   }
+  if (!o.driver_cpus.empty()) {  // the given CPUs, by physical core, are the NIC's
+    if (chosen.size() != 1) { throw std::runtime_error("--driver_cpus takes one NIC"); }
+    std::map<int, std::vector<int>> cores;
+    for (auto const c : o.driver_cpus) {
+      auto const sib = siblings_of(c);
+      cores[*std::min_element(sib.begin(), sib.end())].push_back(c);
+    }
+    auto& list = node_cores[rt.numa];
+    list.clear();
+    for (auto& [first, cpus] : cores) {
+      list.push_back(std::move(cpus));
+    }
+    if (o.main_cpu < 0) { throw std::runtime_error("--driver_cpus needs --main_cpu"); }
+  }
+  if (o.main_cpu >= 0 && o.driver_cpus.empty()) {  // its core is no driver's
+    auto const sib = siblings_of(o.main_cpu);
+    for (auto& [node, list] : node_cores) {
+      std::erase_if(list, [&](auto const& core) {
+        return std::find(core.begin(), core.end(), sib.front()) != core.end();
+      });
+    }
+  }
   auto& first_node = node_cores[rt.numa];
   if (first_node.size() < 2) { throw std::runtime_error("too few cores on the NIC's node"); }
-  auto const mine = first_node.back();
-  first_node.pop_back();
+  auto const mine = o.main_cpu >= 0 ? std::vector<int>{o.main_cpu} : first_node.back();
+  if (o.main_cpu < 0) { first_node.pop_back(); }
+  // --issuers: an issuer per group of NICs, on a core of the group's first NIC's node: this
+  // thread's on the first node, the last free core of any other.
+  std::size_t const n_issuers =
+    o.issuers == 0 ? chosen.size() : std::min<std::size_t>(o.issuers, chosen.size());
+  std::map<int, std::vector<int>> node_issuer_cpus{{rt.numa, mine}};
+  for (std::size_t g = 0; g < n_issuers && n_issuers > 1; ++g) {
+    auto const node = std::max(chosen[g]->topology.numa_node, 0);
+    if (node_issuer_cpus.count(node) == 0) {
+      auto& list = node_cores[node];
+      if (list.size() < 2) { throw std::runtime_error("too few cores for an issuer"); }
+      node_issuer_cpus[node] = list.back();
+      list.pop_back();
+    }
+    rt.issuer_cpus.push_back(node_issuer_cpus[node]);
+  }
+  if (n_issuers <= 1) { rt.issuer_cpus.push_back(mine); }
   std::map<int, std::size_t> nics_on_node, placed_on_node;
   for (auto const* nic : chosen) {
     ++nics_on_node[std::max(nic->topology.numa_node, 0)];
@@ -602,13 +681,19 @@ struct runtime {
     for (std::size_t j = 0; j < o.drivers; ++j) {
       driver_nic[k * o.drivers + j] = chosen[k];
     }
+    for (std::size_t j = 0; j < o.drivers; ++j) {
+      rt.driver_issuer.push_back(k % std::max<std::size_t>(n_issuers, 1));
+    }
   }
   for (std::size_t d = 0; d < n_drivers; ++d) {
     std::sort(driver_cpus[d].begin(), driver_cpus[d].end());
     rt.driver_numa.push_back(std::max(driver_nic[d]->topology.numa_node, 0));
     rt.driver_cpus0.push_back(driver_cpus[d].front());
   }
-  tpch_s3::pin_current_thread(mine);
+  // This thread is pinned only once the drivers exist: a driver's worker narrows the affinity it
+  // inherits to its CPUs (cucascade's thread_options), so created from a thread pinned to one
+  // core, every worker would stay on that core.
+  auto const pin_this_thread = [&] { tpch_s3::pin_current_thread(mine); };
 
   auto const authorizer =
     std::make_shared<s3::sigv4_presigned_authorizer>(credentials, o.region, o.endpoint);
@@ -639,6 +724,7 @@ struct runtime {
     for (std::size_t d = 0; d < n_drivers; ++d) {
       rt.readers.push_back(std::make_unique<drv::rest_reader>(driver_options(d)));
     }
+    pin_this_thread();
     return rt;
   }
   if (rt.numa != gpu_numa) {
@@ -677,6 +763,7 @@ struct runtime {
   std::cout << "staging: " << format_bytes(pools * pool_bytes) << " pinned on NUMA " << rt.numa
             << " in " << format_bytes(o.staging_block) << " blocks, chunks of "
             << format_bytes(o.h2d_chunk) << "; GPU " << o.gpu << "\n";
+  pin_this_thread();
   return rt;
 }
 
@@ -841,57 +928,102 @@ std::uint64_t complete(options const& o,
   r.tasks     = plan.tasks.size();
   std::vector<double> task_s;
   std::vector<double> decode_s;
-  IO_STAT(std::vector<std::pair<double, std::uint64_t>> landed_at;)  ///< seconds, bytes by then
-  IO_STAT(task_s.reserve(plan.tasks.size()); landed_at.reserve(plan.tasks.size());)
-  std::deque<slot*> order;  ///< in flight, oldest first
-  std::size_t next = 0;
-  IO_STAT(auto const before = rt.stats();)
-  auto const t0 = clock_type::now();
-  for (auto& s : slots) {
-    issue(rt, o, s, plan.tasks[next], s.driver);
-    ++next;
-    order.push_back(&s);
-  }
-  // A slot is refilled as soon as all its reads are in, oldest first among those: waiting on the
-  // oldest alone would idle the connections behind one slow GET.
-  auto const landed = [](slot const* s) {
-    return std::all_of(s->host_reads.begin(),
-                       s->host_reads.end(),
-                       [](auto const& f) { return f.is_ready(); }) &&
-           std::all_of(s->device_reads.begin(), s->device_reads.end(), [](auto const& f) {
-             return f.is_ready();
-           });
+  IO_STAT(task_s.reserve(plan.tasks.size());)
+  // Each issuer refills its own slots (those of its drivers) from the shared task counter.
+  std::size_t const n_issuers = rt.issuer_cpus.size();
+  std::atomic<std::size_t> next{0};
+  struct issuer_out {
+    run_result part;
+    std::vector<double> task_s, decode_s;
+    std::vector<std::pair<double, std::uint64_t>> landed;  ///< seconds, the task's bytes
+    std::uint64_t bytes{0};
   };
-  while (!order.empty()) {
-    auto at = std::find_if(order.begin(), order.end(), landed);
-    if (at == order.end()) {
-      // None in: block (no spinning) on the oldest's first outstanding read, at most 1 ms.
-      auto* const oldest = order.front();
-      for (auto& f : oldest->host_reads) {
-        if (!f.is_ready()) {
-          std::ignore = std::move(f).wait(std::chrono::milliseconds{1});
-          break;
-        }
-      }
-      for (auto& f : oldest->device_reads) {
-        if (!f.is_ready()) {
-          std::ignore = std::move(f).wait(std::chrono::milliseconds{1});
-          break;
-        }
-      }
-      continue;
+  std::vector<issuer_out> outs(n_issuers);
+  IO_STAT(auto const before = rt.stats();)
+  auto const t0   = clock_type::now();
+  auto const loop = [&](std::size_t g) {
+    auto& out = outs[g];
+    std::deque<slot*> order;  ///< in flight, oldest first
+    for (auto& s : slots) {
+      if (rt.driver_issuer[s.driver] != g) { continue; }
+      auto const k = next.fetch_add(1);
+      if (k >= plan.tasks.size()) { break; }
+      issue(rt, o, s, plan.tasks[k], s.driver);
+      order.push_back(&s);
     }
-    auto* const s = *at;
-    order.erase(at);
-    r.bytes += complete(o, *s, r, decode_s);
-    IO_STAT(auto const now = clock_type::now(); task_s.push_back(seconds_between(s->issued, now));
-            landed_at.emplace_back(seconds_between(t0, now), r.bytes);)
-    if (next < plan.tasks.size()) {
-      issue(rt, o, *s, plan.tasks[next], s->driver);
-      ++next;
-      order.push_back(s);
+    // A slot is refilled as soon as all its reads are in, oldest first among those: waiting on
+    // the oldest alone would idle the connections behind one slow GET.
+    auto const landed = [](slot const* s) {
+      return std::all_of(s->host_reads.begin(),
+                         s->host_reads.end(),
+                         [](auto const& f) { return f.is_ready(); }) &&
+             std::all_of(s->device_reads.begin(), s->device_reads.end(), [](auto const& f) {
+               return f.is_ready();
+             });
+    };
+    while (!order.empty()) {
+      auto at = std::find_if(order.begin(), order.end(), landed);
+      if (at == order.end()) {
+        // None in: block (no spinning) on the oldest's first outstanding read, at most 1 ms.
+        auto* const oldest = order.front();
+        for (auto& f : oldest->host_reads) {
+          if (!f.is_ready()) {
+            std::ignore = std::move(f).wait(std::chrono::milliseconds{1});
+            break;
+          }
+        }
+        for (auto& f : oldest->device_reads) {
+          if (!f.is_ready()) {
+            std::ignore = std::move(f).wait(std::chrono::milliseconds{1});
+            break;
+          }
+        }
+        continue;
+      }
+      auto* const s = *at;
+      order.erase(at);
+      auto const got = complete(o, *s, out.part, out.decode_s);
+      out.bytes += got;
+      IO_STAT(auto const now = clock_type::now();
+              out.task_s.push_back(seconds_between(s->issued, now));
+              out.landed.emplace_back(seconds_between(t0, now), got);)
+      auto const k = next.fetch_add(1);
+      if (k < plan.tasks.size()) {
+        issue(rt, o, *s, plan.tasks[k], s->driver);
+        order.push_back(s);
+      }
+    }
+  };
+  if (n_issuers == 1) {
+    loop(0);
+  } else {
+    std::vector<std::thread> threads;
+    for (std::size_t g = 0; g < n_issuers; ++g) {
+      threads.emplace_back([&, g] {
+        tpch_s3::pin_current_thread(rt.issuer_cpus[g]);
+        loop(g);
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
     }
   }
+  IO_STAT(std::vector<std::pair<double, std::uint64_t>> landed_at;)  ///< seconds, bytes by then
+  for (auto& out : outs) {
+    r.bytes += out.bytes;
+    r.rows += out.part.rows;
+    task_s.insert(task_s.end(), out.task_s.begin(), out.task_s.end());
+    decode_s.insert(decode_s.end(), out.decode_s.begin(), out.decode_s.end());
+    IO_STAT(landed_at.insert(landed_at.end(), out.landed.begin(), out.landed.end());)
+  }
+  IO_STAT({
+    std::sort(landed_at.begin(), landed_at.end());
+    std::uint64_t sum = 0;
+    for (auto& l : landed_at) {
+      sum += l.second;
+      l.second = sum;
+    }
+  })
   r.wall = seconds_between(t0, clock_type::now());
 #if TPCH_IO_STATS
   {
@@ -1024,6 +1156,16 @@ int run(int argc, char** argv)
   }
   std::cout << "files and plans in " << std::setprecision(2) << std::fixed
             << seconds_between(t_meta, clock_type::now()) << " s\n";
+
+  if (o.start_at > 0) {
+    auto const now =
+      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    if (now > o.start_at) {
+      std::cout << "start_at missed by " << now - o.start_at << " s\n";
+    } else {
+      std::this_thread::sleep_for(std::chrono::duration<double>(o.start_at - now));
+    }
+  }
 
   std::uint64_t bytes = 0;
   double wall         = 0;
