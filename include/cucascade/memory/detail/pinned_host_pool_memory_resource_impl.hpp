@@ -18,8 +18,8 @@
 #pragma once
 
 #include <cucascade/cuda/stream.hpp>
+#include <cucascade/memory/detail/private_stream.hpp>
 
-#include <cuda.h>
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
@@ -48,54 +48,6 @@ struct pool_deleter {
  * @brief Sole owner of one `cudaMemPool_t`.
  */
 using pool_handle = std::unique_ptr<std::remove_pointer_t<cudaMemPool_t>, pool_deleter>;
-
-/**
- * @brief Releases one retain of a device's primary context; failures are logged, never thrown.
- */
-struct primary_context_deleter {
-  CUdevice _device{};
-  void operator()(CUcontext context) const noexcept;
-};
-
-/**
- * @brief Sole owner of one retain of a device's primary context.
- */
-using primary_context_handle =
-  std::unique_ptr<std::remove_pointer_t<CUcontext>, primary_context_deleter>;
-
-/**
- * @brief Destroys a `cudaStream_t`; failures are logged, never thrown.
- */
-struct stream_deleter {
-  void operator()(cudaStream_t stream) const noexcept;
-};
-
-/**
- * @brief Sole owner of one `cudaStream_t`.
- */
-using stream_handle = std::unique_ptr<std::remove_pointer_t<cudaStream_t>, stream_deleter>;
-
-/**
- * @brief Owns the non-blocking stream used for pre-growth and synchronous calls, together with
- *        one retain of the primary context of the device it belongs to.
- *
- * Member order destroys `_stream` before releasing `_context`.
- */
-class private_stream {
- public:
-  explicit private_stream(int device);
-
-  [[nodiscard]] CUcontext context() const noexcept { return _context.get(); }
-  [[nodiscard]] cudaStream_t get() const noexcept { return _stream.get(); }
-  [[nodiscard]] ::cuda::stream_ref ref() const noexcept
-  {
-    return ::cuda::stream_ref{_stream.get()};
-  }
-
- private:
-  primary_context_handle _context;
-  stream_handle _stream;
-};
 
 /**
  * @brief The shared state behind every copy of a `pinned_host_pool_memory_resource` handle.
