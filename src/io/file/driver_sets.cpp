@@ -32,10 +32,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace cucascade::io::file {
 namespace {
@@ -420,6 +423,33 @@ exec::semi_future<std::size_t> s3_driver_set::device_readv_async(
   driver::staging_budget* budget)
 {
   if (_options.device < 0) { throw not_implemented_error("s3_driver_set: device read"); }
+  // EXPERIMENT: no staging here, the transport takes the bytes to the device through its pieces.
+  static bool const direct = [] {
+    char const* how = std::getenv("EXP_COPY");
+    return how != nullptr && std::string_view{how} == "gpu";
+  }();
+  if (direct) {
+    struct request {
+      driver::rest_object object;
+      std::vector<driver::segment> segments;
+      std::shared_ptr<void const> keep;
+    };
+    auto r = std::make_shared<request>(
+      request{object, {segments.begin(), segments.end()}, std::move(keep)});
+    std::ranges::sort(r->segments, {}, &driver::segment::offset);
+    std::size_t total = 0;
+    for (auto const& s : r->segments) {
+      total += s.size;
+    }
+    // The destination may still be another task's on the stream.
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      throw std::runtime_error("EXP: cudaStreamSynchronize");
+    }
+    return reads()
+      .host()
+      .enqueue({&r->object, r->segments, r})
+      .defer_value([r, total](std::span<driver::segment>&&) { return total; });
+  }
   return reads().planner->device_readv_async(object, segments, stream, std::move(keep), budget);
 }
 

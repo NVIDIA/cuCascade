@@ -51,6 +51,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -473,6 +474,21 @@ class uring_transport {
     std::size_t starved_at{0};
     std::uint64_t polls{0};
   } _exp;
+  int _exp_copy{0};  ///< EXP_COPY: 0 drop the bytes, 1 memcpy, 2 streaming stores, 3 gpu
+  /// EXP_COPY=gpu: the destinations are device memory; pieces go there in batches and are free
+  /// again, and an exchange over, once their copies have run.
+  struct exp_gpu;
+  std::vector<std::unique_ptr<exp_gpu>> _exp_gpus;
+  std::unordered_map<std::uintptr_t, int> _exp_where;  ///< 2 MiB of address space -> GPU, or -1
+  std::size_t _exp_batch{16};
+  std::size_t _exp_flying{0};
+  std::uint64_t _exp_batches{0}, _exp_copies{0}, _exp_cuda_ns{0}, _exp_hold_ns{0};
+  exp_gpu* exp_gpu_of(void const* at);
+  void exp_to_gpu(std::size_t index, unsigned piece, std::size_t bytes);
+  void exp_head_to_gpu(std::size_t index, char const* from, std::size_t bytes);
+  void exp_reap(bool wait);
+  void exp_flush(bool all);
+  void exp_deliver(std::size_t index, std::byte const* from, std::size_t bytes);
   void exp_release(std::size_t index);
   bool exp_receive_fixed(std::size_t index);
   std::vector<std::unique_ptr<connection>> _slots;

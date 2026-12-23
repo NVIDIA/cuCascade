@@ -29,8 +29,11 @@
 #include "io/rest/http/request_head.hpp"
 #include "io/rest/net/tls_stream.hpp"
 
+#include <cuda_runtime_api.h>
+
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <immintrin.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -48,6 +51,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -252,6 +256,7 @@ enum class body_mode : std::uint8_t { none, sink, buffer, discard, error_body };
 struct uring_transport::connection {
   bool exp_reg{false}, exp_ready{false}, exp_starved{false};  // EXPERIMENT
   int exp_piece{-1};
+  std::size_t exp_copies{0};
   // ---- socket / TLS ----
   int fd{-1};
   conn_kind kind{conn_kind::none};
@@ -347,6 +352,33 @@ struct uring_transport::connection {
 // construction / teardown
 // ================================================================================================
 
+namespace {
+
+void exp_cuda(cudaError_t rc)
+{
+  if (rc != cudaSuccess) {
+    throw transport_fatal_error(std::string{"EXP: "} + cudaGetErrorString(rc));
+  }
+}
+
+}  // namespace
+
+struct uring_transport::exp_gpu {
+  struct batch {
+    cudaEvent_t event;
+    std::uint64_t at;
+    std::vector<std::pair<unsigned, std::size_t>> pieces;  ///< piece (~0u: none), connection
+  };
+  int device{0};
+  cudaStream_t stream{};
+  std::vector<void*> to;
+  std::vector<void const*> from;
+  std::vector<std::size_t> sizes;
+  std::vector<std::pair<unsigned, std::size_t>> pieces;
+  std::deque<batch> flying;
+  std::vector<cudaEvent_t> events;
+};
+
 uring_transport::uring_transport(transport_options opts, transport_services services)
   : _opts(std::move(opts)), _services(std::move(services))
 {
@@ -387,6 +419,11 @@ uring_transport::uring_transport(transport_options opts, transport_services serv
     params.flags |= IORING_SETUP_COOP_TASKRUN;
   }
   if (_opts.defer_taskrun) { params.flags |= IORING_SETUP_DEFER_TASKRUN; }
+  if (char const* x = std::getenv("EXP_CQ"); x != nullptr) {  // completion entries per submission
+    params.flags |= IORING_SETUP_CQSIZE;
+    params.cq_entries =
+      static_cast<unsigned>(_opts.queue_depth) * static_cast<unsigned>(std::atoi(x));
+  }
   auto const rc =
     io_uring_queue_init_params(static_cast<unsigned>(_opts.queue_depth), &_ring, &params);
   if (rc < 0) {
@@ -441,6 +478,18 @@ uring_transport::uring_transport(transport_options opts, transport_services serv
     }
     if (!_exp.fixed) { io_uring_buf_ring_advance(_exp.ring, static_cast<int>(_exp.count)); }
   }
+  if (char const* how = std::getenv("EXP_COPY"); how != nullptr) {
+    std::string_view const h{how};
+    _exp_copy = h == "gpu" ? 3 : h == "stream" ? 2 : 1;
+    if (char const* b = std::getenv("EXP_BATCH"); b != nullptr) {
+      _exp_batch = static_cast<std::size_t>(std::atoi(b));
+    }
+    if (_exp_copy == 3) {
+      if (!_exp.fixed) { throw std::invalid_argument("EXP_COPY=gpu needs EXP_FIXED"); }
+      exp_cuda(cudaHostRegister(
+        _exp.base, std::size_t{_exp.count} * _exp.piece, cudaHostRegisterPortable));
+    }
+  }
   if (std::getenv("EXP_FILES") != nullptr) {
     if (int const rc =
           io_uring_register_files_sparse(&_ring, static_cast<unsigned>(_opts.max_connections));
@@ -448,6 +497,194 @@ uring_transport::uring_transport(transport_options opts, transport_services serv
       throw std::system_error(-rc, std::system_category(), "EXP: io_uring_register_files");
     }
     _exp.files = true;
+  }
+}
+
+namespace {
+
+/// Copy with streaming stores: the destination's lines are written without being read first.
+__attribute__((target("avx512f"))) void exp_stream_copy(std::byte* to,
+                                                        std::byte const* from,
+                                                        std::size_t bytes) noexcept
+{
+  auto const head =
+    std::min<std::size_t>(bytes, (64 - reinterpret_cast<std::uintptr_t>(to) % 64) % 64);
+  std::memcpy(to, from, head);
+  std::size_t at = head;
+  for (; at + 64 <= bytes; at += 64) {
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(to + at), _mm512_loadu_si512(from + at));
+  }
+  std::memcpy(to + at, from + at, bytes - at);
+  _mm_sfence();
+}
+
+}  // namespace
+
+void uring_transport::exp_deliver(std::size_t index, std::byte const* from, std::size_t bytes)
+{
+  if (_exp_copy == 0) { return; }
+  for (auto const& v : _slots[index]->rx_iov) {
+    auto const n = std::min(bytes, v.iov_len);
+    if (_exp_copy == 2) {
+      exp_stream_copy(static_cast<std::byte*>(v.iov_base), from, n);
+    } else {
+      std::memcpy(v.iov_base, from, n);
+    }
+    from += n;
+    bytes -= n;
+    if (bytes == 0) { break; }
+  }
+}
+
+uring_transport::exp_gpu* uring_transport::exp_gpu_of(void const* at)
+{
+  auto const key  = reinterpret_cast<std::uintptr_t>(at) >> 21;
+  auto [it, made] = _exp_where.try_emplace(key, -1);
+  if (made) {
+    cudaPointerAttributes a{};
+    exp_cuda(cudaPointerGetAttributes(&a, at));
+    if (a.type == cudaMemoryTypeDevice) { it->second = a.device; }
+  }
+  if (it->second < 0) { return nullptr; }
+  for (auto& g : _exp_gpus) {
+    if (g->device == it->second) { return g.get(); }
+  }
+  auto g    = std::make_unique<exp_gpu>();
+  g->device = it->second;
+  exp_cuda(cudaSetDevice(g->device));
+  exp_cuda(cudaStreamCreateWithFlags(&g->stream, cudaStreamNonBlocking));
+  _exp_gpus.push_back(std::move(g));
+  return _exp_gpus.back().get();
+}
+
+void uring_transport::exp_to_gpu(std::size_t index, unsigned piece, std::size_t bytes)
+{
+  auto& c          = *_slots[index];
+  auto const* from = _exp.base + std::size_t{piece} * _exp.piece;
+  auto* g          = exp_gpu_of(c.rx_iov.front().iov_base);
+  if (g == nullptr) {  // host memory
+    for (auto const& v : c.rx_iov) {
+      auto const n = std::min(bytes, v.iov_len);
+      std::memcpy(v.iov_base, from, n);
+      from += n;
+      bytes -= n;
+    }
+    _exp.free.push_back(piece);
+    return;
+  }
+  for (auto const& v : c.rx_iov) {
+    auto const n = std::min(bytes, v.iov_len);
+    if (n == 0) { break; }
+    g->to.push_back(v.iov_base);
+    g->from.push_back(from);
+    g->sizes.push_back(n);
+    from += n;
+    bytes -= n;
+  }
+  g->pieces.emplace_back(piece, index);
+  ++c.exp_copies;
+}
+
+/// The body bytes that came with the head: from pageable memory, which CUDA stages in the call.
+void uring_transport::exp_head_to_gpu(std::size_t index, char const* from, std::size_t bytes)
+{
+  auto& c = *_slots[index];
+  std::vector<iovec> window(64);
+  while (bytes != 0) {
+    auto const w = c.sink.window(window, bytes);
+    if (w.empty()) { return; }
+    auto* g          = exp_gpu_of(w.front().iov_base);
+    std::size_t done = 0;
+    for (auto const& v : w) {
+      if (g == nullptr) {
+        std::memcpy(v.iov_base, from + done, v.iov_len);
+      } else {
+        exp_cuda(cudaSetDevice(g->device));
+        exp_cuda(
+          cudaMemcpyAsync(v.iov_base, from + done, v.iov_len, cudaMemcpyHostToDevice, g->stream));
+      }
+      done += v.iov_len;
+    }
+    if (g != nullptr) {
+      g->pieces.emplace_back(~0U, index);
+      ++c.exp_copies;
+    }
+    c.sink.commit(done);
+    from += done;
+    bytes -= done;
+  }
+}
+
+void uring_transport::exp_reap(bool wait)
+{
+  for (auto& g : _exp_gpus) {
+    while (!g->flying.empty()) {
+      auto& b       = g->flying.front();
+      auto const rc = wait ? cudaEventSynchronize(b.event) : cudaEventQuery(b.event);
+      if (rc == cudaErrorNotReady) { break; }
+      exp_cuda(rc);
+      _exp_hold_ns += mono_ns() - b.at;
+      for (auto const& [piece, index] : b.pieces) {
+        if (piece != ~0U) { _exp.free.push_back(piece); }
+        auto& c = *_slots[index];
+        if (--c.exp_copies == 0 && c.zc_notifs == 0 && c.parked) {
+          _completed.push_back(std::move(*c.parked));
+          c.parked.reset();
+        }
+      }
+      g->events.push_back(b.event);
+      g->flying.pop_front();
+      --_exp_flying;
+    }
+  }
+}
+
+/// Queue what waits for a GPU: at once when it has nothing under way, else once there is a batch
+/// of it or no piece is free.
+void uring_transport::exp_flush(bool all)
+{
+  for (auto& g : _exp_gpus) {
+    if (g->pieces.empty() ||
+        !(all || g->flying.empty() || g->pieces.size() >= _exp_batch || _exp.free.empty())) {
+      continue;
+    }
+    auto const t0 = mono_ns();
+    exp_cuda(cudaSetDevice(g->device));
+    if (g->to.size() == 1) {
+      exp_cuda(
+        cudaMemcpyAsync(g->to[0], g->from[0], g->sizes[0], cudaMemcpyHostToDevice, g->stream));
+    } else if (!g->to.empty()) {
+      cudaMemcpyAttributes attributes{};
+      attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+      attributes.flags          = cudaMemcpyFlagPreferOverlapWithCompute;
+      std::size_t first         = 0;
+      exp_cuda(cudaMemcpyBatchAsync(g->to.data(),
+                                    g->from.data(),
+                                    g->sizes.data(),
+                                    g->to.size(),
+                                    &attributes,
+                                    &first,
+                                    1,
+                                    g->stream));
+    }
+    cudaEvent_t event{};
+    if (g->events.empty()) {
+      exp_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    } else {
+      event = g->events.back();
+      g->events.pop_back();
+    }
+    exp_cuda(cudaEventRecord(event, g->stream));
+    auto const t1 = mono_ns();
+    _exp_cuda_ns += t1 - t0;
+    ++_exp_batches;
+    _exp_copies += g->to.size();
+    g->flying.push_back({event, t1, std::move(g->pieces)});
+    ++_exp_flying;
+    g->pieces.clear();
+    g->to.clear();
+    g->from.clear();
+    g->sizes.clear();
   }
 }
 
@@ -546,6 +783,39 @@ void uring_transport::shutdown() noexcept
       c.pending = false;
     }
   }
+  if (_exp_copy == 3) {
+    try {
+      exp_flush(true);
+      exp_reap(true);
+    } catch (...) {
+    }
+    auto const n = static_cast<double>(std::max<std::uint64_t>(_exp_batches, 1));
+    std::fprintf(stderr,
+                 "h2d: %.2fM copies in %.2fM batches (%.1f each); submit %.1f us per batch, %.2f s "
+                 "in all; copy done after %.0f us\n",
+                 static_cast<double>(_exp_copies) / 1e6,
+                 static_cast<double>(_exp_batches) / 1e6,
+                 static_cast<double>(_exp_copies) / n,
+                 static_cast<double>(_exp_cuda_ns) / n / 1e3,
+                 static_cast<double>(_exp_cuda_ns) / 1e9,
+                 static_cast<double>(_exp_hold_ns) / n / 1e3);
+    for (auto& g : _exp_gpus) {
+      (void)cudaSetDevice(g->device);
+      for (auto e : g->events) {
+        (void)cudaEventDestroy(e);
+      }
+      (void)cudaStreamDestroy(g->stream);
+    }
+    _exp_gpus.clear();
+    (void)cudaHostUnregister(_exp.base);
+  }
+  if (_exp.count != 0) {
+    std::fprintf(stderr,
+                 "cq: %u submission, %u completion entries, %u overflowed\n",
+                 _ring.sq.ring_entries,
+                 _ring.cq.ring_entries,
+                 *_ring.cq.koverflow);
+  }
   if (_exp.count != 0) {
     std::fprintf(stderr,
                  "exp: %u x %u KiB pieces: %.2fM receives, mean %.0f KiB, %.0f%% full; polls "
@@ -600,6 +870,7 @@ int uring_transport::timeout_ms() const noexcept
       consider(*c.continue_deadline);
     }
   }
+  if (_exp_flying != 0) { consider(now); }  // copies under way: look again in 1 ms
   if (!earliest) { return -1; }
   auto const remaining =
     std::chrono::duration_cast<std::chrono::milliseconds>(*earliest - now).count() + 1;
@@ -811,6 +1082,10 @@ std::vector<uring_transport::completion>& uring_transport::poll()
     auto& c          = *_slots.at(index);
     if ((flags & IORING_CQE_F_BUFFER) != 0) {  // EXPERIMENT: the piece is free again at once
       auto const bid = static_cast<unsigned short>(flags >> IORING_CQE_BUFFER_SHIFT);
+      if (result > 0) {
+        exp_deliver(
+          index, _exp.base + std::size_t{bid} * _exp.piece, static_cast<std::size_t>(result));
+      }
       io_uring_buf_ring_add(_exp.ring,
                             _exp.base + std::size_t{bid} * _exp.piece,
                             _exp.piece,
@@ -845,6 +1120,15 @@ std::vector<uring_transport::completion>& uring_transport::poll()
     }
     if (_exp.fixed && (id & cancel_bit) == 0) {
       if (c.exp_piece >= 0) {
+        if (result > 0 && _exp_copy == 3) {
+          exp_to_gpu(index,
+                     static_cast<unsigned>(std::exchange(c.exp_piece, -1)),
+                     static_cast<std::size_t>(result));
+        } else if (result > 0) {
+          exp_deliver(index,
+                      _exp.base + static_cast<std::size_t>(c.exp_piece) * _exp.piece,
+                      static_cast<std::size_t>(result));
+        }
         exp_release(index);
         if (result > 0) {
           ++_exp.recvs;
@@ -900,6 +1184,7 @@ std::vector<uring_transport::completion>& uring_transport::poll()
       }
     }
   }
+  if (_exp_copy == 3) { exp_reap(false); }
   if (_exp.fixed) {  // the pieces freed go to the connections that waited longest
     while (_exp.starved_at < _exp.starved.size() && !_exp.free.empty()) {
       auto const i = _exp.starved[_exp.starved_at++];
@@ -920,6 +1205,7 @@ std::vector<uring_transport::completion>& uring_transport::poll()
       if (!_slots[i]->pending && !_slots[i]->canceling) { receive(i); }
     }
   }
+  if (_exp_copy == 3) { exp_flush(false); }
   // Deadlines after the reap: a response that landed by the deadline completes; only an
   // exchange still waiting for the network is cancelled.
   check_deadlines();
@@ -1489,7 +1775,7 @@ void uring_transport::on_zc_notif(std::size_t index, int res)
   auto& c = *_slots[index];
   if (c.zc_notifs != 0) { --c.zc_notifs; }
   if ((static_cast<std::uint32_t>(res) & IORING_NOTIF_USAGE_ZC_COPIED) != 0) { ++_ctr.zc_copied; }
-  if (c.zc_notifs == 0 && c.parked) {
+  if (c.zc_notifs == 0 && c.exp_copies == 0 && c.parked) {
     _completed.push_back(std::move(*c.parked));
     c.parked.reset();
   }
@@ -1548,7 +1834,11 @@ void uring_transport::receive(std::size_t index)
       c.slen -= c.sbeg;
       c.sbeg = 0;
     }
-    c.rx_iov.push_back(iovec{c.scratch.data() + c.slen, c.scratch.size() - c.slen});
+    auto const room = c.scratch.size() - c.slen;
+    c.rx_iov.push_back(iovec{c.scratch.data() + c.slen,
+                             _exp_copy == 3 && c.ph == phase::head && c.x.sink.size() != 0
+                               ? std::min<std::size_t>(room, 2048)
+                               : room});
   }
   if (_exp.files && !c.exp_reg) {
     c.exp_reg = io_uring_register_files_update(&_ring, static_cast<unsigned>(index), &c.fd, 1) == 1;
@@ -1933,7 +2223,11 @@ void uring_transport::deliver_body(std::size_t index)
   std::size_t const bytes = c.slen - c.sbeg;
   auto keep               = [&](char const* p, std::size_t n) {
     if (c.bmode == body_mode::sink) {
-      c.sink.copy_in({p, n});
+      if (_exp_copy == 3) {
+        exp_head_to_gpu(index, p, n);
+      } else {
+        c.sink.copy_in({p, n});
+      }
       c.res.body_bytes += n;
       return;
     }
@@ -2053,7 +2347,7 @@ void uring_transport::finish(std::size_t index, std::error_code ec)
     c.res.ec     = ec;
     c.res.meta   = c.meta;
     c.res.reused = c.reused;
-    if (c.zc_notifs != 0) {
+    if (c.zc_notifs != 0 || c.exp_copies != 0) {
       // The kernel may still read the caller's body: the caller hears once it no longer does.
       c.parked.emplace(completion{index, std::move(c.res)});
       ++_ctr.zc_parked;
