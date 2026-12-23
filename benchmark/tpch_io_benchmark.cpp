@@ -97,6 +97,8 @@ constexpr char const* usage =
   --host_capacity=SIZE         pinned host memory per NUMA node: staging and cache (default 64GiB)
   --scan_size_chunk=SIZE       uncompressed bytes of the needed columns per task (default 1GiB)
   --host_block=SIZE            pinned host block: the cache chunk and the staging unit (default 1)
+  --verify=0|1                 hash the column chunks as read into device memory, and print the
+                               sum: equal for equal reads (slow; default 0)
   --iterations=N               runs of each query (default 1; with lru, later runs hit the cache)
   --decode=0|1                 materialize the tables (default 1); 0 times the reads alone
 
@@ -181,6 +183,7 @@ struct options {
   std::string endpoint;
   std::string cuda_sync{"blocking"};
   std::string json;
+  bool verify{false};
   std::string log_level{"error"};
   std::vector<std::pair<std::string, std::string>> given;  ///< as passed, for the JSON line
 };
@@ -316,6 +319,8 @@ struct options {
       o.endpoint = v;
     } else if (k == "cuda_sync") {
       o.cuda_sync = v;
+    } else if (k == "verify") {
+      o.verify = v != "0";
     } else if (k == "json") {
       o.json = v;
     } else if (k == "log_level") {
@@ -788,7 +793,7 @@ struct run_state {
   std::size_t ahead{0};      ///< under `lock`
 
   // Counters.
-  std::atomic<std::uint64_t> bytes{0}, resident{0}, rows{0}, out_bytes{0}, errors{0};
+  std::atomic<std::uint64_t> bytes{0}, resident{0}, rows{0}, out_bytes{0}, errors{0}, hash{0};
   std::atomic<std::uint64_t> prefetched{0}, overtaken{0}, waited{0}, wait_us{0};
   std::atomic<std::uint64_t> fill_bytes{0}, fill_errors{0};
   std::vector<double> read_s;      ///< per task; under `lock`
@@ -1026,6 +1031,19 @@ void run_task(run_state& rs,
   context.reset();    // the ticket's staging is another task's
   auto const t1 = clock_type::now();
   if (failed) { std::rethrow_exception(failed); }
+  if (rs.o.verify) {  // the chunks as they are on the device, whatever their order
+    stream.synchronize();
+    std::vector<char> back(total);
+    if (cudaMemcpy(back.data(), buffer.data(), total, cudaMemcpyDeviceToHost) != cudaSuccess) {
+      throw std::runtime_error("--verify: copy back");
+    }
+    std::uint64_t sum = 0;
+    for (std::size_t i = 0; i < t.ranges.size(); ++i) {
+      sum += std::hash<std::string_view>{}(
+        {back.data() + offsets[i], static_cast<std::size_t>(t.ranges[i].size())});
+    }
+    rs.hash.fetch_add(sum);
+  }
 
   if (rs.o.decode) {
 #if CUCASCADE_CUDF_MEMORY_RESOURCES
@@ -1180,12 +1198,13 @@ struct run_result {
   }
 
   run_result r;
-  r.query       = plan.query;
-  r.iteration   = iteration;
-  r.tasks       = plan.tasks.size();
-  r.wall        = seconds_between(t0, t1);
-  r.bytes       = rs->bytes;
-  r.resident    = rs->resident;
+  r.query     = plan.query;
+  r.iteration = iteration;
+  r.tasks     = plan.tasks.size();
+  r.wall      = seconds_between(t0, t1);
+  r.bytes     = rs->bytes;
+  r.resident  = rs->resident;
+  if (o.verify) { std::cout << "verify: " << std::hex << rs->hash.load() << std::dec << "\n"; }
   r.rows        = rs->rows;
   r.out_bytes   = rs->out_bytes;
   r.errors      = rs->errors;
