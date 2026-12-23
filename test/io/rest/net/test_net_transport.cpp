@@ -26,6 +26,7 @@
 /// source address selection.
 
 #include "io/rest/errc.hpp"
+#include "io/rest/net/dns_resolver.hpp"
 #include "io/rest/net/tls_stream.hpp"
 #include "io/rest/net/uring_transport.hpp"
 
@@ -36,6 +37,7 @@
 #include <catch2/catch_all.hpp>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -747,6 +749,83 @@ TEST_CASE("net: source binding leaves loopback routing alone", "[rest][net][tran
   REQUIRE_FALSE(r.ec);
   CHECK(r.meta.status == 200);
   CHECK(server.last_peer() == "127.0.0.1");
+}
+
+namespace {
+
+/// "mtu.test": 127.0.0.2, then 127.0.0.1.
+int two_loopback_frontends(void* ctx,
+                           char const*,
+                           std::uint16_t port,
+                           std::vector<sockaddr_storage>& out) noexcept
+{
+  static_cast<std::atomic<int>*>(ctx)->fetch_add(1);
+  for (char const* ip : {"127.0.0.2", "127.0.0.1"}) {
+    sockaddr_storage s{};
+    auto* a       = reinterpret_cast<sockaddr_in*>(&s);
+    a->sin_family = AF_INET;
+    a->sin_port   = htons(port);
+    if (::inet_pton(AF_INET, ip, &a->sin_addr) != 1) { return EAI_FAIL; }
+    out.push_back(s);
+  }
+  return 0;
+}
+
+/// Loopback cannot negotiate a small MSS: connections to 127.0.0.2 report one.
+net::mtu_sample small_mss_on_127_0_0_2(int fd) noexcept
+{
+  sockaddr_in peer{};
+  socklen_t len    = sizeof peer;
+  bool const small = ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) == 0 &&
+                     peer.sin_addr.s_addr == htonl(0x7f000002u);
+  return net::mtu_sample{.ok = true, .mss = small ? 1000 : 8948, .timestamps = true};
+}
+
+}  // namespace
+
+TEST_CASE("net: a frontend below min_mtu is benched, so that later connects pass it over",
+          "[rest][net][transport][mtu]")
+{
+  echo_server server{"0.0.0.0"};
+  auto url = server.url();
+  url.replace(url.find("0.0.0.0"), 7, "mtu.test");
+  std::atomic<int> lookups{0};
+  net::dns_resolver::options ro;
+  ro.lookup     = &two_loopback_frontends;
+  ro.lookup_ctx = &lookups;
+  ro.accumulate = false;
+  net::dns_resolver resolver(ro);
+  net::set_mtu_probe_for_testing(&small_mss_on_127_0_0_2);
+  struct restore_probe {
+    ~restore_probe() { net::set_mtu_probe_for_testing(nullptr); }
+  } const restore;
+
+  auto rejects_over_connects = [&](std::chrono::milliseconds bench) {
+    std::uint64_t rejects = 0;
+    for (int i = 0; i < 4; ++i) {  // a fresh transport each time: a new connection
+      net::transport_options opts;
+      opts.max_connections         = 1;
+      opts.queue_depth             = 8;
+      opts.min_mtu                 = 1500;
+      opts.mtu_reject_max_attempts = 3;
+      opts.mtu_reject_bench        = bench;
+      net::uring_transport t{opts, net::transport_services{&resolver, {}}};
+      auto const r = run_exchange(t, net::exchange{.url = url});
+      REQUIRE_FALSE(r.ec);
+      CHECK(r.meta.status == 200);
+      CHECK(t.counters().mtu_fallbacks == 0);
+      rejects += t.counters().mtu_rejects;
+    }
+    return rejects;
+  };
+  SECTION("benched: rejected at most once")
+  {
+    CHECK(rejects_over_connects(std::chrono::minutes{5}) <= 1);
+  }
+  SECTION("no bench: round-robin meets it again")
+  {
+    CHECK(rejects_over_connects(std::chrono::milliseconds{0}) >= 2);
+  }
 }
 
 TEST_CASE("net: exchanges send request bodies (iovecs, generator, 100-continue)",

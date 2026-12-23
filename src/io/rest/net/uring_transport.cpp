@@ -1034,7 +1034,12 @@ void uring_transport::on_connected(std::size_t index)
     _ctr.mss_max   = std::max(_ctr.mss_max, mss);
     if (_opts.min_mtu > 0 && effective_mtu(s) < _opts.min_mtu) {
       if (c.mtu_rejects < _opts.mtu_reject_max_attempts) {
-        // Reset and reconnect on the next address; the budget is per request.
+        // Reset and reconnect on the next address; the budget is per request.  Bench the
+        // address, so that no later connect of this host meets the small-MSS frontend again.
+        if (!c.literal && _services.dns != nullptr && c.dns_handle != dns_resolver::invalid &&
+            _opts.mtu_reject_bench.count() > 0) {
+          _services.dns->bench(c.dns_handle, c.addr, _opts.mtu_reject_bench, mono_ns());
+        }
         ++c.mtu_rejects;
         ++_ctr.mtu_rejects;
         close(index);

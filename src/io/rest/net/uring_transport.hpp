@@ -227,6 +227,8 @@ struct transport_options {
   bool close_with_rst{true};
   std::size_t min_mtu{0};
   unsigned mtu_reject_max_attempts{8};
+  /// How long the resolver benches an address whose connection was below @c min_mtu; 0 = none.
+  std::chrono::milliseconds mtu_reject_bench{300'000};
   std::chrono::milliseconds connect_timeout{3000};
   std::chrono::milliseconds conn_max_age{20'000};  ///< idle cutoff; 0 = none
   std::uint64_t max_connection_bytes{0};           ///< retire after this many bytes; 0 = off

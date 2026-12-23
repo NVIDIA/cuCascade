@@ -166,7 +166,9 @@ struct rest_driver_stats {
   std::uint64_t ktls_sessions{0};
   std::uint64_t userspace_tls_sessions{0};
   std::uint64_t mtu_rejects{0};  ///< connections refused for a small MTU (`config.min_mtu`)
-  std::uint64_t mss_min{0};      ///< smallest and largest MSS seen; 0 = none
+  /// connections kept below `config.min_mtu` after `config.mtu_reject_max_attempts` refusals
+  std::uint64_t mtu_fallbacks{0};
+  std::uint64_t mss_min{0};  ///< smallest and largest MSS seen; 0 = none
   std::uint64_t mss_max{0};
   std::uint64_t timeouts{0};  ///< exchanges that timed out or stalled
   std::uint64_t errors{0};    ///< exchanges that failed in the transport

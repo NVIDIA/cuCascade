@@ -348,6 +348,7 @@ struct rest_driver::worker {
     o.close_with_rst             = cfg.close_with_rst;
     o.min_mtu                    = cfg.min_mtu;
     o.mtu_reject_max_attempts    = cfg.mtu_reject_max_attempts;
+    o.mtu_reject_bench           = cfg.mtu_reject_bench;
     return o;
   }
 
@@ -573,6 +574,7 @@ struct rest_driver::worker {
       ctr.ktls_sessions          = t.ktls_sessions;
       ctr.userspace_tls_sessions = t.userspace_tls_sessions;
       ctr.mtu_rejects            = t.mtu_rejects;
+      ctr.mtu_fallbacks          = t.mtu_fallbacks;
       ctr.mss_min                = t.mss_min;
       ctr.mss_max                = t.mss_max;
       ctr.timeouts               = t.timeouts + t.stalls;

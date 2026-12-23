@@ -705,6 +705,7 @@ net::transport_options reactor_worker::transport_options() const
   o.close_with_rst          = _cfg.close_with_rst;
   o.min_mtu                 = _cfg.min_mtu;
   o.mtu_reject_max_attempts = _cfg.mtu_reject_max_attempts;
+  o.mtu_reject_bench        = _cfg.mtu_reject_bench;
   return o;
 }
 

@@ -287,6 +287,13 @@ struct config {
   /// Consecutive @c min_mtu rejections of one request after which the connection is accepted
   /// anyway (counted in @c mtu_fallbacks).  >= 1.
   unsigned mtu_reject_max_attempts{8};
+  /// How long a DNS address that gave a connection below @c min_mtu is passed over by later
+  /// connects to its host: the resolver benches it, so a rejection moves the pool to the
+  /// host's other addresses instead of meeting the same small-MSS frontends again, connection
+  /// after connection (every address benched: one is used anyway).  An S3 frontend's MSS is a
+  /// property of the frontend, so a few minutes cover a scan.  0 = no bench: each rejection
+  /// only tries the next address in round-robin order.
+  std::chrono::seconds mtu_reject_bench{300};
   /// Close every socket with an RST (SO_LINGER {on, 0}) so none lingers in TIME_WAIT/FIN_WAIT.
   bool close_with_rst{true};
 
