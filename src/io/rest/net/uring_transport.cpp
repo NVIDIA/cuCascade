@@ -35,6 +35,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -44,6 +45,8 @@
 #include <cerrno>
 #include <charconv>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -228,6 +231,7 @@ bool ktls_recv_async(tls::recv_placement placement, bool on_ec2) noexcept
 
 enum class uring_transport::op : std::uint8_t {
   none,
+  exp_poll,
   connect,
   handshake,
   send,
@@ -246,6 +250,8 @@ enum class body_mode : std::uint8_t { none, sink, buffer, discard, error_body };
 }  // namespace
 
 struct uring_transport::connection {
+  bool exp_reg{false}, exp_ready{false}, exp_starved{false};  // EXPERIMENT
+  int exp_piece{-1};
   // ---- socket / TLS ----
   int fd{-1};
   conn_kind kind{conn_kind::none};
@@ -400,6 +406,104 @@ uring_transport::uring_transport(transport_options opts, transport_services serv
     }
     (void)io_uring_register_iowq_aff(&_ring, sizeof(set), &set);
   }
+  if (char const* n = std::getenv("EXP_PIECES"); n != nullptr && std::atoi(n) > 0) {
+    char const* k   = std::getenv("EXP_PIECE_KIB");
+    _exp.count      = static_cast<unsigned>(std::atoi(n));  // a power of two
+    _exp.piece      = static_cast<unsigned>(k != nullptr ? std::atoi(k) : 256) << 10;
+    auto const huge = std::size_t{2} << 20;
+    auto const size = (std::size_t{_exp.count} * _exp.piece + huge - 1) / huge * huge;
+    _exp.base       = static_cast<std::byte*>(std::aligned_alloc(huge, size));
+    (void)::madvise(_exp.base, size, MADV_HUGEPAGE);
+    std::memset(_exp.base, 0, size);  // on the worker's node
+    int err    = 0;
+    _exp.fixed = std::getenv("EXP_FIXED") != nullptr;
+    if (_exp.fixed) {
+      iovec const all{_exp.base, std::size_t{_exp.count} * _exp.piece};
+      if (int const rc = io_uring_register_buffers(&_ring, &all, 1); rc < 0) {
+        throw std::system_error(-rc, std::system_category(), "EXP: io_uring_register_buffers");
+      }
+      for (unsigned i = _exp.count; i-- > 0;) {
+        _exp.free.push_back(i);
+      }
+    } else {
+      _exp.ring = io_uring_setup_buf_ring(&_ring, _exp.count, 0, 0, &err);
+      if (_exp.ring == nullptr) {
+        throw std::system_error(-err, std::system_category(), "EXP: io_uring_setup_buf_ring");
+      }
+    }
+    for (unsigned i = 0; i < _exp.count && !_exp.fixed; ++i) {
+      io_uring_buf_ring_add(_exp.ring,
+                            _exp.base + std::size_t{i} * _exp.piece,
+                            _exp.piece,
+                            static_cast<unsigned short>(i),
+                            io_uring_buf_ring_mask(_exp.count),
+                            static_cast<int>(i));
+    }
+    if (!_exp.fixed) { io_uring_buf_ring_advance(_exp.ring, static_cast<int>(_exp.count)); }
+  }
+  if (std::getenv("EXP_FILES") != nullptr) {
+    if (int const rc =
+          io_uring_register_files_sparse(&_ring, static_cast<unsigned>(_opts.max_connections));
+        rc < 0) {
+      throw std::system_error(-rc, std::system_category(), "EXP: io_uring_register_files");
+    }
+    _exp.files = true;
+  }
+}
+
+void uring_transport::exp_release(std::size_t index)
+{
+  auto& c = *_slots[index];
+  if (c.exp_piece < 0) { return; }
+  _exp.free.push_back(static_cast<unsigned>(std::exchange(c.exp_piece, -1)));
+}
+
+/// Receive into a registered piece, once the connection has data (a poll first when its last
+/// receive drained it) and a piece is free (else it waits its turn).
+bool uring_transport::exp_receive_fixed(std::size_t index)
+{
+  auto& c = *_slots[index];
+  if (!c.exp_ready) {
+    auto* entry = sqe(index + 1);
+    io_uring_prep_poll_add(entry, c.fd, POLLIN);
+    if (_exp.files) {
+      entry->fd = static_cast<int>(index);
+      entry->flags |= IOSQE_FIXED_FILE;
+    }
+    c.cur     = op::exp_poll;
+    c.pending = true;
+    ++_exp.polls;
+    return true;
+  }
+  if (_exp.free.empty()) {
+    ++_exp.dry;
+    c.exp_starved = true;
+    _exp.starved.push_back(index);
+    return true;
+  }
+  auto const piece = _exp.free.back();
+  _exp.free.pop_back();
+  c.exp_piece      = static_cast<int>(piece);
+  c.exp_ready      = false;
+  std::size_t want = 0;
+  for (auto const& v : c.rx_iov) {
+    want += v.iov_len;
+  }
+  auto* entry = sqe(index + 1);
+  io_uring_prep_read_fixed(entry,
+                           c.fd,
+                           _exp.base + std::size_t{piece} * _exp.piece,
+                           static_cast<unsigned>(std::min<std::size_t>(want, _exp.piece)),
+                           0,
+                           0);
+  if (_exp.files) {
+    entry->fd = static_cast<int>(index);
+    entry->flags |= IOSQE_FIXED_FILE;
+  }
+  if (c.kind == conn_kind::ktls && _opts.ktls_recv_async) { entry->flags |= IOSQE_ASYNC; }
+  c.cur     = op::recv;
+  c.pending = true;
+  return true;
 }
 
 uring_transport::~uring_transport() { shutdown(); }
@@ -442,8 +546,25 @@ void uring_transport::shutdown() noexcept
       c.pending = false;
     }
   }
+  if (_exp.count != 0) {
+    std::fprintf(stderr,
+                 "exp: %u x %u KiB pieces: %.2fM receives, mean %.0f KiB, %.0f%% full; polls "
+                 "%.2fM; pool dry %llu\n",
+                 _exp.count,
+                 _exp.piece >> 10,
+                 static_cast<double>(_exp.recvs) / 1e6,
+                 static_cast<double>(_exp.bytes) /
+                   static_cast<double>(std::max<std::uint64_t>(_exp.recvs, 1)) / 1024,
+                 100.0 * static_cast<double>(_exp.full) /
+                   static_cast<double>(std::max<std::uint64_t>(_exp.recvs, 1)),
+                 static_cast<double>(_exp.polls) / 1e6,
+                 static_cast<unsigned long long>(_exp.dry));
+    if (_exp.ring != nullptr) { (void)io_uring_free_buf_ring(&_ring, _exp.ring, _exp.count, 0); }
+  }
   io_uring_queue_exit(&_ring);
   _ring_live = false;
+  std::free(_exp.base);
+  _exp.base = nullptr;
   for (std::size_t i = 0; i < _slots.size(); ++i) {
     close(i);
   }
@@ -688,6 +809,27 @@ std::vector<uring_transport::completion>& uring_transport::poll()
     }
     auto const index = static_cast<std::size_t>((id & ~cancel_bit) - 1);
     auto& c          = *_slots.at(index);
+    if ((flags & IORING_CQE_F_BUFFER) != 0) {  // EXPERIMENT: the piece is free again at once
+      auto const bid = static_cast<unsigned short>(flags >> IORING_CQE_BUFFER_SHIFT);
+      io_uring_buf_ring_add(_exp.ring,
+                            _exp.base + std::size_t{bid} * _exp.piece,
+                            _exp.piece,
+                            bid,
+                            io_uring_buf_ring_mask(_exp.count),
+                            0);
+      io_uring_buf_ring_advance(_exp.ring, 1);
+      if (result > 0) {
+        ++_exp.recvs;
+        _exp.bytes += static_cast<std::uint64_t>(result);
+        _exp.full += static_cast<unsigned>(result) == _exp.piece ? 1 : 0;
+      }
+    }
+    if (_exp.ring != nullptr && result == -ENOBUFS && (id & cancel_bit) == 0 && !c.canceling) {
+      ++_exp.dry;
+      c.pending = false;
+      _exp.starved.push_back(index);
+      continue;
+    }
     // A zero-copy send posts its result (F_MORE: a notification follows) and, once the kernel
     // has let go of the pages, a notification under the same id.  The notification is no
     // operation of the connection's.
@@ -700,6 +842,23 @@ std::vector<uring_transport::completion>& uring_transport::poll()
       c.cancel_pending = false;
     } else {
       c.pending = false;
+    }
+    if (_exp.fixed && (id & cancel_bit) == 0) {
+      if (c.exp_piece >= 0) {
+        exp_release(index);
+        if (result > 0) {
+          ++_exp.recvs;
+          _exp.bytes += static_cast<std::uint64_t>(result);
+          if (static_cast<unsigned>(result) == _exp.piece) {
+            ++_exp.full;
+            c.exp_ready = true;  // likely more behind it
+          }
+        }
+      } else if (c.cur == op::exp_poll && !c.canceling) {
+        c.exp_ready = true;
+        receive(index);
+        continue;
+      }
     }
     if (c.continue_cancel) {
       // Both CQEs of the soft cancel first; then the poll's result decides (cancelled: send
@@ -739,6 +898,26 @@ std::vector<uring_transport::completion>& uring_transport::poll()
       if (!c.pending && !c.cancel_pending && c.has_request) {
         finish(index, make_error_code(errc::http_bad_message));
       }
+    }
+  }
+  if (_exp.fixed) {  // the pieces freed go to the connections that waited longest
+    while (_exp.starved_at < _exp.starved.size() && !_exp.free.empty()) {
+      auto const i = _exp.starved[_exp.starved_at++];
+      auto& w      = *_slots[i];
+      if (std::exchange(w.exp_starved, false) && !w.pending && !w.canceling &&
+          w.ph == phase::body) {
+        receive(i);
+      }
+    }
+    if (_exp.starved_at == _exp.starved.size()) {
+      _exp.starved.clear();
+      _exp.starved_at = 0;
+    }
+  } else if (!_exp.starved.empty()) {
+    auto again = std::move(_exp.starved);
+    _exp.starved.clear();
+    for (auto const i : again) {
+      if (!_slots[i]->pending && !_slots[i]->canceling) { receive(i); }
     }
   }
   // Deadlines after the reap: a response that landed by the deadline completes; only an
@@ -795,6 +974,11 @@ void uring_transport::close(std::size_t index) noexcept
     c.rekey = nullptr;
   }
   c.session.reset();
+  if (std::exchange(c.exp_reg, false) && _ring_live) {  // the table holds the socket open
+    int const none = -1;
+    (void)io_uring_register_files_update(&_ring, static_cast<unsigned>(index), &none, 1);
+  }
+  c.exp_ready = false;
   if (c.fd >= 0) {
     ++_ctr.closed;
     if (_opts.close_with_rst) {
@@ -1366,6 +1550,14 @@ void uring_transport::receive(std::size_t index)
     }
     c.rx_iov.push_back(iovec{c.scratch.data() + c.slen, c.scratch.size() - c.slen});
   }
+  if (_exp.files && !c.exp_reg) {
+    c.exp_reg = io_uring_register_files_update(&_ring, static_cast<unsigned>(index), &c.fd, 1) == 1;
+    if (!c.exp_reg) { throw transport_fatal_error("EXP: register socket"); }
+  }
+  if (_exp.fixed && direct && c.direct && c.kind != conn_kind::user) {
+    (void)exp_receive_fixed(index);
+    return;
+  }
   auto* entry = sqe(index + 1);
   c.cur       = op::recv;
   c.pending   = true;
@@ -1385,13 +1577,26 @@ void uring_transport::receive(std::size_t index)
     case conn_kind::none: break;
   }
   int const flags = direct && _opts.recv_waitall ? MSG_WAITALL : 0;
-  if (c.rx_iov.size() == 1) {
+  if (_exp.ring != nullptr && direct && c.direct) {
+    std::size_t want = 0;
+    for (auto const& v : c.rx_iov) {
+      want += v.iov_len;
+    }
+    io_uring_prep_recv(entry, c.fd, nullptr, std::min<std::size_t>(want, _exp.piece), 0);
+    entry->flags |= IOSQE_BUFFER_SELECT;
+    entry->buf_group = 0;
+    entry->ioprio |= IORING_RECVSEND_POLL_FIRST;  // no piece before there is data
+  } else if (c.rx_iov.size() == 1) {
     io_uring_prep_recv(entry, c.fd, c.rx_iov[0].iov_base, c.rx_iov[0].iov_len, flags);
   } else {
     c.rxmsg            = msghdr{};
     c.rxmsg.msg_iov    = c.rx_iov.data();
     c.rxmsg.msg_iovlen = c.rx_iov.size();
     io_uring_prep_recvmsg(entry, c.fd, &c.rxmsg, static_cast<unsigned>(flags));
+  }
+  if (_exp.files) {
+    entry->fd = static_cast<int>(index);
+    entry->flags |= IOSQE_FIXED_FILE;
   }
   // Software kTLS decrypts in the receiving task: IOSQE_ASYNC moves that work to io-wq.
   if (c.kind == conn_kind::ktls && _opts.ktls_recv_async) { entry->flags |= IOSQE_ASYNC; }
@@ -1401,6 +1606,7 @@ void uring_transport::advance(std::size_t index, int res, unsigned flags)
 {
   auto& c = *_slots[index];
   switch (c.cur) {
+    case op::exp_poll: return;  // EXPERIMENT: poll() handles it
     case op::connect:
       if (res < 0) {
         ++_ctr.connect_failures;

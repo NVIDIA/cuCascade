@@ -459,6 +459,22 @@ class uring_transport {
   std::shared_ptr<tls::provider const> _tls;
   io_uring _ring{};
   bool _ring_live{false};
+  // EXPERIMENT (not for commit): direct body receives go to pieces of a small provided-buffer
+  // pool, picked by the kernel when data is there, and are dropped.
+  struct exp_pool {
+    io_uring_buf_ring* ring{nullptr};
+    std::byte* base{nullptr};
+    unsigned count{0}, piece{0};
+    std::uint64_t recvs{0}, bytes{0}, full{0}, dry{0};
+    std::vector<std::size_t> starved;
+    bool files{false};  ///< registered sockets
+    bool fixed{false};  ///< registered buffer, pieces handed out here (last freed first)
+    std::vector<unsigned> free;
+    std::size_t starved_at{0};
+    std::uint64_t polls{0};
+  } _exp;
+  void exp_release(std::size_t index);
+  bool exp_receive_fixed(std::size_t index);
   std::vector<std::unique_ptr<connection>> _slots;
   std::vector<completion> _completed;
   std::vector<completion> _returned;
