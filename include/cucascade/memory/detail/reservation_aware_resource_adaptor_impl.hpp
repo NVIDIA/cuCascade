@@ -39,6 +39,16 @@ namespace memory {
 namespace detail {
 
 class reservation_aware_resource_adaptor_impl {
+  // A reservation can finish on a worker after the adaptor has been destroyed.
+  struct reservation_accounting {
+    bool reserve(std::size_t bytes, std::size_t limit_bytes);
+
+    std::atomic<std::size_t> total_reserved_bytes{0};
+    std::atomic<std::size_t> active_reservations{0};
+    utils::atomic_bounded_counter<std::size_t> total_allocated_bytes{0};
+    utils::atomic_peak_tracker<std::size_t> peak_total_allocated_bytes{0};
+  };
+
  public:
   struct device_reserved_arena : public reserved_arena {
     friend class reservation_aware_resource_adaptor_impl;
@@ -53,10 +63,7 @@ class reservation_aware_resource_adaptor_impl {
    public:
     explicit device_reserved_arena(reservation_aware_resource_adaptor_impl& impl,
                                    std::size_t bytes,
-                                   std::unique_ptr<event_notifier> notifier) noexcept
-      : reserved_arena(static_cast<int64_t>(bytes), std::move(notifier)), _impl(&impl)
-    {
-    }
+                                   std::unique_ptr<event_notifier> notifier) noexcept;
 
     /**
      * @brief Constructs an unarmed @c device_reserved_arena with zero size and no owning adaptor.
@@ -66,22 +73,13 @@ class reservation_aware_resource_adaptor_impl {
      * charging accounting counters. Destroying an unarmed arena is a no-op until @c arm() binds
      * it to an adaptor and notifier.
      */
-    explicit device_reserved_arena(unarmed_tag) noexcept
-      : reserved_arena(0, nullptr), _impl(nullptr)
-    {
-    }
+    explicit device_reserved_arena(unarmed_tag) noexcept : reserved_arena(0, nullptr) {}
 
-    ~device_reserved_arena() noexcept
-    {
-      if (_impl != nullptr) { _impl->do_release_reservation(this); }
-    }
+    ~device_reserved_arena() noexcept override;
 
-    bool grow_by(std::size_t additional_bytes) final
-    {
-      return _impl->grow_reservation_by(*this, additional_bytes);
-    }
+    bool grow_by(std::size_t additional_bytes) final;
 
-    void shrink_to_fit() final { _impl->shrink_reservation_to_fit(*this); }
+    void shrink_to_fit() final;
 
     [[nodiscard]] std::size_t get_available_memory() const noexcept
     {
@@ -99,8 +97,8 @@ class reservation_aware_resource_adaptor_impl {
      * has been committed.
      *
      * Sets the reported reservation size to @p bytes, transfers @p notifier to the base
-     * @c reserved_arena, and records @p impl so destruction calls
-     * @c reservation_aware_resource_adaptor_impl::do_release_reservation().
+     * @c reserved_arena, and retains the accounting state
+     * so the reservation can be released after the adaptor is destroyed.
      *
      * @param impl The @c reservation_aware_resource_adaptor_impl that admitted the reservation.
      * @param bytes The number of reserved bytes committed in @p impl.
@@ -113,10 +111,12 @@ class reservation_aware_resource_adaptor_impl {
     {
       set_size(static_cast<int64_t>(bytes));
       set_notifier(std::move(notifier));
-      _impl = &impl;
+      _accounting   = impl._accounting;
+      _memory_limit = impl._memory_limit;
     }
 
-    reservation_aware_resource_adaptor_impl* _impl;
+    std::shared_ptr<reservation_accounting> _accounting;
+    std::size_t _memory_limit{};
     /// Held while the size changes and while allocated_bytes changes in allocate and deallocate,
     /// so each allocation and deallocation is charged against a size that cannot change under it.
     /// A shrink would otherwise leave bytes counted inside the reservation past its new end,
@@ -232,7 +232,7 @@ class reservation_aware_resource_adaptor_impl {
     AllocationTrackingScope tracking_scope = AllocationTrackingScope::PER_STREAM,
     cudaMemPool_t pool_handle              = nullptr);
 
-  ~reservation_aware_resource_adaptor_impl() = default;
+  ~reservation_aware_resource_adaptor_impl();
 
   // Non-copyable and non-movable — shared_resource handles sharing
   reservation_aware_resource_adaptor_impl(const reservation_aware_resource_adaptor_impl&) = delete;
@@ -321,8 +321,6 @@ class reservation_aware_resource_adaptor_impl {
   }
 
  private:
-  bool grow_reservation_by(device_reserved_arena& arena, std::size_t bytes);
-  void shrink_reservation_to_fit(device_reserved_arena& arena);
   std::size_t untrack_allocation(device_reserved_arena& arena, std::size_t bytes) noexcept;
   void* do_allocate_managed(std::size_t bytes,
                             oom_handling_policy& oom_policy,
@@ -336,9 +334,7 @@ class reservation_aware_resource_adaptor_impl {
   void* do_allocate_unmanaged(std::size_t bytes,
                               std::size_t tracking_bytes,
                               ::cuda::stream_ref stream);
-  bool do_reserve(std::size_t size_bytes, std::size_t limit_bytes);
   std::size_t do_reserve_upto(std::size_t size_bytes, std::size_t limit_bytes);
-  void do_release_reservation(device_reserved_arena* reservation) noexcept;
   void restore_reservation(::cuda::stream_ref stream,
                            std::shared_ptr<stream_ordered_tracker_state> replaced) noexcept;
 
@@ -347,11 +343,8 @@ class reservation_aware_resource_adaptor_impl {
   cudaMemPool_t _pool_handle{nullptr};
   const std::size_t _memory_limit;
   const std::size_t _capacity;
+  std::shared_ptr<reservation_accounting> _accounting = std::make_shared<reservation_accounting>();
   std::unique_ptr<allocation_tracker_iface> _allocation_tracker;
-  std::atomic<size_t> _total_reserved_bytes{0UL};
-  std::atomic<size_t> _number_of_allocations{0UL};
-  utils::atomic_bounded_counter<std::size_t> _total_allocated_bytes{0UL};
-  utils::atomic_peak_tracker<std::size_t> _peak_total_allocated_bytes{0UL};
   /// Guards _default_reservation_policy, which set_default_policy can replace while it is in use.
   mutable std::mutex _default_policy_mutex;
   std::shared_ptr<reservation_limit_policy> _default_reservation_policy;
