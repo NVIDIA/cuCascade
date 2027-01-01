@@ -37,6 +37,7 @@
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/io_utils.hpp>
 #include <cucascade/io/rest/rest_reactor.hpp>
+#include <cucascade/io/rest/s3/sigv4_authorizer.hpp>
 #include <cucascade/io/uri_parser.hpp>
 #include <cucascade/log/logging.hpp>
 
@@ -185,6 +186,46 @@ std::chrono::milliseconds compute_backoff(std::size_t attempt,
   }
   return base + jitter;
 }
+
+// An open can outlive its execution in the file cache. It must not keep the
+// query or pool alive, or change the generation key used by ordinary opens.
+struct conditional_file final : rest_io_object {
+  conditional_file(std::string const& path,
+                   object_ref const& obj,
+                   std::size_t size,
+                   std::string tag,
+                   std::weak_ptr<rest_reactor::reactor_context> data,
+                   std::string_view query,
+                   std::weak_ptr<void const> execution,
+                   std::stop_token stop,
+                   clock_type::time_point deadline)
+    : rest_io_object(path, obj.bucket, obj.key, size, std::move(tag)),
+      refresh_query(query),
+      _data(std::move(data)),
+      _execution(std::move(execution)),
+      _stop(std::move(stop)),
+      _deadline(deadline)
+  {
+  }
+
+  std::string_view const refresh_query;
+
+  [[nodiscard]] std::stop_token const& stop() const noexcept { return _stop; }
+  [[nodiscard]] clock_type::time_point deadline() const noexcept { return _deadline; }
+
+  [[nodiscard]] bool active(
+    std::shared_ptr<rest_reactor::reactor_context> const& ctx) const noexcept
+  {
+    return !_execution.expired() && !_stop.stop_requested() && clock_type::now() < _deadline &&
+           _data.lock() == ctx;
+  }
+
+ private:
+  std::weak_ptr<rest_reactor::reactor_context> _data;
+  std::weak_ptr<void const> _execution;
+  std::stop_token _stop;
+  clock_type::time_point _deadline;
+};
 
 /// The validator a data GET for @p obj is conditioned on and checked against: the open's
 /// strong ETag, or empty (such a generation reads unconditionally and is never reused).
@@ -737,12 +778,31 @@ class reactor_worker {
  private:
   using control_job = rest_reactor::control_job;
 
+  // The callback only wakes the owning worker. It never touches the queues or
+  // the operation, both of which may be moving when the stop is requested.
+  struct wake_recovery {
+    reactor_worker& worker;
+    void operator()() const noexcept
+    {
+      worker._recovery_stopped.store(true, std::memory_order_release);
+      worker._in.interrupt();
+    }
+  };
+
+  struct recovery_state {
+    explicit recovery_state(conditional_file const& f) : file(f) {}
+    conditional_file const& file;
+    std::optional<std::stop_callback<wake_recovery>> wake;
+  };
+
   /// One physical GET (the retry envelope around a backend-neutral operation).
   struct data_op {
     object_ref object;
     std::unique_ptr<io_op_request> op;
     std::size_t attempt{0};
     std::size_t auth_attempt{0};
+    // Only set on the first explicit 412. The op owns this file across requeues.
+    std::unique_ptr<recovery_state> recovery;
     bool needs_staging{false};
     bool stale_retried{false};
     bool fresh{false};  ///< the free stale-connection retry: run on a fresh connection
@@ -862,6 +922,8 @@ class reactor_worker {
                   std::string const& reason) noexcept;
   void arm_retry_timer();
   void collect_due_retries();
+  bool watch_recovery(std::unique_ptr<data_op>& op) noexcept;
+  void cancel_waiting_recoveries();
   enum class staging : std::uint8_t { ok, park, failed };
   staging allocate_staging(data_op& op) noexcept;
   std::unique_ptr<cuda::cuda_event> take_event(int device);
@@ -883,6 +945,8 @@ class reactor_worker {
   std::unique_ptr<net::uring_transport> _transport;
   file_descriptor _epoll_fd;
   file_descriptor _retry_timer;
+  std::atomic<bool> _recovery_stopped{false};
+  clock_type::time_point _recovery_deadline{clock_type::time_point::max()};
   std::vector<slot_state> _slots;
   std::vector<retry_entry> _retry_heap;
   std::deque<work> _ready;
@@ -1314,7 +1378,25 @@ void reactor_worker::start_data(std::size_t index, std::unique_ptr<data_op> op)
   s.data  = std::move(op);
   auto& d = *s.data;
   try {
-    auto auth = _r._ctx->authorizer()->authorize(d.object, request_method::GET, presign_ttl(_cfg));
+    if (d.recovery) { d.recovery->wake.reset(); }
+    auto check_live = [&] {
+      if (d.recovery &&
+          (!d.recovery->file.active(_r._ctx) || !d.op->coordinator->should_continue())) {
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+      }
+    };
+    check_live();
+    auto auth = [&] {
+      auto& signer   = *_r._ctx->authorizer();
+      auto const ttl = presign_ttl(_cfg);
+      if (!d.recovery) { return signer.authorize(d.object, request_method::GET, ttl); }
+      auto const query = d.recovery->file.refresh_query;
+      if (auto* url = dynamic_cast<s3::sigv4_presigned_authorizer*>(&signer)) {
+        return url->sign_object(d.object, request_method::GET, ttl, query);
+      }
+      auto& header = dynamic_cast<s3::sigv4_header_authorizer&>(signer);
+      return header.sign_object(d.object, request_method::GET, ttl, query);
+    }();
     net::exchange x;
     x.method         = http::method::get;
     x.url            = std::move(auth.url);
@@ -1336,6 +1418,7 @@ void reactor_worker::start_data(std::size_t index, std::unique_ptr<data_op> op)
       ev->on_get_started(d.object.key, d.attempt + d.auth_attempt, _s.waits);
     }
     if (ev != nullptr && ev->before_get_submit) { ev->before_get_submit(d.object.key); }
+    check_live();
     _transport->submit(index, std::move(x));
     // Counted once the transport took it (a throw above leaves nothing in flight); a synchronous
     // failure inside submit() is a completion the next poll() reports, which decrements.
@@ -1595,6 +1678,7 @@ void reactor_worker::retry_data(std::unique_ptr<data_op> op,
                                                            "/" + d.object.key)));
       return;
     }
+    if (!watch_recovery(w.data)) { return; }
     auto const delay = compute_backoff(d.attempt, meta, _cfg);
     CUCASCADE_LOG_WARN("rest_reactor: retrying {}/{} after {} (attempt {}/{})",
                        d.object.bucket,
@@ -1630,6 +1714,7 @@ bool reactor_worker::finish_data(std::size_t index, net::exchange_result& r)
   // A pooled connection that died before any response byte: one free retry on a fresh one
   // (curl's retry of a reused connection), not counted against max_retry_attempts.
   if (ec == make_error_code(errc::stale_connection) && !request.stale_retried) {
+    if (!watch_recovery(slot.data)) { return false; }
     request.stale_retried = true;
     request.fresh         = true;
     ++_s.stale_retries;
@@ -1660,9 +1745,16 @@ bool reactor_worker::finish_data(std::size_t index, net::exchange_result& r)
   std::string_view const etag = r.meta.etag.view();
   if (auto const expected = conditional_tag(op.obj.get()); !expected.empty()) {
     bool const accepted = !ec && range_status && complete_body;
-    // The status line is enough: whatever the refusal's body, the precondition failed and no
-    // retry can change that.
+    // The status line suffices even when the refusal body is truncated.
     if (!ec && status == 412) {
+      auto const* file = dynamic_cast<conditional_file const*>(op.obj.get());
+      if (file && !request.recovery && file->active(_r._ctx) && op.coordinator->should_continue()) {
+        // Keep the original validator, buffers and all network retry counters.
+        request.recovery = std::make_unique<recovery_state>(*file);
+        if (!watch_recovery(slot.data)) { return false; }
+        push_ready(work{std::move(slot.data), nullptr}, /*front=*/false);
+        return false;
+      }
       fail_data(slot.data,
                 std::make_exception_ptr(
                   object_changed_error(op.obj->object_path(), std::string(expected), {})));
@@ -1866,6 +1958,56 @@ void reactor_worker::arm_retry_timer()
   ::timerfd_settime(_retry_timer.get(), 0, &timer, nullptr);
 }
 
+// Keep the watch across retry heap -> ready queue, even if every slot is busy.
+bool reactor_worker::watch_recovery(std::unique_ptr<data_op>& op) noexcept
+{
+  if (!op->recovery) { return true; }
+  auto& state = *op->recovery;
+  if (!state.file.active(_r._ctx) || !op->op->coordinator->should_continue()) {
+    fail_data(op, std::make_error_code(std::errc::operation_canceled));
+    return false;
+  }
+  _recovery_deadline = std::min(_recovery_deadline, state.file.deadline());
+  if (state.file.stop().stop_possible()) {
+    state.wake.emplace(state.file.stop(), wake_recovery{*this});
+  }
+  return true;
+}
+
+void reactor_worker::cancel_waiting_recoveries()
+{
+  if (!_recovery_stopped.load(std::memory_order_acquire) &&
+      (_recovery_deadline == clock_type::time_point::max() ||
+       clock_type::now() < _recovery_deadline)) {
+    return;
+  }
+  _recovery_stopped.exchange(false, std::memory_order_acq_rel);
+  auto const now = clock_type::now();
+  // Recompute only on notification or expiry. A read that started meanwhile
+  // can leave an early wakeup, but must never advance a live retry.
+  _recovery_deadline = clock_type::time_point::max();
+  auto check         = [&](work& w) {
+    if (!w.data || !w.data->recovery) { return; }
+    auto const& file = w.data->recovery->file;
+    if (file.stop().stop_requested() || now >= file.deadline()) {
+      fail_data(w.data, std::make_error_code(std::errc::operation_canceled));
+    } else {
+      _recovery_deadline = std::min(_recovery_deadline, file.deadline());
+    }
+  };
+  for (auto& entry : _retry_heap) {
+    check(entry.w);
+  }
+  if (std::erase_if(_retry_heap, [](retry_entry const& e) { return !e.w; }) != 0) {
+    std::make_heap(_retry_heap.begin(), _retry_heap.end(), retry_later);
+    arm_retry_timer();
+  }
+  for (auto& w : _ready) {
+    check(w);
+  }
+  std::erase_if(_ready, [](work const& w) { return !w; });
+}
+
 void reactor_worker::collect_due_retries()
 {
   auto const now = clock_type::now();
@@ -1915,6 +2057,15 @@ void reactor_worker::wait()
                                               _retry_heap.front().due - clock_type::now())
                                               .count());
     timeout_us     = timeout_us < 0 ? due : std::min(timeout_us, due);
+  }
+  if (_recovery_deadline != clock_type::time_point::max()) {
+    // The transport accepts a signed millisecond timeout.
+    constexpr std::int64_t max_us = std::numeric_limits<int>::max() * 1000LL;
+    auto const remaining          = std::clamp<std::int64_t>(
+      std::chrono::ceil<std::chrono::microseconds>(_recovery_deadline - clock_type::now()).count(),
+      0,
+      max_us);
+    timeout_us = timeout_us < 0 ? remaining : std::min(timeout_us, remaining);
   }
   if (runnable()) { timeout_us = 0; }
   ++_s.waits;
@@ -1987,6 +2138,7 @@ void reactor_worker::run(std::stop_token const& stop)
       process_completions();
       if (_uring_wait && _transport->take_watch_events()) { drain_fd(_in.wakeup.get()); }
       abort_canceled();
+      cancel_waiting_recoveries();
       collect_due_retries();
       poll_copies();
       maybe_warm();
@@ -2496,6 +2648,13 @@ struct footer_mailbox {
 
 }  // namespace
 
+bool rest_reactor::supports_conditional_read() const noexcept
+{
+  auto* signer = _ctx->authorizer().get();
+  return dynamic_cast<s3::sigv4_presigned_authorizer*>(signer) != nullptr ||
+         dynamic_cast<s3::sigv4_header_authorizer*>(signer) != nullptr;
+}
+
 void rest_reactor::resolve_footer_batch(std::span<std::string const> paths,
                                         std::span<object_ref const> objects,
                                         std::span<std::size_t const> indices,
@@ -2504,6 +2663,38 @@ void rest_reactor::resolve_footer_batch(std::span<std::string const> paths,
                                         std::function<void(footer_resolve_result)> const& on_result,
                                         std::stop_token stop)
 {
+  resolve_footer_batch_impl(
+    paths, objects, indices, max_inflight, std::move(budget), on_result, stop, nullptr);
+}
+
+void rest_reactor::resolve_footer_batch_impl(
+  std::span<std::string const> paths,
+  std::span<object_ref const> objects,
+  std::span<std::size_t const> indices,
+  std::size_t max_inflight,
+  std::shared_ptr<exec::admission_control> budget,
+  std::function<void(footer_resolve_result)> const& on_result,
+  std::stop_token stop,
+  conditional_open const* scope)
+{
+  auto make_file = [&](std::size_t pos,
+                       std::size_t size,
+                       std::string_view tag) -> std::shared_ptr<rest_io_object> {
+    auto const& obj = objects[pos];
+    if (scope && rest_io_object::is_strong_tag(tag)) {
+      return std::make_shared<conditional_file>(paths[pos],
+                                                obj,
+                                                size,
+                                                std::string(tag),
+                                                scope->data,
+                                                scope->query,
+                                                scope->execution,
+                                                stop,
+                                                scope->deadline);
+    }
+    return std::make_shared<rest_io_object>(
+      paths[pos], obj.bucket, obj.key, size, std::string(tag));
+  };
   std::size_t const window = _config.footer_probe_bytes;
   // Everything a failed or canceled delivery needs is allocated here, before any work is
   // issued, so recovery (after an allocation failure too) delivers every entry without
@@ -2652,11 +2843,7 @@ void rest_reactor::resolve_footer_batch(std::span<std::string const> paths,
       out.index     = indices[e.pos];
       out.window_lo = static_cast<std::size_t>(r.meta.range->first);
       out.object =
-        std::make_shared<rest_io_object>(paths[e.pos],
-                                         objects[e.pos].bucket,
-                                         objects[e.pos].key,
-                                         static_cast<std::size_t>(r.meta.range->complete),
-                                         std::string(r.meta.etag.view()));
+        make_file(e.pos, static_cast<std::size_t>(r.meta.range->complete), r.meta.etag.view());
       std::vector<std::uint8_t> bytes(r.body.begin(), r.body.end());
       // The copy holds the reservation from here; the job's response is freed before that.
       std::vector<char>{}.swap(r.body);
@@ -2698,11 +2885,7 @@ void rest_reactor::resolve_footer_batch(std::span<std::string const> paths,
       footer_resolve_result out;
       out.index = indices[e.pos];
       out.object =
-        std::make_shared<rest_io_object>(paths[e.pos],
-                                         objects[e.pos].bucket,
-                                         objects[e.pos].key,
-                                         static_cast<std::size_t>(*r.meta.content_length),
-                                         std::string(r.meta.etag.view()));
+        make_file(e.pos, static_cast<std::size_t>(*r.meta.content_length), r.meta.etag.view());
       out.path = std::move(e.path);
       deliver(e, std::move(out));
       return;

@@ -353,6 +353,9 @@ class loopback_range_server {
     std::vector<std::string> ranges;
     bool header_authorized{false};
     bool presigned{false};
+    std::size_t latest_version_params{0};
+    bool unexpected_latest_version{false};
+    std::string path{};
   };
 
   [[nodiscard]] std::vector<get_record> get_requests() const
@@ -735,11 +738,24 @@ class loopback_range_server {
     data_get_guard active{*this, !suffix};
     {
       std::scoped_lock lock{_get_records_mutex};
-      _get_records.push_back(
-        {header_values(request, "if-match"),
-         ranges,
-         !header_values(request, "authorization").empty(),
-         request_target(request).find("X-Amz-Signature=") != std::string::npos});
+      auto const target = request_target(request);
+      _get_records.push_back({header_values(request, "if-match"),
+                              ranges,
+                              !header_values(request, "authorization").empty(),
+                              target.find("X-Amz-Signature=") != std::string::npos});
+      auto& record = _get_records.back();
+      // Keep the bucket and key, but never record the signed query string.
+      record.path = target.substr(0, target.find('?'));
+      auto query  = std::string_view{target};
+      for (auto sep = query.find('?'); sep != query.npos; sep = query.find('&')) {
+        query.remove_prefix(sep + 1);
+        auto const param = query.substr(0, query.find('&'));
+        if (param == "latest-ver=true") {
+          ++record.latest_version_params;
+        } else if (param.starts_with("latest")) {
+          record.unexpected_latest_version = true;
+        }
+      }
     }
     std::size_t get_idx;
     {

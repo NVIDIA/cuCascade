@@ -24,6 +24,10 @@
 #include <chrono>
 #include <string>
 
+namespace cucascade::io::rest {
+class reactor_worker;
+}
+
 namespace cucascade::io::rest::s3 {
 
 /**
@@ -89,6 +93,11 @@ class sigv4_presigned_authorizer final : public sigv4_authorizer_base {
                                     std::chrono::seconds timeout) override;
 
  private:
+  friend class cucascade::io::rest::reactor_worker;
+  authorized_request sign_object(object_ref const& obj,
+                                 request_method method,
+                                 std::chrono::seconds timeout,
+                                 std::string_view query);
   std::chrono::seconds _ttl;
 };
 
@@ -125,6 +134,13 @@ class sigv4_header_authorizer final : public sigv4_authorizer_base {
   authorized_request authorize_list(std::string_view bucket,
                                     std::string_view canonical_query,
                                     std::chrono::seconds timeout) override;
+
+ private:
+  friend class cucascade::io::rest::reactor_worker;
+  authorized_request sign_object(object_ref const& obj,
+                                 request_method method,
+                                 std::chrono::seconds timeout,
+                                 std::string_view query);
 };
 
 }  // namespace cucascade::io::rest::s3
