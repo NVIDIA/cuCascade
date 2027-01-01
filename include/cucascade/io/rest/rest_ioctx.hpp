@@ -154,6 +154,36 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
                               std::function<void(footer_resolve_result)> const& on_result,
                               std::stop_token stop = {});
 
+  /// Options for a single conditional open. The caller owns the execution.
+  struct conditional_read_options {
+    std::weak_ptr<void const> execution;
+    std::string_view refresh_query;  ///< Only the literal latest-ver=true is supported.
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+  };
+
+  /// Resolve one file here for conditional reads on @p data. A strong validator
+  /// enables one refresh on 412 per physical GET, with latest-ver=true signed on
+  /// the same endpoint. The caller must retain the execution for this read scope.
+  /// A true return indicates admission only. Check the callback result for errors.
+  /// Before crossing endpoints, require object->validation_tag_is_strong().
+  /// Otherwise discard both the source object and footer and reopen on the data
+  /// endpoint using the ordinary single-endpoint path. Returns false without I/O if
+  /// the query or data authorizer is unsupported.
+  ///
+  /// Pools sharing the reactor context of @p data can recover this open.
+  /// Stop and deadline checks apply while recovery is queued and before each
+  /// submission. A recovery GET already in flight may still succeed.
+  /// Stop also cancels footer resolution as in resolve_footer_objects.
+  /// Concurrent conditional opens share this ioctx's footer concurrency and
+  /// stash limits. Each callback runs on its caller's thread and may overlap
+  /// callbacks from other opens. A queued ordinary batch retains FIFO priority.
+  [[nodiscard]] bool resolve_footer_for_conditional_read(
+    std::string const& path,
+    rest_ioctx const& data,
+    conditional_read_options const& options,
+    std::function<void(footer_resolve_result)> const& on_result,
+    std::stop_token stop = {});
+
   /// Live / high-water bytes reserved from the footer-resolve stash budget.
   /// Both are 0 when the batched footer API is disabled or has never run on
   /// this ioctx.  Safe to call while the pool is running.
@@ -222,6 +252,11 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   std::shared_ptr<io_object> create_io_object(std::string path, std::uint64_t known_size) override;
 
  private:
+  void resolve_footer_impl(std::span<std::string const> paths,
+                           std::function<void(footer_resolve_result)> const& on_result,
+                           std::stop_token stop,
+                           rest_reactor::conditional_open const* scope);
+
   rest_ioctx(std::shared_ptr<detail::pool_placement const> placement,
              std::shared_ptr<rest_reactor::reactor_context> ctx);
 
@@ -245,16 +280,15 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   /// accept work or the caller is a reactor thread.
   [[nodiscard]] rest_reactor& control_reactor();
 
-  // Batched-footer-resolve coordination: one active batch per ioctx, later
-  // calls FIFO-parked on the ticket queue (stop-aware — a queued batch whose
-  // token fires is removed without ever becoming active).  _footer_budget is
+  // One stop-aware FIFO. Ordinary batches reserve the whole concurrency
+  // limit, conditional opens one slot each. The shared _footer_budget is
   // created in the constructor and never reassigned, so the stash gauges may
   // read it without the mutex.
   mutable std::mutex _footer_resolve_mutex;
   std::condition_variable_any _footer_resolve_cv;
   std::deque<std::uint64_t> _footer_resolve_queue;
   std::uint64_t _footer_resolve_next_ticket{0};
-  bool _footer_resolve_active{false};
+  std::size_t _footer_resolve_slots_used{0};
   std::shared_ptr<exec::admission_control> _footer_budget;
 
   /// Warn once per path when @p obj has no strong ETag (none, weak or malformed).

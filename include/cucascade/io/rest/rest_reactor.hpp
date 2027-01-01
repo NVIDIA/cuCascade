@@ -30,6 +30,7 @@
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -603,6 +604,24 @@ class rest_reactor {
   struct control_job;
 
  private:
+  friend class rest_ioctx;
+  struct conditional_open {
+    std::weak_ptr<reactor_context> data;
+    std::string_view query;
+    std::weak_ptr<void const> execution;
+    std::chrono::steady_clock::time_point deadline;
+  };
+
+  [[nodiscard]] bool supports_conditional_read() const noexcept;
+  void resolve_footer_batch_impl(std::span<std::string const> paths,
+                                 std::span<object_ref const> objects,
+                                 std::span<std::size_t const> indices,
+                                 std::size_t max_inflight,
+                                 std::shared_ptr<exec::admission_control> budget,
+                                 std::function<void(footer_resolve_result)> const& on_result,
+                                 std::stop_token stop,
+                                 conditional_open const* scope);
+
   friend class reactor_worker;
   friend class private_driver;
   struct intake;

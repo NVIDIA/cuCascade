@@ -189,6 +189,33 @@ void rest_ioctx::resolve_footer_objects(std::span<std::string const> paths,
                                         std::function<void(footer_resolve_result)> const& on_result,
                                         std::stop_token stop)
 {
+  resolve_footer_impl(paths, on_result, stop, nullptr);
+}
+
+bool rest_ioctx::resolve_footer_for_conditional_read(
+  std::string const& path,
+  rest_ioctx const& data,
+  conditional_read_options const& options,
+  std::function<void(footer_resolve_result)> const& on_result,
+  std::stop_token stop)
+{
+  // Use static storage below, never retain the caller's string_view.
+  constexpr std::string_view query = "latest-ver=true";
+  if (options.refresh_query != query || data._reactors.empty() ||
+      !data._reactors.front()->supports_conditional_read()) {
+    return false;
+  }
+  rest_reactor::conditional_open const scope{
+    data._reactors.front()->_ctx, query, options.execution, options.deadline};
+  resolve_footer_impl({&path, 1}, on_result, stop, &scope);
+  return true;
+}
+
+void rest_ioctx::resolve_footer_impl(std::span<std::string const> paths,
+                                     std::function<void(footer_resolve_result)> const& on_result,
+                                     std::stop_token stop,
+                                     rest_reactor::conditional_open const* scope)
+{
   if (paths.empty()) {
     throw std::invalid_argument("rest_ioctx::resolve_footer_objects: empty batch");
   }
@@ -275,14 +302,15 @@ void rest_ioctx::resolve_footer_objects(std::span<std::string const> paths,
     }
   };
 
-  // FIFO admission: one active batch per ioctx; the wait is stop-aware, so a
-  // queued batch whose token fires is removed without ever becoming active.
+  // Only a conditional open resolves exactly one file by contract. Ordinary
+  // batches stay exclusive even when the caller supplies just one path.
+  std::size_t const slots = scope != nullptr ? 1 : max_inflight;
   {
     std::unique_lock lk(_footer_resolve_mutex);
     std::uint64_t const ticket = _footer_resolve_next_ticket++;
     _footer_resolve_queue.push_back(ticket);
     bool const admitted = _footer_resolve_cv.wait(lk, stop, [&] {
-      return !_footer_resolve_active && !_footer_resolve_queue.empty() &&
+      return _footer_resolve_slots_used <= max_inflight - slots && !_footer_resolve_queue.empty() &&
              _footer_resolve_queue.front() == ticket;
     });
     if (!admitted) {
@@ -293,21 +321,26 @@ void rest_ioctx::resolve_footer_objects(std::span<std::string const> paths,
       if (callback_error) { std::rethrow_exception(callback_error); }
       return;
     }
-    _footer_resolve_active = true;
+    _footer_resolve_slots_used += slots;
     _footer_resolve_queue.pop_front();
+    // The next ticket may already fit, even before this open finishes.
+    if (!_footer_resolve_queue.empty() && _footer_resolve_slots_used < max_inflight) {
+      _footer_resolve_cv.notify_all();
+    }
   }
 
   struct gate_release {
     rest_ioctx* self;
+    std::size_t slots;
     ~gate_release()
     {
       {
         std::lock_guard lk(self->_footer_resolve_mutex);
-        self->_footer_resolve_active = false;
+        self->_footer_resolve_slots_used -= slots;
       }
       self->_footer_resolve_cv.notify_all();
     }
-  } release{this};
+  } release{this, slots};
 
   // Deliver parse failures first (serial, on this thread); if a callback
   // throws, every not-yet-delivered entry is swept as canceled and the first
@@ -324,8 +357,14 @@ void rest_ioctx::resolve_footer_objects(std::span<std::string const> paths,
 
   if (valid_indices.empty()) { return; }
 
-  control_reactor().resolve_footer_batch(
-    valid_paths, valid_objects, valid_indices, max_inflight, _footer_budget, on_result, stop);
+  control_reactor().resolve_footer_batch_impl(valid_paths,
+                                              valid_objects,
+                                              valid_indices,
+                                              max_inflight,
+                                              _footer_budget,
+                                              on_result,
+                                              stop,
+                                              scope);
 }
 
 void rest_ioctx::list_objects_paged(

@@ -22,13 +22,21 @@
 // byte cache is not involved; the cache-level behaviour that rests on these ids
 // is covered by test/cudf/test_cache_object_identity.cpp.
 
+#include "io/rest/reactor_test_hooks.hpp"
 #include "loopback_range_server.hpp"
 #include "mock_authorizer.hpp"
+#include "rest_contract_test_utils.hpp"
 
+#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/rest/s3/sigv4_authorizer.hpp>
 #include <cucascade/io/rest/s3/static_credentials.hpp>
+#include <cucascade/memory/numa_region_pinned_host_allocator.hpp>
+#include <cucascade/utils/cleanup_utils.hpp>
+
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
 
 #include <catch2/catch_all.hpp>
 
@@ -36,9 +44,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -89,9 +101,11 @@ config test_config()
 /// presigning, or SigV4 Authorization headers.
 enum class signing { canned, presigned, header };
 
-std::shared_ptr<rest_ioctx> make_ctx(loopback_range_server const& server,
-                                     signing mode,
-                                     config cfg = test_config())
+std::shared_ptr<rest_ioctx> make_ctx(
+  loopback_range_server const& server,
+  signing mode,
+  config cfg                                             = test_config(),
+  cucascade::memory::fixed_size_host_memory_resource* mr = nullptr)
 {
   namespace s3 = cucascade::io::rest::s3;
   std::shared_ptr<cucascade::io::rest::request_authorizer> auth;
@@ -109,8 +123,8 @@ std::shared_ptr<rest_ioctx> make_ctx(loopback_range_server const& server,
       auth = std::make_shared<s3::sigv4_header_authorizer>(creds, "us-east-1", server.endpoint());
       break;
   }
-  auto ctx = std::make_shared<rest_ioctx>(
-    1, std::make_shared<rest_reactor::reactor_context>(cfg, auth, nullptr));
+  auto ctx =
+    std::make_shared<rest_ioctx>(1, std::make_shared<rest_reactor::reactor_context>(cfg, auth, mr));
   ctx->start();
   return ctx;
 }
@@ -168,6 +182,7 @@ void verify_conditional_get(range_fault_policy fault,
         CHECK(r.ranges == std::vector<std::string>{range});
         CHECK(r.header_authorized == (mode == signing::header));
         CHECK(r.presigned == (mode == signing::presigned));
+        CHECK(r.latest_version_params == 0);
       }
       ctx->shutdown();
     }
@@ -564,4 +579,506 @@ TEST_CASE("rest range reads bind to the identity captured by HEAD or footer prob
   REQUIRE(!records.empty());
   CHECK(records.back().if_match == std::vector<std::string>{"\"v1\""});
   ctx->shutdown();
+}
+
+namespace {
+
+constexpr auto tag_v2            = "\"version2\"";
+constexpr auto expected_get_path = "/bucket/object.bin";
+
+config split_config()
+{
+  auto cfg                        = test_config();
+  cfg.footer_probe_bytes          = 512;
+  cfg.footer_resolve_max_inflight = 1;
+  cfg.footer_resolve_stash_budget = 512;
+  cfg.max_retry_attempts          = 2;
+  cfg.max_auth_retry_attempts     = 2;
+  return cfg;
+}
+
+auto await_read(rest_ioctx& reader, cucascade::exec::semi_future<std::size_t> result)
+{
+  if (!std::move(result).wait(5s)) {
+    // Drain before the caller releases the destination and completion state.
+    reader.shutdown();
+    FAIL("conditional read did not complete within 5s");
+  }
+  return std::move(result).get_try();
+}
+
+void check_attempts(loopback_range_server const& data, signing mode, std::vector<int> const& latest)
+{
+  auto const requests = data.get_requests();
+  REQUIRE(requests.size() == latest.size());
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    CAPTURE(i);
+    auto const& r = requests[i];
+    CHECK(r.path == expected_get_path);
+    CHECK(r.if_match == std::vector<std::string>{tag_v2});
+    CHECK(r.ranges == std::vector<std::string>{"bytes=17-4112"});
+    CHECK(r.presigned == (mode == signing::presigned));
+    CHECK(r.header_authorized == (mode == signing::header));
+    CHECK_FALSE(r.unexpected_latest_version);
+    CHECK(r.latest_version_params == static_cast<std::size_t>(latest[i]));
+  }
+}
+
+}  // namespace
+
+TEST_CASE("conditional read keeps the original generation and retry budgets",
+          "[rest][conditional_read]")
+{
+  auto const mode = GENERATE(signing::presigned, signing::header);
+  auto const gpu  = GENERATE(false, true);
+  CAPTURE(static_cast<int>(mode), gpu);
+  std::vector<scripted_response> replies;
+  std::vector<int> expected;
+  std::optional<std::string> observed_tag;
+  bool success = true;
+  auto cfg     = split_config();
+  range_fault_policy probe;
+  probe.successful_get_etag  = tag_v2;
+  probe.successful_head_etag = tag_v2;
+  scripted_response conflict{.status = 412};
+  scripted_response busy{.status = 503};
+  scripted_response denied{.status = 403};
+  scripted_response cut{.body_xor = 0xff,
+                        .body     = cucascade::test::response_body_policy{.drop_after_bytes = 512}};
+  SECTION("direct") { expected = {0}; }
+  SECTION("recover")
+  {
+    replies  = {conflict};
+    expected = {0, 1};
+  }
+  SECTION("HEAD fallback")
+  {
+    probe.malformed_content_range = true;
+    probe.failed_get_etag         = "\"discarded-probe-tag\"";
+    replies                       = {conflict};
+    expected                      = {0, 1};
+  }
+  SECTION("busy after conflict")
+  {
+    replies  = {conflict, busy};
+    expected = {0, 1, 1};
+  }
+  SECTION("busy before and after conflict")
+  {
+    replies  = {busy, conflict, busy};
+    expected = {0, 0, 1};
+    success  = false;
+  }
+  SECTION("re-sign after conflict")
+  {
+    replies  = {conflict, denied};
+    expected = {0, 1, 1};
+  }
+  SECTION("auth attempts do not reset")
+  {
+    replies  = {denied, conflict, denied};
+    expected = {0, 0, 1};
+    success  = false;
+  }
+  SECTION("second conflict")
+  {
+    replies      = {conflict, conflict};
+    expected     = {0, 1};
+    observed_tag = "";
+    success      = false;
+  }
+  SECTION("bad refresh is terminal")
+  {
+    replies      = {conflict, scripted_response{.etag = "\"v3\""}};
+    expected     = {0, 1};
+    observed_tag = "\"v3\"";
+    success      = false;
+  }
+  SECTION("wrong tag without refusal")
+  {
+    replies      = {scripted_response{.etag = "\"v1\""}};
+    expected     = {0};
+    observed_tag = "\"v1\"";
+    success      = false;
+  }
+  SECTION("overwrite partial bytes")
+  {
+    replies  = {conflict, cut};
+    expected = {0, 1, 1};
+  }
+  SECTION("exhausted short reads")
+  {
+    replies  = {conflict, cut, cut};
+    expected = {0, 1, 1};
+    success  = false;
+  }
+
+  auto const bytes = payload(64U << 10);
+  loopback_range_server origin(bytes, probe);
+  range_fault_policy fault;
+  fault.successful_get_etag = tag_v2;
+  std::unordered_map<std::string, key_response_script> scripts;
+  // The server repeats its final step. A spare 206 exposes excess retries too.
+  replies.emplace_back();
+  scripts["object.bin"].gets = std::move(replies);
+  CAPTURE(expected);
+  loopback_range_server data(bytes, fault, {}, std::move(scripts));
+  auto source = make_ctx(origin, signing::canned, cfg);
+  cucascade::test::rest_shutdown_guard close_source{*source};
+  constexpr std::size_t block = 1UL << 20;
+  cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
+  cucascade::memory::fixed_size_host_memory_resource mr{0, upstream, block, block, block, 4, 1};
+  auto reader = make_ctx(data, mode, cfg, gpu ? &mr : nullptr);
+  cucascade::test::rest_shutdown_guard close_reader{*reader};
+  auto owner = std::make_shared<int>(1);
+  footer_resolve_result opened;
+  REQUIRE(source->resolve_footer_for_conditional_read(
+    object_path, *reader, {owner, "latest-ver=true"}, [&](auto r) { opened = std::move(r); }));
+  REQUIRE_FALSE(opened.error);
+  REQUIRE(opened.object);
+  CHECK(static_cast<bool>(opened.footer) == !probe.malformed_content_range);
+  REQUIRE(opened.object->raw_file_cache_id() ==
+          rest_io_object::generation_key(object_path, tag_v2));
+  std::vector<std::uint8_t> out(4096, 0xa5);
+  int completions  = 0;
+  bool publishable = false;
+  auto complete =
+    std::make_shared<cucascade::io::prepared_io_completion>([&](auto, bool valid) noexcept {
+      ++completions;
+      publishable = valid;
+    });
+  auto read = [&] {
+    namespace io = cucascade::io;
+    auto perform = [&](auto buffer) {
+      std::vector<io::prepared_io_slice> slices;
+      slices.emplace_back(io::range{17, out.size()}, buffer);
+      slices.back().on_complete = complete;
+      return await_read(*reader,
+                        reader->host_device_readv_async_io(*opened.object, std::move(slices)));
+    };
+    if (!gpu) { return perform(io::host_buffer{out.data()}); }
+    rmm::cuda_stream stream;
+    rmm::device_buffer dst(out.size(), stream);
+    REQUIRE(cudaMemsetAsync(dst.data(), 0xa5, dst.size(), stream.value()) == cudaSuccess);
+    stream.synchronize();
+    auto const buffer = io::device_buffer{static_cast<std::uint8_t*>(dst.data()), stream};
+    auto result       = perform(buffer);
+    auto actual       = cucascade::test::rest_device_bytes(dst.data(), out.size(), stream.value());
+    if (result.has_value()) {
+      out = std::move(actual);
+    } else {
+      CHECK(actual == out);
+    }
+    return result;
+  };
+  auto const result = read();
+  if (success) {
+    REQUIRE(result.get_ref() == out.size());
+    CHECK(std::equal(out.begin(), out.end(), bytes.begin() + 17));
+  } else if (observed_tag) {
+    try {
+      static_cast<void>(result.get_ref());
+      FAIL("expected a version conflict");
+    } catch (object_changed_error const& e) {
+      CHECK(e.object_path() == object_path);
+      CHECK(e.expected_tag() == tag_v2);
+      CHECK(e.observed_tag() == *observed_tag);
+    }
+  } else {
+    REQUIRE_THROWS_AS(result.get_ref(), std::exception);
+  }
+  CHECK(completions == 1);
+  CHECK(publishable == success);
+  check_attempts(data, mode, expected);
+  CHECK(data.head_count() == 0);
+  CHECK(origin.get_count() == 1);
+  CHECK(origin.head_count() == (probe.malformed_content_range ? 1U : 0U));
+  opened = {};
+  CHECK(source->footer_stash_reserved_bytes() == 0);
+}
+
+TEST_CASE("conditional recovery is confined to the selected open and data context",
+          "[rest][conditional_read]")
+{
+  namespace testing = cucascade::io::rest::testing;
+  enum class trigger { none, before_requeue, before_submit, backoff };
+  auto when = trigger::none;
+  std::stop_source stop;
+  auto owner = std::make_shared<int>(1);
+  auto cfg   = split_config();
+  range_fault_policy fault;
+  fault.successful_get_etag  = tag_v2;
+  fault.successful_head_etag = tag_v2;
+  loopback_range_server origin(payload(8192), fault);
+  std::unordered_map<std::string, key_response_script> scripts;
+  auto& responses = scripts["object.bin"].gets;
+  responses.push_back(scripted_response{.status = 412});
+  bool other_pool  = false;
+  bool generic     = false;
+  bool expired     = false;
+  bool deadline    = false;
+  bool unsupported = false;
+  bool duplicate   = false;
+  SECTION("duplicate option rejected before probe") { duplicate = true; }
+  SECTION("different data context") { other_pool = true; }
+  SECTION("ordinary open at the same generation") { generic = true; }
+  SECTION("execution released") { expired = true; }
+  SECTION("deadline expired") { deadline = true; }
+  SECTION("stop on first refusal") { when = trigger::before_requeue; }
+  SECTION("stop after signing before recovery submit") { when = trigger::before_submit; }
+  SECTION("stop on recovery 503")
+  {
+    when                  = trigger::backoff;
+    cfg.honor_retry_after = true;
+    responses.push_back(scripted_response{.status = 503, .retry_after = GENERATE("0", "2")});
+  }
+  SECTION("old authorizer is unsupported before probe") { unsupported = true; }
+  responses.emplace_back();
+  loopback_range_server data(payload(8192), fault, {}, std::move(scripts));
+  testing::reactor_events events;
+  int starts               = 0;
+  events.before_get_submit = [&](auto) {
+    if (++starts == 2 && when == trigger::before_submit) { stop.request_stop(); }
+  };
+  using clock = std::chrono::steady_clock;
+  clock::time_point stopped;
+  events.on_get_finished = [&](auto, auto, unsigned status, auto) {
+    if ((when == trigger::before_requeue && status == 412) ||
+        (when == trigger::backoff && status == 503)) {
+      stopped = clock::now();
+      stop.request_stop();
+    }
+  };
+  struct reset_events {
+    ~reset_events() { testing::set_reactor_events(nullptr); }
+  } reset;
+  testing::set_reactor_events(&events);
+  auto source = make_ctx(origin, signing::canned, cfg);
+  cucascade::test::rest_shutdown_guard close_source{*source};
+  auto reader = make_ctx(data, unsupported ? signing::canned : signing::header, cfg);
+  cucascade::test::rest_shutdown_guard close_reader{*reader};
+  footer_resolve_result opened;
+  bool const supported = source->resolve_footer_for_conditional_read(
+    object_path,
+    *reader,
+    {owner,
+     duplicate ? "latest-ver=true&latest-ver=true" : "latest-ver=true",
+     deadline ? clock::now() : clock::time_point::max()},
+    [&](auto r) { opened = std::move(r); },
+    stop.get_token());
+  if (unsupported || duplicate) {
+    CHECK_FALSE(supported);
+    CHECK(origin.get_count() == 0);
+    CHECK(origin.head_count() == 0);
+    CHECK(data.get_count() == 0);
+    return;
+  }
+  REQUIRE(supported);
+  REQUIRE(opened.object);
+  auto alternate = make_ctx(data, signing::header, cfg);
+  cucascade::test::rest_shutdown_guard close_alternate{*alternate};
+  if (expired) { owner.reset(); }
+  auto file = generic ? reader->open_io_object(object_path) : opened.object;
+  REQUIRE(file->raw_file_cache_id() == opened.object->raw_file_cache_id());
+  auto& selected = other_pool ? alternate : reader;
+  std::vector<std::uint8_t> out(4096);
+  auto const result =
+    await_read(*selected, selected->host_read_async(*file, 17, out.size(), out.data()));
+  auto const finished = clock::now();
+  REQUIRE(result.has_exception());
+  if (when == trigger::backoff) {
+    CHECK(finished - stopped < 500ms);
+    try {
+      static_cast<void>(result.get_ref());
+    } catch (std::system_error const& e) {
+      CHECK(e.code() == std::errc::operation_canceled);
+    }
+    // The worker publishes its final retry count after draining.
+    selected->shutdown();
+    CHECK(selected->stats().retries == 0);
+  }
+  check_attempts(
+    data, signing::header, when == trigger::backoff ? std::vector<int>{0, 1} : std::vector<int>{0});
+  CHECK(stop.stop_requested() == (when != trigger::none));
+}
+
+TEST_CASE("conditional refresh observes cancellation and deadlines during Retry-After",
+          "[rest][conditional_read][refresh_wait]")
+{
+  using clock = std::chrono::steady_clock;
+  using cucascade::io::rest::reactor_wait_mode;
+  auto cfg              = split_config();
+  cfg.wait_mode         = GENERATE(reactor_wait_mode::epoll, reactor_wait_mode::uring);
+  cfg.honor_retry_after = true;
+  enum class action { cancel, expire, retry };
+  auto test = action::cancel;
+  SECTION("cancel a queued retry") { test = action::cancel; }
+  SECTION("deadline precedes retry") { test = action::expire; }
+  SECTION("live retry respects Retry-After") { test = action::retry; }
+
+  auto bytes = payload(8192);
+  range_fault_policy fault;
+  fault.successful_get_etag = tag_v2;
+  loopback_range_server origin(bytes, fault);
+  std::unordered_map<std::string, key_response_script> scripts;
+  scripts["object.bin"].gets = {scripted_response{.status = 412},
+                                scripted_response{.status = 503, .retry_after = "2"},
+                                scripted_response{}};
+  loopback_range_server data(bytes, fault, {}, scripts);
+  auto source = make_ctx(origin, signing::canned, cfg);
+  cucascade::test::rest_shutdown_guard close_source{*source};
+  auto reader = make_ctx(data, signing::header, cfg);
+  auto owner  = std::make_shared<int>(1);
+  std::stop_source stop;
+  footer_resolve_result opened;
+  std::vector<std::uint8_t> out(4096);
+  cucascade::test::rest_shutdown_guard close_reader{*reader};
+  auto deadline = clock::time_point::max();
+  if (test == action::expire) { deadline = clock::now() + 500ms; }
+  if (test == action::retry) { deadline = clock::now() + 5s; }
+  REQUIRE(source->resolve_footer_for_conditional_read(
+    object_path,
+    *reader,
+    {owner, "latest-ver=true", deadline},
+    [&](auto r) { opened = std::move(r); },
+    test == action::cancel ? stop.get_token() : std::stop_token{}));
+  REQUIRE(opened.object);
+
+  auto const started = clock::now();
+  auto result        = reader->host_read_async(*opened.object, 17, out.size(), out.data());
+  // This data pool has only one request. Wait for the worker to publish the
+  // scheduled retry, not just the 503 completion that precedes scheduling.
+  while (reader->stats().retries == 0 && clock::now() < started + 1s) {
+    std::this_thread::sleep_for(1ms);
+  }
+  REQUIRE(reader->stats().retries == 1);
+  REQUIRE(data.get_count() == 2);
+  REQUIRE_FALSE(result.is_ready());
+  auto const queued = clock::now();
+  REQUIRE(queued < deadline);
+  if (test == action::retry) {
+    REQUIRE(std::move(result).get(4s) == out.size());
+    CHECK(clock::now() - started >= 2s);
+    CHECK(std::equal(out.begin(), out.end(), bytes.begin() + 17));
+    check_attempts(data, signing::header, {0, 1, 1});
+    return;
+  }
+  if (test == action::cancel) { stop.request_stop(); }
+  auto const trigger = test == action::expire ? deadline : queued;
+  try {
+    std::move(result).get(4s);
+    FAIL("expected a canceled read");
+  } catch (std::system_error const& e) {
+    CHECK(e.code() == std::errc::operation_canceled);
+  }
+  auto const delay = clock::now() - trigger;
+  CAPTURE(static_cast<int>(cfg.wait_mode),
+          std::chrono::duration_cast<std::chrono::milliseconds>(delay).count());
+  CHECK(delay >= 0ms);
+  CHECK(delay < 500ms);
+  check_attempts(data, signing::header, {0, 1});
+}
+
+TEST_CASE("conditional footer probes on one origin can complete out of order",
+          "[rest][conditional_read][footer_resolve]")
+{
+  auto cfg                        = split_config();
+  cfg.max_connections             = 2;
+  cfg.footer_resolve_max_inflight = 2;
+  cfg.footer_resolve_stash_budget = 2 * cfg.footer_probe_bytes;
+  auto hold                       = std::make_shared<cucascade::test::range_response_control>();
+  std::unordered_map<std::string, key_response_script> scripts;
+  scripts["a.parquet"].gets = {scripted_response{
+    .etag = "\"a\"",
+    .body = cucascade::test::response_body_policy{.hold_after_bytes = 0, .control = hold}}};
+  scripts["b.parquet"].gets = {scripted_response{.etag = "\"b\""}};
+  loopback_range_server origin(payload(4096), {}, {}, std::move(scripts));
+  loopback_range_server data(payload(4096));
+  auto source = make_ctx(origin, signing::header, cfg);
+  cucascade::test::rest_shutdown_guard close_source{*source};
+  auto reader = make_ctx(data, signing::header, cfg);
+  cucascade::test::rest_shutdown_guard close_reader{*reader};
+  std::stop_source stop;
+  auto probe = [&](std::string const& path) {
+    auto owner = std::make_shared<int>(1);
+    footer_resolve_result result;
+    bool const admitted = source->resolve_footer_for_conditional_read(
+      path,
+      *reader,
+      {owner, "latest-ver=true"},
+      [&](auto r) { result = std::move(r); },
+      stop.get_token());
+    if (!admitted || result.error || result.path != path || !result.footer || !result.object) {
+      return std::string{};
+    }
+    return std::string{result.object->validation_tag()};
+  };
+
+  // On failure, cancel queued opens and release the body before either future joins.
+  std::future<std::string> second;
+  auto first   = std::async(std::launch::async, probe, "s3://bucket/a.parquet");
+  auto cleanup = cucascade::utils::on_scope_exit{[&]() noexcept {
+    stop.request_stop();
+    hold->release_all();
+  }};
+  REQUIRE(hold->wait_for_holds(1, 2s));
+  second = std::async(std::launch::async, probe, "s3://bucket/b.parquet");
+  REQUIRE(second.wait_for(2s) == std::future_status::ready);
+  CHECK(second.get() == "\"b\"");
+  CHECK(first.wait_for(0s) == std::future_status::timeout);
+  hold->release_all();
+  REQUIRE(first.wait_for(2s) == std::future_status::ready);
+  CHECK(first.get() == "\"a\"");
+  CHECK(origin.get_count() == 2);
+  CHECK(origin.head_count() == 0);
+}
+
+TEST_CASE("two concurrent physical ranges recover independently", "[rest][conditional_read]")
+{
+  auto cfg              = split_config();
+  cfg.min_segment_bytes = cfg.max_segment_bytes = 1U << 20;
+  cfg.max_connections                           = 2;
+  range_fault_policy fault;
+  fault.successful_get_etag = tag_v2;
+  auto bytes                = payload(2U << 20);
+  // The payload repeats every 256 bytes. Make swapped 1 MiB segments detectable.
+  for (std::size_t i = bytes.size() / 2; i < bytes.size(); ++i) {
+    bytes[i] ^= 0x80;
+  }
+  loopback_range_server origin(bytes, fault);
+  fault.fail_first_gets      = 2;
+  fault.fail_status          = 412;
+  fault.get_response_barrier = 2;
+  loopback_range_server data(bytes, fault);
+  auto source = make_ctx(origin, signing::canned, cfg);
+  cucascade::test::rest_shutdown_guard close_source{*source};
+  auto reader = make_ctx(data, signing::header, cfg);
+  auto owner  = std::make_shared<int>(1);
+  footer_resolve_result opened;
+  REQUIRE(source->resolve_footer_for_conditional_read(
+    object_path, *reader, {owner, "latest-ver=true"}, [&](auto r) { opened = std::move(r); }));
+  REQUIRE(opened.object);
+  std::vector<std::uint8_t> out(bytes.size());
+  cucascade::test::rest_shutdown_guard close_reader{*reader};
+  auto result      = reader->host_read_async(*opened.object, 0, out.size(), out.data());
+  bool const ready = std::move(result).wait(3s);
+  if (!ready) { data.stop(); }  // Also releases a stranded barrier.
+  REQUIRE(ready);
+  REQUIRE(std::move(result).get() == out.size());
+  CHECK(std::equal(out.begin(), out.end(), bytes.begin()));
+  auto reqs = data.get_requests();
+  REQUIRE(reqs.size() == 4);
+  CHECK(data.peak_active_gets() == 2);
+  for (auto const& r : reqs) {
+    CAPTURE(r.ranges, r.latest_version_params);
+    CHECK(r.path == expected_get_path);
+    REQUIRE(r.if_match == std::vector<std::string>{tag_v2});
+  }
+  for (auto const* range : {"bytes=0-1048575", "bytes=1048576-2097151"}) {
+    std::vector<std::size_t> flags;
+    for (auto const& r : reqs) {
+      if (r.ranges == std::vector<std::string>{range}) { flags.push_back(r.latest_version_params); }
+    }
+    CHECK(flags == std::vector<std::size_t>{0, 1});
+  }
 }

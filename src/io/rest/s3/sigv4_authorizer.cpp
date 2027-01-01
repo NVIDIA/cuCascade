@@ -191,6 +191,14 @@ authorized_request sigv4_presigned_authorizer::authorize(object_ref const& obj,
                                                          request_method method,
                                                          std::chrono::seconds timeout)
 {
+  return sign_object(obj, method, timeout, {});
+}
+
+authorized_request sigv4_presigned_authorizer::sign_object(object_ref const& obj,
+                                                           request_method method,
+                                                           std::chrono::seconds timeout,
+                                                           std::string_view query)
+{
   auto const canonical_uri = make_canonical_uri(obj);
   auto const signer        = make_signer(_creds, _region);
 
@@ -207,7 +215,8 @@ authorized_request sigv4_presigned_authorizer::authorize(object_ref const& obj,
                                           canonical_uri,
                                           signer,
                                           std::time(nullptr),
-                                          effective_ttl),
+                                          effective_ttl,
+                                          query),
                               {}};
   } catch (credential_error const&) {
     throw;
@@ -254,24 +263,31 @@ sigv4_header_authorizer::sigv4_header_authorizer(static_credentials creds,
 
 authorized_request sigv4_header_authorizer::authorize(object_ref const& obj,
                                                       request_method method,
-                                                      std::chrono::seconds /*timeout*/)
+                                                      std::chrono::seconds timeout)
+{
+  return sign_object(obj, method, timeout, {});
+}
+
+authorized_request sigv4_header_authorizer::sign_object(object_ref const& obj,
+                                                        request_method method,
+                                                        std::chrono::seconds /*timeout*/,
+                                                        std::string_view query)
 {
   auto const canonical_uri = make_canonical_uri(obj);
   auto const signer        = make_signer(_creds, _region);
 
   try {
-    // Auth in the Authorization header. GET/HEAD have no body, and any Range is
-    // added unsigned by the caller, so the canonical query and extra signed
-    // headers are empty and the payload hash is sha256("").
+    // Range is added unsigned. Sign exactly the query sent on the wire.
     auto signed_req = sign_request(method_to_str(method),
                                    _host,
                                    canonical_uri,
-                                   /*canonical_query=*/"",
+                                   query,
                                    sha256_hex(""),
                                    /*extra_headers=*/{},
                                    signer,
                                    std::time(nullptr));
     std::string url = _scheme + "://" + _host + canonical_uri;
+    if (!query.empty()) { url.append("?").append(query); }
     return authorized_request{std::move(url), std::move(signed_req.headers)};
   } catch (credential_error const&) {
     throw;

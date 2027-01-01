@@ -126,10 +126,16 @@ on a private transport on a short-lived helper thread. io_uring never runs on th
 fills. Completion rules: Content-Range start and total checked on a 206; a 200 is accepted only
 for a whole-object range ("server ignored Range" otherwise, final); short reads, transport
 failures and HTTP 408/429/500/502/503/504 retry with exponential backoff and jitter or a numeric
-Retry-After, up to `max_retry_attempts`; 403 re-signs up to `max_auth_retry_attempts` attempts;
-412 or a different ETag on a conditional read is `object_changed_error`. Device destinations
-stage through the context's host memory resource in fixed-size blocks, copied per block on the
-slice's stream (`cudaStreamLegacy` when the handle is null) with the destination device
+Retry-After, up to `max_retry_attempts`; 403 re-signs up to `max_auth_retry_attempts` attempts.
+
+Ordinary conditional reads report a 412 as `object_changed_error`. For an eligible open from
+`resolve_footer_for_conditional_read`, each physical GET may enter recovery once on a 412
+without a transport error. Recovery keeps the data endpoint, object, range, `If-Match` and
+remaining retry budgets. Each recovery attempt signs `latest-ver=true`. A second 412 or a
+mismatched ETag on a successful conditional read raises `object_changed_error`.
+
+Device destinations stage through the context's host memory resource in fixed-size blocks,
+copied per block on the slice's stream (`cudaStreamLegacy` for a null handle) with the device
 current; the slot is held until the copy lands (`hold_slot_during_copy`). Staging exhaustion
 parks the operation while operations of the reactor still hold blocks (GETs in flight, retries,
 parked copies), and fails it with `rmm::out_of_memory` otherwise. Later operations that need
